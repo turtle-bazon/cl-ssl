@@ -196,6 +196,62 @@
   "Encode Finished message."
   (encode-handshake +handshake-finished+ verify-data))
 
+;;; ALPN (Application-Layer Protocol Negotiation, RFC 7301)
+
+(defun encode-alpn (protocols)
+  "Encode ALPN extension. PROTOCOLS is a list of strings."
+  (let ((encoded nil)
+        (total-len 0))
+    (dolist (proto protocols)
+      (let ((proto-bytes (flexi-streams:string-to-octets proto :external-format :utf-8)))
+        (push (length proto-bytes) encoded)
+        (push proto-bytes encoded)
+        (incf total-len (1+ (length proto-bytes)))))
+    ;; Extension type + length + list length
+    (let ((payload (make-array (+ 2 total-len) :element-type '(unsigned-byte 8)))
+          (pos 0))
+      ;; ALPN extension type (#x0010)
+      (setf (aref payload pos) #x00) (incf pos)
+      (setf (aref payload pos) #x10) (incf pos)
+      ;; Total length (2 bytes)
+      (setf (aref payload pos) (logand (ash total-len -8) #xFF)) (incf pos)
+      (setf (aref payload pos) (logand total-len #xFF)) (incf pos)
+      ;; Protocol list length
+      (setf (aref payload pos) (logand (ash total-len -8) #xFF)) (incf pos)
+      (setf (aref payload pos) (logand total-len #xFF)) (incf pos)
+      ;; Protocols
+      (dolist (entry encoded)
+        (when (integerp entry)
+          (setf (aref payload pos) entry) (incf pos)))
+      (dolist (proto protocols)
+        (let ((proto-bytes (flexi-streams:string-to-octets proto :external-format :utf-8)))
+          (replace payload proto-bytes :start1 pos)
+          (incf pos (length proto-bytes))))
+      payload)))
+
+(defun decode-alpn (payload)
+  "Decode ALPN extension. Returns list of protocol strings."
+  (let ((pos 0))
+    ;; Skip extension type (2 bytes)
+    (incf pos 2)
+    ;; Skip extension length (2 bytes)
+    (incf pos 2)
+    ;; Protocol list length
+    (let ((list-len (logior (ash (aref payload pos) 8)
+                           (aref payload (+ pos 1)))))
+      (incf pos 2)
+      (let ((end (+ pos list-len))
+            (protocols nil))
+        (loop while (< pos end)
+              do (let ((proto-len (aref payload pos)))
+                   (incf pos)
+                   (let ((proto (flexi-streams:octets-to-string
+                                 (subseq payload pos (+ pos proto-len))
+                                 :external-format :utf-8)))
+                     (push proto protocols))
+                   (incf pos proto-len)))
+        (nreverse protocols)))))
+
 ;;; Message decoding
 
 (defun decode-handshake (bytes &optional (offset 0))
