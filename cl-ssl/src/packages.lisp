@@ -1,0 +1,104 @@
+(defpackage #:cl-ssl
+  (:use #:cl)
+  (:export #:make-tls-context
+           #:tls-handshake
+           #:tls-encrypt
+           #:tls-decrypt
+           #:tls-close
+           #:tls-get-alpn
+           #:tls-context-protocols
+           #:tls-context-certificate
+           #:tls-context-private-key))
+
+(defpackage #:cl-ssl.asn1
+  (:use #:cl)
+  (:export #:parse-asn1
+           #:parse-asn1-sequence
+           #:asn1-tag
+           #:asn1-length
+           #:asn1-value
+           #:asn1-integer
+           #:asn1-bit-string
+           #:asn1-octet-string
+           #:asn1-object-identifier
+           #:asn1-sequence
+           #:asn1-set
+           #:asn1-tagged
+           #:asn1-element-tag
+           #:asn1-element-length
+           #:asn1-element-value
+           #:asn1-element-children
+           #:asn1-tag-class
+           #:asn1-tag-number
+           #:asn1-tag-constructed
+           #:asn1-utc-time
+           #:asn1-generalized-time))
+
+(defpackage #:cl-ssl.x509
+  (:use #:cl)
+  (:export #:parse-certificate
+           #:x509-certificate-version
+           #:x509-certificate-serial-number
+           #:x509-certificate-signature-algorithm
+           #:x509-certificate-issuer
+           #:x509-certificate-subject
+           #:x509-certificate-not-before
+           #:x509-certificate-not-after
+           #:x509-certificate-public-key
+           #:x509-certificate-signature))
+
+(defpackage #:cl-ssl.crypto
+  (:use #:cl)
+  (:export #:sha256
+           #:sha384
+           #:hmac-sha256
+           #:hmac-sha384
+           #:aes-128-cbc-encrypt
+           #:aes-128-cbc-decrypt
+           #:aes-256-cbc-encrypt
+           #:aes-256-cbc-decrypt
+           #:ecdh-generate-key
+           #:ecdh-agree
+           #:generate-random-bytes))
+
+(defpackage #:cl-ssl.record
+  (:use #:cl)
+  (:export #:tls-record
+           #:make-tls-record
+           #:tls-record-type
+           #:tls-record-version
+           #:tls-record-length
+           #:tls-record-payload
+           #:encode-record
+           #:decode-record
+           #:+content-change-cipher-spec+
+           #:+content-alert+
+           #:+content-handshake+
+           #:+content-application-data+
+           #:+tls-version-1-0+
+           #:+tls-version-1-1+
+           #:+tls-version-1-2+))
+
+(defpackage #:cl-ssl.handshake
+  (:use #:cl)
+  (:export #:handshake-state
+           #:make-handshake-state
+           #:process-handshake
+           #:get-handshake-message
+           #:handshake-complete-p
+           #:handshake-finished-p
+           #:handshake-server-hello-done-p
+           #:handshake-client-key-exchange
+           #:handshake-change-cipher-spec
+           #:handshake-finished
+           #:+handshake-client-hello+
+           #:+handshake-server-hello+
+           #:+handshake-certificate+
+           #:+handshake-server-key-exchange+
+           #:+handshake-server-hello-done+
+           #:+handshake-client-key-exchange+
+           #:+handshake-change-cipher-spec+
+           #:+handshake-finished+
+           #:+tls-version-1-2+
+           #:+tls-ecdhe-rsa-with-aes-128-gcm-sha256+
+           #:+tls-ecdhe-rsa-with-aes-256-gcm-sha384+))
