@@ -1,5 +1,49 @@
+(defpackage #:cl-ssl.handshake
+  (:use #:cl)
+  (:export #:handshake-state
+           #:make-handshake-state
+           #:process-handshake
+           #:get-handshake-message
+           #:handshake-complete-p
+           #:handshake-finished-p
+           #:handshake-server-hello-done-p
+           #:handshake-client-key-exchange
+           #:handshake-change-cipher-spec
+           #:handshake-finished
+           #:handshake-state-negotiated-alpn
+           #:negotiate-alpn
+           #:encode-alpn
+           #:decode-alpn
+           #:decode-alpn-extension
+           #:encode-alpn-extension-for-server-hello
+           #:encode-server-hello-extensions
+           #:encode-server-hello
+           #:transition-state
+           #:+handshake-client-hello+
+           #:+handshake-server-hello+
+           #:+handshake-certificate+
+           #:+handshake-server-key-exchange+
+           #:+handshake-server-hello-done+
+           #:+handshake-client-key-exchange+
+           #:+handshake-change-cipher-spec+
+           #:+handshake-finished+
+           #:+tls-version-1-2+
+           #:+tls-ecdhe-rsa-with-aes-128-gcm-sha256+
+           #:+tls-ecdhe-rsa-with-aes-256-gcm-sha384+
+           #:+tls-rsa-with-aes-128-gcm-sha256+
+           #:+tls-rsa-with-aes-256-gcm-sha384+
+           #:+tls-ecdhe-ecdsa-with-aes-128-gcm-sha256+
+           #:+tls-ecdhe-ecdsa-with-aes-256-gcm-sha384+))
+
 (defpackage #:cl-ssl
   (:use #:cl)
+  (:import-from #:cl-ssl.handshake
+                #:+tls-ecdhe-rsa-with-aes-128-gcm-sha256+
+                #:+tls-ecdhe-rsa-with-aes-256-gcm-sha384+
+                #:+tls-rsa-with-aes-128-gcm-sha256+
+                #:+tls-rsa-with-aes-256-gcm-sha384+
+                #:+tls-ecdhe-ecdsa-with-aes-128-gcm-sha256+
+                #:+tls-ecdhe-ecdsa-with-aes-256-gcm-sha384+)
   (:export #:make-tls-context
            #:tls-handshake
            #:tls-encrypt
@@ -8,7 +52,11 @@
            #:tls-get-alpn
            #:tls-context-protocols
            #:tls-context-certificate
-           #:tls-context-private-key))
+           #:tls-context-private-key
+           #:tls-context-alpn-protocols
+           #:tls-context-negotiated-alpn
+           #:tls-context-load-certificate
+           #:tls-context-load-private-key))
 
 (defpackage #:cl-ssl.asn1
   (:use #:cl)
@@ -76,29 +124,6 @@
            #:+content-handshake+
            #:+content-application-data+
            #:+tls-version-1-0+
-           #:+tls-version-1-1+
-           #:+tls-version-1-2+))
+            #:+tls-version-1-1+
+            #:+tls-version-1-2+))
 
-(defpackage #:cl-ssl.handshake
-  (:use #:cl)
-  (:export #:handshake-state
-           #:make-handshake-state
-           #:process-handshake
-           #:get-handshake-message
-           #:handshake-complete-p
-           #:handshake-finished-p
-           #:handshake-server-hello-done-p
-           #:handshake-client-key-exchange
-           #:handshake-change-cipher-spec
-           #:handshake-finished
-           #:+handshake-client-hello+
-           #:+handshake-server-hello+
-           #:+handshake-certificate+
-           #:+handshake-server-key-exchange+
-           #:+handshake-server-hello-done+
-           #:+handshake-client-key-exchange+
-           #:+handshake-change-cipher-spec+
-           #:+handshake-finished+
-           #:+tls-version-1-2+
-           #:+tls-ecdhe-rsa-with-aes-128-gcm-sha256+
-           #:+tls-ecdhe-rsa-with-aes-256-gcm-sha384+))

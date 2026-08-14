@@ -44,6 +44,12 @@
             (unless cipher-suite
               (error "No common cipher suite"))
             (setf (cl-ssl.handshake::handshake-state-cipher-suite hs-state) cipher-suite)
+            ;; Negotiate ALPN
+            (let ((alpn (cl-ssl.handshake::negotiate-alpn
+                         (getf client-hello :alpn)
+                         (tls-context-alpn-protocols ctx))))
+              (setf (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state) alpn)
+              (setf (tls-context-negotiated-alpn ctx) alpn))
             ;; Generate server random
             (setf (cl-ssl.handshake::handshake-state-server-random hs-state)
                   (cl-ssl.crypto:generate-random-bytes 32))
@@ -56,7 +62,7 @@
                           (cl-ssl.handshake::encode-certificate
                            (tls-context-certificate ctx))))
             ;; Send ServerKeyExchange (for ECDHE)
-            (when (cl-ssl.handshake::ecdhe-cipher-suite-p cipher-suite)
+            (when (ecdhe-cipher-suite-p cipher-suite)
               (let ((key-pair (cl-ssl.crypto::ecdh-generate-key :secp256r1)))
                 (setf (cl-ssl.handshake::handshake-state-private-key hs-state)
                       (first key-pair))
@@ -87,7 +93,7 @@
             ;; Send ChangeCipherSpec
             (send-record stream (cl-ssl.handshake::encode-change-cipher-spec))
             ;; Send Finished (TODO: generate proper verify data)
-            (format t "TLS handshake completed~%")
+            (format t "TLS handshake completed, ALPN: ~A~%" (tls-context-negotiated-alpn ctx))
             ctx))))))
 
 (defun tls-client-handshake (ctx stream)
