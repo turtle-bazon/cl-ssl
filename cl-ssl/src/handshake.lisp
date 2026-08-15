@@ -86,11 +86,17 @@
 
 (defun encode-client-hello (state)
   "Encode ClientHello message."
-  (let ((session-id-len 0)
-        (cipher-suites #(#x00 #x2F #x00 #x35 #x00 #x3C   ;; RSA suites
-                         #xC0 #x13 #xC0 #x14              ;; ECDHE-RSA CBC
-                         #xC0 #x27 #xC0 #x2F #xC0 #x30)) ;; ECDHE-RSA GCM
-        (compression #(#x00)))  ;; null compression
+  (let* ((session-id-len 0)
+         (cipher-suites (if (handshake-state-cipher-suite state)
+                            (handshake-state-cipher-suite state)
+                            #(#x00 #x2F #x00 #x35 #x00 #x3C   ;; RSA suites
+                              #xC0 #x13 #xC0 #x14              ;; ECDHE-RSA CBC
+                              #xC0 #x27 #xC0 #x2F #xC0 #x30))) ;; ECDHE-RSA GCM
+         (compression #(#x00))
+         (extensions (if (handshake-state-negotiated-alpn state)
+                         (list (encode-alpn (list (handshake-state-negotiated-alpn state))))
+                         nil))
+         (ext-len (loop for ext in extensions sum (length ext))))
     (let ((payload (make-array (+ 2         ;; client version
                                    32        ;; client random
                                    1         ;; session ID length
@@ -98,7 +104,8 @@
                                    2         ;; cipher suites length
                                    (length cipher-suites)
                                    1         ;; compression methods length
-                                   (length compression))
+                                   (length compression)
+                                   (if extensions (+ 2 ext-len) 0))
                                 :element-type '(unsigned-byte 8)))
           (pos 0))
       ;; Client version
@@ -119,6 +126,14 @@
       (setf (aref payload pos) (length compression))
       (incf pos)
       (replace payload compression :start1 pos)
+      (incf pos (length compression))
+      ;; Extensions
+      (when extensions
+        (setf (aref payload pos) (logand (ash ext-len -8) #xFF)) (incf pos)
+        (setf (aref payload pos) (logand ext-len #xFF)) (incf pos)
+        (dolist (ext extensions)
+          (replace payload ext :start1 pos)
+          (incf pos (length ext))))
       (encode-handshake +handshake-client-hello+ payload))))
 
 (defun encode-server-hello (state)
@@ -126,7 +141,6 @@
   (let ((session-id (or (handshake-state-session-id state)
                         (cl-ssl.crypto:generate-random-bytes 32)))
         (cipher-suite-bytes (encode-cipher-suite (handshake-state-cipher-suite state)))
-        (compression #(#x00))
         (extensions-bytes (encode-server-hello-extensions
                            (handshake-state-negotiated-alpn state))))
     (let ((payload (make-array (+ 2         ;; version
@@ -134,30 +148,23 @@
                                    1         ;; session ID length
                                    (length session-id)
                                    2         ;; cipher suite
-                                   1         ;; compression
-                                   (length compression)
-                                   (if extensions-bytes (length extensions-bytes) 0))
+                                   1         ;; compression method
+                                   (if extensions-bytes
+                                       (+ 2 (length extensions-bytes))
+                                       0))
                                 :element-type '(unsigned-byte 8)))
           (pos 0))
-      ;; Server version
       (setf (aref payload pos) #x03) (incf pos)
       (setf (aref payload pos) #x03) (incf pos)
-      ;; Server random
       (replace payload (handshake-state-server-random state) :start1 pos)
       (incf pos 32)
-      ;; Session ID
       (setf (aref payload pos) (length session-id))
       (incf pos)
       (replace payload session-id :start1 pos)
       (incf pos (length session-id))
-      ;; Cipher suite
       (replace payload cipher-suite-bytes :start1 pos)
       (incf pos 2)
-      ;; Compression
-      (setf (aref payload pos) (length compression))
-      (incf pos)
-      (replace payload compression :start1 pos)
-      ;; Extensions
+      (setf (aref payload pos) #x00) (incf pos)
       (when extensions-bytes
         (setf (aref payload pos) (logand (ash (length extensions-bytes) -8) #xFF)) (incf pos)
         (setf (aref payload pos) (logand (length extensions-bytes) #xFF)) (incf pos)
@@ -198,8 +205,8 @@
     (encode-handshake +handshake-client-key-exchange+ payload)))
 
 (defun encode-change-cipher-spec ()
-  "Encode ChangeCipherSpec message."
-  #(#x14 #x03 #x03 #x00 #x01 #x01))  ;; Not a handshake, standalone record
+  "Encode ChangeCipherSpec message payload (1 byte)."
+  #(#x01))
 
 (defun encode-finished (verify-data)
   "Encode Finished message."
@@ -287,9 +294,38 @@
           (incf pos 2)
           ;; Compression
           (let ((compression (aref payload pos)))
-            (list :server-random server-random
-                  :cipher-suite cipher-suite
-                  :compression compression)))))))
+            (incf pos)
+            ;; Extensions
+            (let ((alpn nil))
+              (when (< pos (length payload))
+                (let ((ext-total-len (logior (ash (aref payload pos) 8)
+                                             (aref payload (1+ pos)))))
+                  (incf pos 2)
+                  (let ((ext-end (+ pos ext-total-len)))
+                    (loop while (< pos ext-end)
+                          do (let ((ext-type (logior (ash (aref payload pos) 8)
+                                                     (aref payload (1+ pos))))
+                                   (ext-len (logior (ash (aref payload (+ pos 2)) 8)
+                                                    (aref payload (+ pos 3)))))
+                               (incf pos 4)
+                               (if (= ext-type #x0010)
+                                   (let ((list-len (logior (ash (aref payload pos) 8)
+                                                           (aref payload (1+ pos)))))
+                                     (incf pos 2)
+                                     (let ((list-end (+ pos list-len)))
+                                       (when (< pos list-end)
+                                         (let ((proto-len (aref payload pos)))
+                                           (incf pos)
+                                           (setf alpn
+                                                 (flexi-streams:octets-to-string
+                                                  (subseq payload pos (+ pos proto-len))
+                                                  :external-format :utf-8))
+                                           (incf pos proto-len)))))
+                                   (incf pos ext-len))))))
+              (list :server-random server-random
+                    :cipher-suite cipher-suite
+                    :compression compression
+                    :alpn alpn)))))))))
 
 (defun decode-client-hello (payload)
   "Decode ClientHello payload. Returns plist with :version, :client-random, :cipher-suites, :alpn."
@@ -383,20 +419,16 @@
 ;;; ServerHello extensions
 
 (defun encode-server-hello-extensions (alpn-protocol)
-  "Encode ServerHello extensions. Returns extension bytes or NIL."
+  "Encode ServerHello extensions. Returns raw extension TLVs without length prefix."
   (let ((extensions nil)
         (total-len 0))
-    ;; ALPN extension
     (when alpn-protocol
       (let ((alpn-ext (encode-alpn-extension-for-server-hello alpn-protocol)))
         (push alpn-ext extensions)
         (incf total-len (length alpn-ext))))
     (when extensions
-      (let ((result (make-array (+ 2 total-len) :element-type '(unsigned-byte 8)))
+      (let ((result (make-array total-len :element-type '(unsigned-byte 8)))
             (pos 0))
-        ;; Extensions total length
-        (setf (aref result pos) (logand (ash total-len -8) #xFF)) (incf pos)
-        (setf (aref result pos) (logand total-len #xFF)) (incf pos)
         (dolist (ext extensions)
           (replace result ext :start1 pos)
           (incf pos (length ext)))
@@ -405,20 +437,16 @@
 (defun encode-alpn-extension-for-server-hello (protocol)
   "Encode ALPN extension for ServerHello (with selected protocol)."
   (let ((proto-bytes (flexi-streams:string-to-octets protocol :external-format :utf-8)))
-    ;; extension type (2) + extension length (2) + list length (2) + proto-len (1) + proto
-    (let* ((ext-len (+ 2 1 (length proto-bytes)))
+    (let* ((proto-data-len (+ 1 (length proto-bytes)))
+           (ext-len (+ 2 proto-data-len))
            (payload (make-array (+ 2 2 ext-len) :element-type '(unsigned-byte 8)))
            (pos 0))
-      ;; Extension type: ALPN (#x0010)
       (setf (aref payload pos) #x00) (incf pos)
       (setf (aref payload pos) #x10) (incf pos)
-      ;; Extension length
       (setf (aref payload pos) (logand (ash ext-len -8) #xFF)) (incf pos)
       (setf (aref payload pos) (logand ext-len #xFF)) (incf pos)
-      ;; Protocol list length
-      (setf (aref payload pos) (logand (ash ext-len -8) #xFF)) (incf pos)
-      (setf (aref payload pos) (logand ext-len #xFF)) (incf pos)
-      ;; Single protocol length + protocol
+      (setf (aref payload pos) (logand (ash proto-data-len -8) #xFF)) (incf pos)
+      (setf (aref payload pos) (logand proto-data-len #xFF)) (incf pos)
       (setf (aref payload pos) (length proto-bytes)) (incf pos)
       (replace payload proto-bytes :start1 pos)
       payload)))

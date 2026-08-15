@@ -63,15 +63,17 @@
 ;;; ECDH operations
 
 (defun ecdh-generate-key (curve)
-  "Generate ECDH key pair. Returns (values private-key public-key-bytes)."
-  (let ((private-key (ironclad:make-private-key curve)))
-    (let ((public-key (ecase curve
-                        (:secp256r1 (ironclad:secp256r1-public-key private-key))
-                        (:secp384r1 (ironclad:secp384r1-public-key private-key))
-                        (:secp521r1 (ironclad:secp521r1-public-key private-key)))))
-      (values private-key
-              (ironclad:destructure-public-key public-key)))))
+  "Generate ECDH key pair. Returns (values private-key-x public-key-bytes)."
+  (let ((x (ironclad:random-data 32)))
+    (let ((pub (ecase curve
+                 (:secp256r1 (ironclad:secp256r1-public-key x))
+                 (:secp384r1 (ironclad:secp384r1-public-key x))
+                 (:secp521r1 (ironclad:secp521r1-public-key x)))))
+      (values x pub))))
 
-(defun ecdh-agree (private-key public-key)
-  "Compute ECDH shared secret."
-  (ironclad:diffie-hellman private-key public-key))
+(defun ecdh-agree (private-key-x peer-public-key-bytes &optional (curve :secp256r1))
+  "Compute ECDH shared secret. PRIVATE-KEY-X is raw scalar bytes. PEER-PUBLIC-KEY-BYTES is 65-byte uncompressed point."
+  (let ((point (ironclad:ec-decode-point curve peer-public-key-bytes))
+        (scalar (ironclad:ec-decode-scalar curve private-key-x)))
+    (let ((shared-point (ironclad:ec-scalar-mult point scalar)))
+      (ironclad:ec-destructure-point curve shared-point))))

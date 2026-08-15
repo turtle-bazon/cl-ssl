@@ -10,15 +10,19 @@
            #:handshake-client-key-exchange
            #:handshake-change-cipher-spec
            #:handshake-finished
-           #:handshake-state-negotiated-alpn
+            #:handshake-state-negotiated-alpn
+            #:handshake-state-cipher-suite
+            #:handshake-state-server-random
+            #:handshake-state-client-random
            #:negotiate-alpn
            #:encode-alpn
            #:decode-alpn
            #:decode-alpn-extension
            #:encode-alpn-extension-for-server-hello
            #:encode-server-hello-extensions
-           #:encode-server-hello
-           #:transition-state
+            #:encode-server-hello
+            #:decode-server-hello
+            #:transition-state
            #:+handshake-client-hello+
            #:+handshake-server-hello+
            #:+handshake-certificate+
@@ -43,7 +47,8 @@
                 #:+tls-rsa-with-aes-128-gcm-sha256+
                 #:+tls-rsa-with-aes-256-gcm-sha384+
                 #:+tls-ecdhe-ecdsa-with-aes-128-gcm-sha256+
-                #:+tls-ecdhe-ecdsa-with-aes-256-gcm-sha384+)
+                #:+tls-ecdhe-ecdsa-with-aes-256-gcm-sha384+
+                #:+tls-version-1-2+)
   (:export #:make-tls-context
            #:tls-handshake
            #:tls-encrypt
