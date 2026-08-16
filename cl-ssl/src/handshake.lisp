@@ -58,7 +58,23 @@
   iv
   mac-key
   encryption-key
+  sequence-number
   pending-p)
+
+(defun increment-sequence-number (state)
+  "Increment sequence number for cipher state."
+  (setf (cipher-state-sequence-number state)
+        (mod (1+ (or (cipher-state-sequence-number state) 0))
+             (expt 2 64)))
+  state)
+
+(defun encode-sequence-number (seq-num)
+  "Encode 8-byte sequence number."
+  (let ((bytes (make-array 8 :element-type '(unsigned-byte 8))))
+    (loop for i from 7 downto 0
+          do (setf (aref bytes i) (logand seq-num #xFF))
+             (setf seq-num (ash seq-num -8)))
+    bytes))
 
 (defun init-handshake-state ()
   "Initialize handshake state."

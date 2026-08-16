@@ -14,6 +14,15 @@
             #:handshake-state-cipher-suite
             #:handshake-state-server-random
             #:handshake-state-client-random
+            #:handshake-state-master-secret
+            #:handshake-state-shared-secret
+            #:handshake-state-private-key
+            #:handshake-state-key-material
+            #:handshake-state-pending-write-state
+            #:handshake-state-pending-read-state
+            #:handshake-state-write-state
+            #:handshake-state-read-state
+            #:handshake-state-handshake-messages
            #:negotiate-alpn
            #:encode-alpn
            #:decode-alpn
@@ -23,6 +32,16 @@
             #:encode-server-hello
             #:decode-server-hello
             #:transition-state
+            #:cipher-state
+            #:make-cipher-state
+            #:cipher-state-key
+            #:cipher-state-iv
+            #:cipher-state-mac-key
+            #:cipher-state-encryption-key
+            #:cipher-state-sequence-number
+            #:cipher-state-pending-p
+            #:increment-sequence-number
+            #:encode-sequence-number
            #:+handshake-client-hello+
            #:+handshake-server-hello+
            #:+handshake-certificate+
@@ -61,7 +80,11 @@
            #:tls-context-alpn-protocols
            #:tls-context-negotiated-alpn
            #:tls-context-load-certificate
-           #:tls-context-load-private-key))
+           #:tls-context-load-private-key
+           #:tls-context-write-state
+           #:tls-context-read-state
+           #:tls-context-handshake-state
+           #:tls-context-stream))
 
 (defpackage #:cl-ssl.asn1
   (:use #:cl)
@@ -112,7 +135,22 @@
            #:aes-256-cbc-decrypt
            #:ecdh-generate-key
            #:ecdh-agree
-           #:generate-random-bytes))
+           #:generate-random-bytes
+           #:pkcs7-pad
+           #:pkcs7-unpad
+           #:tls-prf
+           #:compute-master-secret
+           #:key-expansion
+           #:p-hash
+           #:compute-record-mac
+           #:record-encrypt
+           #:record-decrypt
+           #:encode-sequence-number
+           #:cipher-suite-mac-key-length
+           #:cipher-suite-enc-key-length
+           #:cipher-suite-iv-length
+           #:derive-cipher-states
+           #:compute-verify-data))
 
 (defpackage #:cl-ssl.record
   (:use #:cl)
