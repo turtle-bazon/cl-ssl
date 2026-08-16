@@ -76,4 +76,4 @@
   (let ((point (ironclad:ec-decode-point curve peer-public-key-bytes))
         (scalar (ironclad:ec-decode-scalar curve private-key-x)))
     (let ((shared-point (ironclad:ec-scalar-mult point scalar)))
-      (ironclad:ec-destructure-point curve shared-point))))
+      (ironclad:ec-destructure-point shared-point))))
