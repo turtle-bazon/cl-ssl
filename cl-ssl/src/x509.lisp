@@ -30,58 +30,71 @@
 
 (defun parse-certificate (der-bytes)
   "Parse X.509 certificate from DER bytes."
-  (let ((cert (make-x509-certificate))
-        (tbs-sequence (cl-ssl.asn1:parse-asn1-sequence der-bytes 0)))
-    (unless tbs-sequence
-      (error "Invalid certificate: cannot parse TBS certificate"))
-    ;; Store raw TBS for signature verification
-    (setf (x509-certificate-raw-tbs cert)
-          (cl-ssl.asn1:asn1-element-value tbs-sequence))
-    (let ((children (cl-ssl.asn1:asn1-sequence tbs-sequence)))
-      ;; Version (optional, context-specific [0])
-      (when children
-        (let ((first-child (first children)))
-          (when (and (eql (cl-ssl.asn1:asn1-tag-class (cl-ssl.asn1:asn1-element-tag first-child)) 2)
-                     (= (cl-ssl.asn1:asn1-tag-number (cl-ssl.asn1:asn1-element-tag first-child)) 0))
-            (setf (x509-certificate-version cert)
-                  (1+ (cl-ssl.asn1:asn1-integer first-child)))
-            (pop children))))
-      ;; Serial number
-      (when children
-        (setf (x509-certificate-serial-number cert)
-              (cl-ssl.asn1:asn1-integer (first children)))
-        (pop children))
-      ;; Signature algorithm
-      (when children
-        (setf (x509-certificate-signature-algorithm cert)
-              (parse-algorithm-identifier (first children)))
-        (pop children))
-      ;; Issuer
-      (when children
-        (setf (x509-certificate-issuer cert)
-              (parse-name (first children)))
-        (pop children))
-      ;; Validity
-      (when children
-        (let ((validity (first children))
-              (validity-children (cl-ssl.asn1:asn1-sequence (first children))))
-          (when validity-children
-            (setf (x509-certificate-not-before cert)
-                  (parse-time (first validity-children)))
-            (when (second validity-children)
-              (setf (x509-certificate-not-after cert)
-                    (parse-time (second validity-children)))))
-        (pop children)))
-      ;; Subject
-      (when children
-        (setf (x509-certificate-subject cert)
-              (parse-name (first children)))
-        (pop children))
-      ;; Subject public key info
-      (when children
-        (setf (x509-certificate-public-key cert)
-              (parse-public-key-info (first children)))
-        (pop children)))
+  (let ((cert (make-x509-certificate)))
+    ;; Parse outer SEQUENCE
+    (let ((outer (cl-ssl.asn1:parse-asn1-sequence der-bytes 0)))
+      (unless outer
+        (error "Invalid certificate: cannot parse outer sequence"))
+      (let ((outer-children (cl-ssl.asn1:asn1-sequence outer)))
+        (unless (>= (length outer-children) 3)
+          (error "Invalid certificate: expected 3 elements in outer sequence"))
+        ;; Store raw TBS for signature verification
+        (let ((tbs-element (first outer-children)))
+          (setf (x509-certificate-raw-tbs cert)
+                (cl-ssl.asn1:asn1-element-value tbs-element))
+          ;; Parse TBS Certificate children
+          (let ((tbs-children (cl-ssl.asn1:asn1-sequence tbs-element)))
+            (unless tbs-children
+              (error "Invalid certificate: cannot parse TBS certificate"))
+            ;; Version (optional, context-specific [0])
+            (let ((remaining tbs-children))
+              (when remaining
+                (let ((first-child (first remaining)))
+                  (when (and (eql (cl-ssl.asn1:asn1-tag-class (cl-ssl.asn1:asn1-element-tag first-child)) 2)
+                             (= (cl-ssl.asn1:asn1-tag-number (cl-ssl.asn1:asn1-element-tag first-child)) 0))
+                    ;; [0] EXPLICIT wrapper: parse inner INTEGER
+                    (let ((inner (cl-ssl.asn1:parse-asn1
+                                  (cl-ssl.asn1:asn1-element-value first-child) 0)))
+                      (when inner
+                        (setf (x509-certificate-version cert)
+                              (1+ (cl-ssl.asn1:asn1-integer inner)))))
+                    (pop remaining))))
+              ;; Serial number
+              (when remaining
+                (setf (x509-certificate-serial-number cert)
+                      (cl-ssl.asn1:asn1-integer (first remaining)))
+                (pop remaining))
+              ;; Signature algorithm
+              (when remaining
+                (setf (x509-certificate-signature-algorithm cert)
+                      (parse-algorithm-identifier (first remaining)))
+                (pop remaining))
+              ;; Issuer
+              (when remaining
+                (setf (x509-certificate-issuer cert)
+                      (parse-name (first remaining)))
+                (pop remaining))
+              ;; Validity
+              (when remaining
+                (let* ((validity (first remaining))
+                       (validity-children (cl-ssl.asn1:asn1-sequence validity)))
+                  (when validity-children
+                    (setf (x509-certificate-not-before cert)
+                          (parse-time (first validity-children)))
+                    (when (second validity-children)
+                      (setf (x509-certificate-not-after cert)
+                            (parse-time (second validity-children)))))
+                  (pop remaining)))
+              ;; Subject
+              (when remaining
+                (setf (x509-certificate-subject cert)
+                      (parse-name (first remaining)))
+                (pop remaining))
+              ;; Subject public key info
+              (when remaining
+                (setf (x509-certificate-public-key cert)
+                      (parse-public-key-info (first remaining)))
+                (pop remaining)))))))
     cert))
 
 (defun parse-algorithm-identifier (element)

@@ -100,22 +100,31 @@
                   (+ tag-len len-len length)))))))
 
 (defun parse-asn1-sequence (bytes &optional (offset 0))
-  "Parse ASN.1 sequence and return list of child elements."
+  "Parse ASN.1 SEQUENCE or SET and return list of child elements."
   (multiple-value-bind (element consumed)
       (parse-asn1 bytes offset)
     (when (and element
-               (asn1-tag-constructed (asn1-element-tag element))
-               (= (asn1-tag-number (asn1-element-tag element)) +tag-sequence+))
+               (asn1-tag-constructed (asn1-element-tag element)))
       (let ((children nil)
-            (pos (+ offset consumed))
-            (end (+ offset consumed (asn1-element-length element))))
+            (child-offsets nil)
+            (pos (+ offset (- consumed (asn1-element-length element))))
+            (end (+ offset consumed)))
         (loop while (< pos end)
               do (multiple-value-bind (child child-consumed)
                      (parse-asn1 bytes pos)
                    (when child
+                     (push pos child-offsets)
                      (push child children)
                      (incf pos child-consumed))))
         (setf (asn1-element-children element) (nreverse children))
+        ;; Recursively parse constructed children
+        (loop for child in (asn1-element-children element)
+              for cpos in (nreverse child-offsets)
+              when (asn1-tag-constructed (asn1-element-tag child))
+              do (let ((parsed (parse-asn1-sequence bytes cpos)))
+                   (when parsed
+                     (setf (asn1-element-children child)
+                           (asn1-element-children parsed)))))
         (values element consumed)))))
 
 ;;; Helper functions
@@ -150,11 +159,7 @@
         (when (zerop (logand byte #x80))
           (push current oids)
           (setf current 0))))
-    ;; First two components are encoded as 40*X + Y
-    (when (>= (length oids) 2)
-      (let ((first (second oids))
-            (second (first oids)))
-        (setf oids (cons (+ (* 40 first) second) (cddr oids)))))
+    ;; oids is reversed; first byte is already 40*X+Y
     (nreverse oids)))
 
 (defun asn1-sequence (element)
