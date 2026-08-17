@@ -65,15 +65,16 @@
 (defun ghash (h data)
   "Compute GHASH(H, X) over data split into 16-byte blocks."
   (let ((y (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0))
+        (tmp (make-array 16 :element-type '(unsigned-byte 8)))
+        (len (length data))
         (blocks (ceiling (length data) 16)))
     (dotimes (i blocks)
-      (let ((block-start (* i 16))
-            (block-end (min (* (1+ i) 16) (length data))))
-        (let ((block (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
-          (replace block data :start1 0 :start2 block-start :end2 block-end)
-          (dotimes (j 16)
-            (setf (aref y j) (logxor (aref y j) (aref block j))))
-          (setf y (gcm-multiply y h)))))
+      (let ((start (* i 16)))
+        (dotimes (j 16)
+          (when (< (+ start j) len)
+            (setf (aref y j) (logxor (aref y j) (aref data (+ start j)))))))
+      (gcm-multiply-to y h tmp)
+      (replace y tmp))
     y))
 
 (defun read-u64be (vec offset)
@@ -84,7 +85,7 @@
           (ash (aref vec (+ offset 6)) 8)  (aref vec (+ offset 7))))
 
 (defun gcm-multiply (x h)
-  "Multiply X by H in GF(2^128) using 64-bit right-shift-and-reduce."
+  "Multiply X by H in GF(2^128) — 64-bit right-shift-and-reduce."
   (let ((x0 (read-u64be x 0)) (x1 (read-u64be x 8))
         (v0 (read-u64be h 0)) (v1 (read-u64be h 8))
         (z0 0) (z1 0))
@@ -100,7 +101,27 @@
     (let ((result (make-array 16 :element-type '(unsigned-byte 8))))
       (write-u64-be result 0 z0)
       (write-u64-be result 8 z1)
-      result)))(defun compute-aes-ecb-block (key block)
+      result)))
+
+(defun gcm-multiply-to (x h result)
+  "Multiply X by H in GF(2^128), write to RESULT (avoids allocation)."
+  (declare (optimize (speed 3) (safety 0)))
+  (let ((x0 (read-u64be x 0)) (x1 (read-u64be x 8))
+        (v0 (read-u64be h 0)) (v1 (read-u64be h 8))
+        (z0 0) (z1 0))
+    (flet ((step-gf (bit)
+             (when bit (setf z0 (logxor z0 v0) z1 (logxor z1 v1)))
+             (let ((carry (logand v1 1)))
+               (setf v1 (logior (ash v1 -1) (ash (logand v0 1) 63))
+                     v0 (ash v0 -1))
+               (when (= carry 1)
+                 (setf v0 (logxor v0 #xE100000000000000))))))
+      (dotimes (i 64) (step-gf (logbitp (- 63 i) x0)))
+      (dotimes (i 64) (step-gf (logbitp (- 63 i) x1))))
+    (write-u64-be result 0 z0)
+    (write-u64-be result 8 z1)))
+
+(defun compute-aes-ecb-block (key block)
   "Encrypt a single 16-byte block with AES-ECB."
   (let ((cipher (ironclad:make-cipher :aes :mode :ecb :key key))
         (out (copy-seq block)))
