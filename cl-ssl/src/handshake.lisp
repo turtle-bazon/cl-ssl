@@ -59,7 +59,8 @@
   mac-key
   encryption-key
   sequence-number
-  pending-p)
+  pending-p
+  hash-key)
 
 (defun increment-sequence-number (state)
   "Increment sequence number for cipher state."

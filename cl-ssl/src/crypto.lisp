@@ -30,7 +30,7 @@
   "Generate N random bytes."
   (ironclad:random-data n))
 
-;;; AES operations
+;;; AES-CBC operations
 
 (defun aes-128-cbc-encrypt (key iv data)
   "Encrypt data with AES-128-CBC."
@@ -59,6 +59,124 @@
         (decrypted (copy-seq data)))
     (ironclad:decrypt-in-place cipher decrypted)
     decrypted))
+
+;;; AES-GCM operations (RFC 5288)
+
+(defun ghash (h data)
+  "Compute GHASH(H, X) over data split into 16-byte blocks."
+  (let ((y (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0))
+        (blocks (ceiling (length data) 16)))
+    (dotimes (i blocks)
+      (let ((block-start (* i 16))
+            (block-end (min (* (1+ i) 16) (length data))))
+        (let ((block (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
+          (replace block data :start1 0 :start2 block-start :end2 block-end)
+          (dotimes (j 16)
+            (setf (aref y j) (logxor (aref y j) (aref block j))))
+          (setf y (gcm-multiply y h)))))
+    y))
+
+(defun gcm-multiply (x h)
+  "Multiply X by H in GF(2^128) using elementary method."
+  (let ((z (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0))
+        (v (copy-seq h)))
+    (dotimes (i 128)
+      ;; Check bit i of X (bit 0 = MSB of first byte)
+      (let ((byte-idx (ash i -3))
+            (bit-idx (- 7 (mod i 8))))
+        (when (logbitp bit-idx (aref x byte-idx))
+          (dotimes (j 16)
+            (setf (aref z j) (logxor (aref z j) (aref v j))))))
+      ;; Right-shift V
+      (let ((carry 0))
+        (dotimes (j 16)
+          (let ((new-carry (logand (aref v j) 1)))
+            (setf (aref v j) (logior (ash (aref v j) -1) (ash carry 7)))
+            (setf carry new-carry)))
+        (when (= carry 1)
+          (setf (aref v 0) (logxor (aref v 0) #xE1)))))
+    z))
+
+(defun compute-aes-ecb-block (key block)
+  "Encrypt a single 16-byte block with AES-ECB."
+  (let ((cipher (ironclad:make-cipher :aes :mode :ecb :key key))
+        (out (copy-seq block)))
+    (ironclad:encrypt-in-place cipher out)
+    out))
+
+(defun write-u64-be (buf offset value)
+  "Write a 64-bit big-endian value to BUF at OFFSET."
+  (dotimes (i 8)
+    (setf (aref buf (+ offset i)) (logand (ash value (* (- 7 i) 8)) #xFF))))
+
+(defun build-ghash-length-block (aad-len ct-len)
+  "Build the 16-byte GHASH length block: len(AAD) in bits || len(CT) in bits."
+  (let ((result (make-array 16 :element-type '(unsigned-byte 8))))
+    (write-u64-be result 0 (* aad-len 8))
+    (write-u64-be result 8 (* ct-len 8))
+    result))
+
+(defun build-ghash-input (aad ciphertext)
+  "Build GHASH input: AAD || ciphertext || length-block."
+  (let* ((aad-len (length (or aad #())))
+         (ct-len (length ciphertext))
+         (result (make-array (+ aad-len ct-len 16) :element-type '(unsigned-byte 8)))
+         (pos 0))
+    (when aad (replace result aad :start1 pos) (incf pos aad-len))
+    (replace result ciphertext :start1 pos) (incf pos ct-len)
+    (replace result (build-ghash-length-block aad-len ct-len) :start1 pos)
+    result))
+
+(defun gcm-compute-tag (key h j0 aad ciphertext)
+  "Compute GCM authentication tag."
+  (let ((ghash-input (build-ghash-input aad ciphertext)))
+    (let ((g (ghash h ghash-input))
+          (enc-j0 (compute-aes-ecb-block key j0))
+          (tag (make-array 16 :element-type '(unsigned-byte 8))))
+      (dotimes (i 16)
+        (setf (aref tag i) (logxor (aref g i) (aref enc-j0 i))))
+      tag)))
+
+(defun make-gcm-j0 (iv)
+  "Build J0 block from 12-byte IV: iv || 0x00000001."
+  (let ((j0 (make-array 16 :element-type '(unsigned-byte 8))))
+    (replace j0 iv)
+    (setf (aref j0 15) 1)
+    j0))
+
+(defun aes-128-gcm-encrypt (key iv data &optional aad)
+  "Encrypt data with AES-128-GCM. Returns (values ciphertext tag).
+IV should be 12 bytes. AAD is additional authenticated data (may be NIL).
+Ciphertext includes the 8-byte explicit nonce prepended."
+  (let* ((h (compute-aes-ecb-block key (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
+         (j0 (make-gcm-j0 iv))
+         (j0-inc (incf-counter (copy-seq j0)))
+         (cipher (ironclad:make-cipher :aes :mode :ctr :key key :initialization-vector j0-inc))
+         (ciphertext (copy-seq data)))
+    (ironclad:encrypt-in-place cipher ciphertext)
+    (let ((tag (gcm-compute-tag key h j0 aad ciphertext)))
+      (values ciphertext tag))))
+
+(defun aes-128-gcm-decrypt (key iv ciphertext tag &optional aad)
+  "Decrypt AES-128-GCM ciphertext. Returns plaintext or NIL on auth failure."
+  (let* ((h (compute-aes-ecb-block key (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
+         (j0 (make-gcm-j0 iv))
+         (expected-tag (gcm-compute-tag key h j0 aad ciphertext)))
+    (unless (equalp tag expected-tag)
+      (return-from aes-128-gcm-decrypt nil))
+    (let* ((j0-inc (incf-counter (copy-seq j0)))
+           (cipher (ironclad:make-cipher :aes :mode :ctr :key key :initialization-vector j0-inc))
+           (plaintext (copy-seq ciphertext)))
+      (ironclad:decrypt-in-place cipher plaintext)
+      plaintext)))
+
+(defun incf-counter (block)
+  "Increment a 16-byte big-endian counter block."
+  (loop for i from 15 downto 0
+        do (let ((val (1+ (aref block i))))
+             (setf (aref block i) (logand val #xFF))
+             (when (< val 256) (return-from incf-counter block)))
+        finally (return block)))
 
 ;;; PKCS#7 padding (RFC 5246 Section 6.2.3.2)
 
@@ -155,56 +273,117 @@ Returns (values client-mac-key server-mac-key client-key server-key client-iv se
                                    data)))
       (hmac-sha256 mac-key mac-input))))
 
-;;; Record-level encrypt/decrypt (AES-CBC + HMAC-SHA256)
+;;; Record-level encrypt/decrypt (dispatches on cipher suite)
+
+(defun gcm-cipher-suite-p (suite)
+  "Return T if SUITE is a GCM cipher suite."
+  (member suite '(#xC02B #xC02C #xC02F #xC030)))
+
+(defun build-gcm-aad (content-type data)
+  "Build AAD for TLS 1.2 GCM: content-type || version || length."
+  (let ((aad (make-array 5 :element-type '(unsigned-byte 8)))
+        (len-bytes (make-array 2 :element-type '(unsigned-byte 8))))
+    (setf (aref aad 0) content-type)
+    (setf (aref aad 1) #x03) (setf (aref aad 2) #x03)
+    (setf (aref len-bytes 0) (logand (ash (length data) -8) #xFF))
+    (setf (aref len-bytes 1) (logand (length data) #xFF))
+    (replace aad len-bytes :start1 3)
+    aad))
+
+(defun build-gcm-nonce (seq-num iv)
+  "Build 12-byte GCM nonce from sequence number and base IV."
+  (let ((explicit-nonce (make-array 8 :element-type '(unsigned-byte 8)))
+        (nonce (make-array 12 :element-type '(unsigned-byte 8))))
+    (dotimes (i 8)
+      (setf (aref explicit-nonce (- 7 i))
+            (logand (ash seq-num (* (- i) 8)) #xFF)))
+    (replace nonce explicit-nonce)
+    (replace nonce iv :start1 8 :end2 4)
+    nonce))
+
+(defun record-encrypt-gcm (enc-key iv seq-num content-type data)
+  "Encrypt using AES-GCM."
+  (let ((nonce (build-gcm-nonce seq-num iv))
+        (aad (build-gcm-aad content-type data)))
+    (multiple-value-bind (ciphertext tag)
+        (aes-128-gcm-encrypt enc-key nonce data aad)
+      (let ((result (make-array (+ 8 (length ciphertext) 16)
+                                :element-type '(unsigned-byte 8))))
+        (dotimes (i 8)
+          (setf (aref result i) (logand (ash seq-num (* (- 7 i) 8)) #xFF)))
+        (replace result ciphertext :start1 8)
+        (replace result tag :start1 (+ 8 (length ciphertext)))
+        result))))
+
+(defun record-encrypt-cbc (enc-key iv mac-key seq-num content-type data)
+  "Encrypt using AES-CBC + HMAC-SHA256."
+  (let ((mac (compute-record-mac mac-key seq-num content-type +tls-version-1-2+ data)))
+    (let ((plaintext (concatenate '(vector (unsigned-byte 8)) data mac)))
+      (let ((padded (pkcs7-pad plaintext 16)))
+        (aes-128-cbc-encrypt enc-key iv padded)))))
 
 (defun record-encrypt (cipher-suite write-state content-type data)
   "Encrypt data for TLS record. Returns encrypted payload."
-  (let ((mac-key (cl-ssl.handshake:cipher-state-mac-key write-state))
-        (enc-key (cl-ssl.handshake:cipher-state-encryption-key write-state))
+  (let ((enc-key (cl-ssl.handshake:cipher-state-encryption-key write-state))
         (iv (cl-ssl.handshake:cipher-state-iv write-state))
         (seq-num (or (cl-ssl.handshake:cipher-state-sequence-number write-state) 0)))
-    (let ((mac (compute-record-mac mac-key seq-num content-type +tls-version-1-2+ data)))
-      (let ((plaintext (concatenate '(vector (unsigned-byte 8)) data mac)))
-        (let ((padded (pkcs7-pad plaintext 16)))
-          (let ((encrypted (aes-128-cbc-encrypt enc-key iv padded)))
-            (cl-ssl.handshake:increment-sequence-number write-state)
-            encrypted))))))
+    (let ((result (if (gcm-cipher-suite-p cipher-suite)
+                      (record-encrypt-gcm enc-key iv seq-num content-type data)
+                      (record-encrypt-cbc enc-key iv
+                                          (cl-ssl.handshake:cipher-state-mac-key write-state)
+                                          seq-num content-type data))))
+      (cl-ssl.handshake:increment-sequence-number write-state)
+      result)))
+
+(defun record-decrypt-gcm (enc-key iv seq-num content-type data)
+  "Decrypt using AES-GCM."
+  (let ((nonce (build-gcm-nonce seq-num iv))
+        (ciphertext (subseq data 8 (- (length data) 16)))
+        (tag (subseq data (- (length data) 16))))
+    (let ((aad (build-gcm-aad content-type ciphertext)))
+      (aes-128-gcm-decrypt enc-key nonce ciphertext tag aad))))
+
+(defun record-decrypt-cbc (enc-key iv mac-key seq-num content-type data)
+  "Decrypt using AES-CBC + HMAC-SHA256."
+  (let ((decrypted (aes-128-cbc-decrypt enc-key iv data)))
+    (let ((unpadded (pkcs7-unpad decrypted 16)))
+      (when unpadded
+        (let* ((data-len (- (length unpadded) 32))
+               (plain (subseq unpadded 0 data-len))
+               (received-mac (subseq unpadded data-len)))
+          (let ((expected-mac (compute-record-mac mac-key seq-num content-type +tls-version-1-2+ plain)))
+            (when (equalp received-mac expected-mac)
+              plain)))))))
 
 (defun record-decrypt (cipher-suite read-state content-type data)
   "Decrypt TLS record payload. Returns decrypted data or NIL on error."
-  (let ((mac-key (cl-ssl.handshake:cipher-state-mac-key read-state))
-        (enc-key (cl-ssl.handshake:cipher-state-encryption-key read-state))
+  (let ((enc-key (cl-ssl.handshake:cipher-state-encryption-key read-state))
         (iv (cl-ssl.handshake:cipher-state-iv read-state))
         (seq-num (or (cl-ssl.handshake:cipher-state-sequence-number read-state) 0)))
     (handler-case
-        (let ((decrypted (aes-128-cbc-decrypt enc-key iv data)))
-          (let ((unpadded (pkcs7-unpad decrypted 16)))
-            (when unpadded
-              (let* ((data-len (- (length unpadded) 32)) ; SHA-256 = 32 bytes
-                     (plain (subseq unpadded 0 data-len))
-                     (received-mac (subseq unpadded data-len)))
-                (let ((expected-mac (compute-record-mac mac-key seq-num content-type +tls-version-1-2+ plain)))
-                  (when (equalp received-mac expected-mac)
-                    (cl-ssl.handshake:increment-sequence-number read-state)
-                    plain))))))
+        (let ((result (if (gcm-cipher-suite-p cipher-suite)
+                          (record-decrypt-gcm enc-key iv seq-num content-type data)
+                          (record-decrypt-cbc enc-key iv
+                                              (cl-ssl.handshake:cipher-state-mac-key read-state)
+                                              seq-num content-type data))))
+          (when result
+            (cl-ssl.handshake:increment-sequence-number read-state)
+            result))
       (error () nil))))
 
 ;;; Cipher suite parameters
 
 (defun cipher-suite-mac-key-length (suite)
-  "Return MAC key length for cipher suite."
-  (declare (ignore suite))
-  32)  ; HMAC-SHA256
+  "Return MAC key length for cipher suite. 0 for GCM suites."
+  (if (gcm-cipher-suite-p suite) 0 32))
 
 (defun cipher-suite-enc-key-length (suite)
   "Return encryption key length for cipher suite."
-  (declare (ignore suite))
-  16)  ; AES-128
+  (if (member suite '(#xC030 #xC02C)) 32 16)) ; 256-bit suites
 
 (defun cipher-suite-iv-length (suite)
-  "Return IV length for cipher suite."
-  (declare (ignore suite))
-  16)  ; AES block size
+  "Return IV length for cipher suite. 12 for GCM, 16 for CBC."
+  (if (gcm-cipher-suite-p suite) 12 16))
 
 (defun derive-cipher-states (suite master-secret client-random server-random)
   "Derive read and write cipher states from master secret.

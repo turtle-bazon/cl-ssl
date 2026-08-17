@@ -49,3 +49,38 @@
     (is (= (length bytes1) 32))
     (is (= (length bytes2) 32))
     (is (not (equalp bytes1 bytes2)))))
+
+(test aes-128-gcm
+  "Test AES-128-GCM encrypt/decrypt roundtrip"
+  (let ((key (cl-ssl.crypto:generate-random-bytes 16))
+        (iv (cl-ssl.crypto:generate-random-bytes 12))
+        (data (flexi-streams:string-to-octets "hello world!" :external-format :utf-8))
+        (aad (flexi-streams:string-to-octets "additional" :external-format :utf-8)))
+    (multiple-value-bind (ciphertext tag)
+        (cl-ssl.crypto:aes-128-gcm-encrypt key iv data aad)
+      (is (not (equalp ciphertext data)))
+      (is (= (length tag) 16))
+      (let ((decrypted (cl-ssl.crypto:aes-128-gcm-decrypt key iv ciphertext tag aad)))
+        (is (equalp decrypted data))))))
+
+(test aes-128-gcm-no-aad
+  "Test AES-128-GCM without AAD"
+  (let ((key (cl-ssl.crypto:generate-random-bytes 16))
+        (iv (cl-ssl.crypto:generate-random-bytes 12))
+        (data (flexi-streams:string-to-octets "test" :external-format :utf-8)))
+    (multiple-value-bind (ciphertext tag)
+        (cl-ssl.crypto:aes-128-gcm-encrypt key iv data)
+      (let ((decrypted (cl-ssl.crypto:aes-128-gcm-decrypt key iv ciphertext tag)))
+        (is (equalp decrypted data))))))
+
+(test aes-128-gcm-auth-failure
+  "Test AES-128-GCM rejects tampered data"
+  (let ((key (cl-ssl.crypto:generate-random-bytes 16))
+        (iv (cl-ssl.crypto:generate-random-bytes 12))
+        (data (flexi-streams:string-to-octets "secret" :external-format :utf-8)))
+    (multiple-value-bind (ciphertext tag)
+        (cl-ssl.crypto:aes-128-gcm-encrypt key iv data)
+      ;; Tamper with ciphertext
+      (setf (aref ciphertext 0) (logxor (aref ciphertext 0) #xFF))
+      (let ((result (cl-ssl.crypto:aes-128-gcm-decrypt key iv ciphertext tag)))
+        (is (null result))))))

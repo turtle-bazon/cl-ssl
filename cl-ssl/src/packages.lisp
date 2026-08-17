@@ -137,6 +137,8 @@
            #:aes-128-cbc-decrypt
            #:aes-256-cbc-encrypt
            #:aes-256-cbc-decrypt
+           #:aes-128-gcm-encrypt
+           #:aes-128-gcm-decrypt
            #:ecdh-generate-key
            #:ecdh-agree
            #:generate-random-bytes
