@@ -38,7 +38,7 @@
          (cl-ssl.handshake::handshake-state-client-random hs-state)
          (cl-ssl.handshake::handshake-state-server-random hs-state))
       (setf (tls-context-write-state ctx) write-state)
-      (tls-context-read-state ctx) read-state))
+      (setf (tls-context-read-state ctx) read-state)))
   (cl-ssl.handshake::handshake-state-master-secret hs-state))
 
 (defun verify-finished-message (stream hs-state master-secret label)

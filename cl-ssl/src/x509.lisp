@@ -4,11 +4,7 @@
 
 (defun pem-decode (bytes)
   "Decode PEM bytes to DER. If not PEM, return bytes unchanged."
-  (format t "DEBUG pem-decode: input-len=~A type=~A~%" (length bytes) (type-of bytes))
-  (force-output)
   (let ((text (flexi-streams:octets-to-string bytes :external-format :utf-8)))
-    (format t "DEBUG pem-decode: text-len=~A~%" (length text))
-    (force-output)
     (let ((start (search "-----BEGIN" text)))
       (unless start (return-from pem-decode bytes))
       (let ((end (search "-----END" text :start2 start)))
@@ -17,13 +13,8 @@
           (unless body-start (return-from pem-decode bytes))
           (incf body-start)
           (let ((body-end (or (search "-----END" text :start2 body-start) end)))
-            (format t "DEBUG pem-decode: start=~A end=~A body-start=~A body-end=~A~%"
-                    start end body-start body-end)
-            (force-output)
             (let ((base64-chars (remove-if #'(lambda (c) (member c '(#\Space #\Tab #\Newline #\Return)))
                                             (subseq text body-start body-end))))
-              (format t "DEBUG pem-decode: base64-len=~A~%" (length base64-chars))
-              (force-output)
               (cl-base64:base64-string-to-usb8-array base64-chars))))))))
 
 ;;; X.509 certificate parsing (RFC 5280)
@@ -144,8 +135,6 @@
 (defun parse-public-key-info (element)
   "Parse SubjectPublicKeyInfo."
   (let ((children (cl-ssl.asn1:asn1-sequence element)))
-    (format t "DEBUG parse-pubkey: children=~A~%" (length children))
-    (force-output)
     (when (>= (length children) 2)
       (let ((algorithm (parse-algorithm-identifier (first children)))
             (public-key (cl-ssl.asn1:asn1-bit-string (second children))))
