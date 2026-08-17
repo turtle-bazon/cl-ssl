@@ -1,5 +1,31 @@
 (in-package #:cl-ssl.x509)
 
+;;; PEM decoding (RFC 7468)
+
+(defun pem-decode (bytes)
+  "Decode PEM bytes to DER. If not PEM, return bytes unchanged."
+  (format t "DEBUG pem-decode: input-len=~A type=~A~%" (length bytes) (type-of bytes))
+  (force-output)
+  (let ((text (flexi-streams:octets-to-string bytes :external-format :utf-8)))
+    (format t "DEBUG pem-decode: text-len=~A~%" (length text))
+    (force-output)
+    (let ((start (search "-----BEGIN" text)))
+      (unless start (return-from pem-decode bytes))
+      (let ((end (search "-----END" text :start2 start)))
+        (unless end (return-from pem-decode bytes))
+        (let ((body-start (position #\Newline text :start start)))
+          (unless body-start (return-from pem-decode bytes))
+          (incf body-start)
+          (let ((body-end (or (search "-----END" text :start2 body-start) end)))
+            (format t "DEBUG pem-decode: start=~A end=~A body-start=~A body-end=~A~%"
+                    start end body-start body-end)
+            (force-output)
+            (let ((base64-chars (remove-if #'(lambda (c) (member c '(#\Space #\Tab #\Newline #\Return)))
+                                            (subseq text body-start body-end))))
+              (format t "DEBUG pem-decode: base64-len=~A~%" (length base64-chars))
+              (force-output)
+              (cl-base64:base64-string-to-usb8-array base64-chars))))))))
+
 ;;; X.509 certificate parsing (RFC 5280)
 
 (defstruct x509-certificate
@@ -28,73 +54,61 @@
 (defvar *nist-p384-oid* '(1 3 132 0 34))
 (defvar *nist-p521-oid* '(1 3 132 0 35))
 
+(defun parse-tbs-version (child)
+  "Parse TBS version from [0] EXPLICIT wrapper. Returns version integer or NIL."
+  (when (and (eql (cl-ssl.asn1:asn1-tag-class (cl-ssl.asn1:asn1-element-tag child)) 2)
+             (= (cl-ssl.asn1:asn1-tag-number (cl-ssl.asn1:asn1-element-tag child)) 0))
+    (let ((inner (cl-ssl.asn1:parse-asn1 (cl-ssl.asn1:asn1-element-value child) 0)))
+      (when inner (1+ (cl-ssl.asn1:asn1-integer inner))))))
+
+(defun parse-tbs-validity (element cert)
+  "Parse validity (not-before, not-after) from TBS element."
+  (let ((children (cl-ssl.asn1:asn1-sequence element)))
+    (when children
+      (setf (x509-certificate-not-before cert) (parse-time (first children)))
+      (when (second children)
+        (setf (x509-certificate-not-after cert) (parse-time (second children)))))))
+
+(defun parse-tbs-fields (tbs-children cert)
+  "Parse remaining TBS fields: serial, sig-alg, issuer, validity, subject, pubkey."
+  (let ((remaining tbs-children))
+    (when remaining
+      (let ((ver (parse-tbs-version (first remaining))))
+        (when ver (setf (x509-certificate-version cert) ver))
+        (pop remaining)))
+    (when remaining
+      (setf (x509-certificate-serial-number cert) (cl-ssl.asn1:asn1-integer (first remaining)))
+      (pop remaining))
+    (when remaining
+      (setf (x509-certificate-signature-algorithm cert)
+            (parse-algorithm-identifier (first remaining)))
+      (pop remaining))
+    (when remaining
+      (setf (x509-certificate-issuer cert) (parse-name (first remaining)))
+      (pop remaining))
+    (when remaining
+      (parse-tbs-validity (first remaining) cert)
+      (pop remaining))
+    (when remaining
+      (setf (x509-certificate-subject cert) (parse-name (first remaining)))
+      (pop remaining))
+    (when remaining
+      (setf (x509-certificate-public-key cert) (parse-public-key-info (first remaining))))))
+
 (defun parse-certificate (der-bytes)
   "Parse X.509 certificate from DER bytes."
   (let ((cert (make-x509-certificate)))
-    ;; Parse outer SEQUENCE
     (let ((outer (cl-ssl.asn1:parse-asn1-sequence der-bytes 0)))
-      (unless outer
-        (error "Invalid certificate: cannot parse outer sequence"))
+      (unless outer (error "Invalid certificate: cannot parse outer sequence"))
       (let ((outer-children (cl-ssl.asn1:asn1-sequence outer)))
         (unless (>= (length outer-children) 3)
           (error "Invalid certificate: expected 3 elements in outer sequence"))
-        ;; Store raw TBS for signature verification
-        (let ((tbs-element (first outer-children)))
-          (setf (x509-certificate-raw-tbs cert)
-                (cl-ssl.asn1:asn1-element-value tbs-element))
-          ;; Parse TBS Certificate children
-          (let ((tbs-children (cl-ssl.asn1:asn1-sequence tbs-element)))
-            (unless tbs-children
-              (error "Invalid certificate: cannot parse TBS certificate"))
-            ;; Version (optional, context-specific [0])
-            (let ((remaining tbs-children))
-              (when remaining
-                (let ((first-child (first remaining)))
-                  (when (and (eql (cl-ssl.asn1:asn1-tag-class (cl-ssl.asn1:asn1-element-tag first-child)) 2)
-                             (= (cl-ssl.asn1:asn1-tag-number (cl-ssl.asn1:asn1-element-tag first-child)) 0))
-                    ;; [0] EXPLICIT wrapper: parse inner INTEGER
-                    (let ((inner (cl-ssl.asn1:parse-asn1
-                                  (cl-ssl.asn1:asn1-element-value first-child) 0)))
-                      (when inner
-                        (setf (x509-certificate-version cert)
-                              (1+ (cl-ssl.asn1:asn1-integer inner)))))
-                    (pop remaining))))
-              ;; Serial number
-              (when remaining
-                (setf (x509-certificate-serial-number cert)
-                      (cl-ssl.asn1:asn1-integer (first remaining)))
-                (pop remaining))
-              ;; Signature algorithm
-              (when remaining
-                (setf (x509-certificate-signature-algorithm cert)
-                      (parse-algorithm-identifier (first remaining)))
-                (pop remaining))
-              ;; Issuer
-              (when remaining
-                (setf (x509-certificate-issuer cert)
-                      (parse-name (first remaining)))
-                (pop remaining))
-              ;; Validity
-              (when remaining
-                (let* ((validity (first remaining))
-                       (validity-children (cl-ssl.asn1:asn1-sequence validity)))
-                  (when validity-children
-                    (setf (x509-certificate-not-before cert)
-                          (parse-time (first validity-children)))
-                    (when (second validity-children)
-                      (setf (x509-certificate-not-after cert)
-                            (parse-time (second validity-children)))))
-                  (pop remaining)))
-              ;; Subject
-              (when remaining
-                (setf (x509-certificate-subject cert)
-                      (parse-name (first remaining)))
-                (pop remaining))
-              ;; Subject public key info
-              (when remaining
-                (setf (x509-certificate-public-key cert)
-                      (parse-public-key-info (first remaining)))
-                (pop remaining)))))))
+        (setf (x509-certificate-raw-tbs cert)
+              (cl-ssl.asn1:asn1-element-value (first outer-children)))
+        (let ((tbs-children (cl-ssl.asn1:asn1-sequence (first outer-children))))
+          (unless tbs-children
+            (error "Invalid certificate: cannot parse TBS certificate"))
+          (parse-tbs-fields tbs-children cert))))
     cert))
 
 (defun parse-algorithm-identifier (element)
@@ -130,6 +144,8 @@
 (defun parse-public-key-info (element)
   "Parse SubjectPublicKeyInfo."
   (let ((children (cl-ssl.asn1:asn1-sequence element)))
+    (format t "DEBUG parse-pubkey: children=~A~%" (length children))
+    (force-output)
     (when (>= (length children) 2)
       (let ((algorithm (parse-algorithm-identifier (first children)))
             (public-key (cl-ssl.asn1:asn1-bit-string (second children))))

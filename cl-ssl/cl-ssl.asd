@@ -2,7 +2,7 @@
   :description "Pure Common Lisp TLS 1.2 implementation"
   :author "Azamat S. Kalimoulline"
   :license "MIT"
-  :depends-on (#:ironclad #:flexi-streams #:bordeaux-threads)
+  :depends-on (#:ironclad #:flexi-streams #:bordeaux-threads #:cl-base64)
   :serial t
   :components ((:module "src"
                 :serial t

@@ -247,3 +247,105 @@ Returns (values write-state read-state)."
          (p (ironclad:ec-decode-point curve peer-public-key-bytes))
          (shared (ironclad:ec-scalar-mult p s)))
     (ironclad:ec-encode-point shared)))
+
+;;; ECDSA signing (for ServerKeyExchange, RFC 5246 Section 4.7)
+
+(defun sign-ecdsa (private-key-x data &optional (curve :secp256r1))
+  "Sign DATA with ECDSA using private key. Returns (values r s) as byte vectors."
+  (let* ((hash (sha256 data))
+         (key (ironclad:make-private-key curve :x private-key-x))
+         (sig (ironclad:sign-message key hash)))
+    (let ((destructured (ironclad:destructure-signature curve sig)))
+      (values (getf destructured :r)
+              (getf destructured :s)))))
+
+(defun verify-ecdsa (public-key-bytes data r s &optional (curve :secp256r1))
+  "Verify ECDSA signature on DATA using public key."
+  (let* ((hash (sha256 data))
+         (pub (ironclad:make-public-key curve :y public-key-bytes))
+         (sig (ironclad:make-signature curve :r r :s s)))
+    (ironclad:verify-signature pub hash sig)))
+
+(defun encode-ecdsa-signature (r s)
+  "Encode ECDSA signature as raw TLS Signature body (no outer length prefix)."
+  (let* ((r-len (length r))
+         (s-len (length s))
+         (total (+ 2 r-len 2 s-len))
+         (result (make-array total :element-type '(unsigned-byte 8)))
+         (pos 0))
+    ;; r integer
+    (setf (aref result pos) (logand (ash r-len -8) #xFF)) (incf pos)
+    (setf (aref result pos) (logand r-len #xFF)) (incf pos)
+    (replace result r :start1 pos) (incf pos r-len)
+    ;; s integer
+    (setf (aref result pos) (logand (ash s-len -8) #xFF)) (incf pos)
+    (setf (aref result pos) (logand s-len #xFF)) (incf pos)
+    (replace result s :start1 pos)
+    result))
+
+(defun decode-ecdsa-signature (sig-bytes)
+  "Decode raw ECDSA signature (r || s integers) to (values r s)."
+  (let ((pos 0))
+    ;; r integer
+    (let ((r-len (logior (ash (aref sig-bytes pos) 8) (aref sig-bytes (1+ pos)))))
+      (incf pos 2)
+      (let ((r (make-array r-len :element-type '(unsigned-byte 8))))
+        (replace r sig-bytes :start1 0 :start2 pos :end2 (+ pos r-len))
+        (incf pos r-len)
+        ;; s integer
+        (let ((s-len (logior (ash (aref sig-bytes pos) 8) (aref sig-bytes (1+ pos)))))
+          (incf pos 2)
+          (let ((s (make-array s-len :element-type '(unsigned-byte 8))))
+            (replace s sig-bytes :start1 0 :start2 pos :end2 (+ pos s-len))
+            (values r s)))))))
+
+(defun make-signed-server-key-exchange (private-key-x client-random server-random ecdh-params)
+  "Create ServerKeyExchange with signature over client_random + server_random + params."
+  (let ((data-to-sign (concatenate '(vector (unsigned-byte 8))
+                                    client-random server-random ecdh-params)))
+    (multiple-value-bind (r s)
+        (sign-ecdsa private-key-x data-to-sign)
+      (let ((sig-bytes (encode-ecdsa-signature r s)))
+        ;; ServerKeyExchange payload: params + hash_algorithm(1) + signature(2+len)
+        (let ((result (make-array (+ (length ecdh-params) 1 2 (length sig-bytes))
+                                  :element-type '(unsigned-byte 8)))
+              (pos 0))
+          ;; ECDH parameters (curve type + named curve + public key)
+          (replace result ecdh-params :start1 pos) (incf pos (length ecdh-params))
+          ;; Hash algorithm (SHA-256 = 4)
+          (setf (aref result pos) #x04) (incf pos)
+          ;; Signature length
+          (setf (aref result pos) (logand (ash (length sig-bytes) -8) #xFF)) (incf pos)
+          (setf (aref result pos) (logand (length sig-bytes) #xFF)) (incf pos)
+          ;; Signature
+          (replace result sig-bytes :start1 pos)
+          result)))))
+
+(defun verify-server-key-exchange-signature (server-pub-key client-random server-random ske-payload)
+  "Verify ServerKeyExchange signature. Returns T if valid."
+  (let ((pos 0))
+    ;; Parse ECDH params: curve_type(1) + named_curve(2) + key_len(1) + key
+    (let ((curve-type (aref ske-payload pos)))
+      (incf pos)
+      (let ((named-curve (logior (ash (aref ske-payload pos) 8)
+                                  (aref ske-payload (1+ pos)))))
+        (incf pos 2)
+        (let ((key-len (aref ske-payload pos)))
+          (incf pos)
+          (let ((ecdh-params (subseq ske-payload 0 (+ 1 2 1 key-len))))
+            (incf pos key-len)
+            ;; Hash algorithm
+            (let ((hash-algo (aref ske-payload pos)))
+              (incf pos)
+              ;; Signature
+              (let ((sig-len (logior (ash (aref ske-payload pos) 8)
+                                      (aref ske-payload (1+ pos)))))
+                (incf pos 2)
+                (let ((sig-bytes (subseq ske-payload pos (+ pos sig-len))))
+                  ;; Parse signature
+                  (multiple-value-bind (r s)
+                      (decode-ecdsa-signature sig-bytes)
+                    ;; Verify
+                    (let ((data-to-verify (concatenate '(vector (unsigned-byte 8))
+                                                        client-random server-random ecdh-params)))
+                      (verify-ecdsa server-pub-key data-to-verify r s))))))))))))

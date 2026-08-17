@@ -23,6 +23,9 @@
             #:handshake-state-write-state
             #:handshake-state-read-state
             #:handshake-state-handshake-messages
+            #:handshake-state-server-certificate
+            #:handshake-state-server-key-pub
+           #:append-handshake-message
            #:negotiate-alpn
            #:encode-alpn
            #:decode-alpn
@@ -113,6 +116,7 @@
 (defpackage #:cl-ssl.x509
   (:use #:cl)
   (:export #:parse-certificate
+           #:pem-decode
            #:x509-certificate-version
            #:x509-certificate-serial-number
            #:x509-certificate-signature-algorithm
@@ -150,7 +154,13 @@
            #:cipher-suite-enc-key-length
            #:cipher-suite-iv-length
            #:derive-cipher-states
-           #:compute-verify-data))
+           #:compute-verify-data
+           #:sign-ecdsa
+           #:verify-ecdsa
+           #:encode-ecdsa-signature
+           #:decode-ecdsa-signature
+           #:make-signed-server-key-exchange
+           #:verify-server-key-exchange-signature))
 
 (defpackage #:cl-ssl.record
   (:use #:cl)
