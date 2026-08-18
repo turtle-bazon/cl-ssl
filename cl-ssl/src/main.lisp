@@ -178,13 +178,9 @@
   (verify-finished-message stream hs-state master-secret "server finished"))
 
 (defun send-client-key-exchange (stream hs-state public-key-bytes)
-  "Send ClientKeyExchange message."
-  (let ((payload (make-array (+ 1 (length public-key-bytes))
-                             :element-type '(unsigned-byte 8))))
-    (setf (aref payload 0) (length public-key-bytes))
-    (replace payload public-key-bytes :start1 1)
-    (send-handshake-record stream hs-state
-                           (cl-ssl.handshake::encode-client-key-exchange payload))))
+  "Send ClientKeyExchange message. encode-client-key-exchange adds the length prefix."
+  (send-handshake-record stream hs-state
+                         (cl-ssl.handshake::encode-client-key-exchange public-key-bytes)))
 
 (defun send-client-finished (stream hs-state master-secret)
   "Send client ChangeCipherSpec and Finished."
