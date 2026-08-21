@@ -4,13 +4,16 @@
 
 (defstruct tls-context
   certificate       ; X.509 certificate (DER bytes)
-  private-key       ; RSA/ECC private key
+  private-key       ; ironclad RSA/ECC private key object
+  private-key-plist ; parsed key plist (:type :n :e :d :p :q ...)
   protocols         ; list of supported protocols
   cipher-suites     ; list of supported cipher suites
   alpn-protocols    ; ALPN protocols to negotiate
   negotiated-alpn   ; negotiated ALPN protocol
   verify-mode       ; :none, :peer, :fail-if-no-peer-cert
-  ca-certificates   ; trusted CA certificates
+  ca-certificates   ; trusted CA certificates (hash table)
+  ca-cert-paths     ; list of PEM file paths to load
+  hostname          ; server hostname for verification
   session-cache     ; session cache for resumption
   handshake-state   ; current handshake state
   read-state        ; current read cipher state
@@ -20,12 +23,19 @@
 (defun make-default-context ()
   "Create TLS context with default settings."
   (make-tls-context
-   :protocols '(:tls-1.2)
-   :cipher-suites (list +tls-ecdhe-rsa-with-aes-128-gcm-sha256+
+   :protocols '(:tls-1.0 :tls-1.1 :tls-1.2 :tls-1.3)
+   :cipher-suites (list +tls13-aes-128-gcm-sha256+
+                        +tls13-aes-256-gcm-sha384+
+                        +tls-ecdhe-rsa-with-aes-128-gcm-sha256+
                         +tls-ecdhe-rsa-with-aes-256-gcm-sha384+
                         +tls-rsa-with-aes-128-gcm-sha256+
-                        +tls-rsa-with-aes-256-gcm-sha384+)
+                        +tls-rsa-with-aes-256-gcm-sha384+
+                        +tls-ecdhe-rsa-with-aes-128-cbc-sha+
+                        +tls-ecdhe-rsa-with-aes-256-cbc-sha+
+                        +tls-rsa-with-aes-128-cbc-sha+
+                        +tls-rsa-with-aes-256-cbc-sha+)
    :verify-mode :none
+   :ca-certificates (cl-ssl.x509:make-default-ca-store)
    :session-cache (make-hash-table :test 'equal)))
 
 (defun tls-context-add-protocol (ctx protocol)
@@ -43,19 +53,62 @@
   (setf (tls-context-alpn-protocols ctx) protocols)
   ctx)
 
+(defun tls-context-set-hostname (ctx hostname)
+  "Set hostname for server name verification."
+  (setf (tls-context-hostname ctx) hostname)
+  ctx)
+
 (defun tls-context-load-certificate (ctx cert-path)
-  "Load X.509 certificate from file."
+  "Load X.509 certificate from file. Handles PEM and DER formats."
   (with-open-file (stream cert-path :element-type '(unsigned-byte 8))
     (let ((bytes (make-array (file-length stream) :element-type '(unsigned-byte 8))))
       (read-sequence bytes stream)
-      (setf (tls-context-certificate ctx) bytes)))
+      ;; Decode PEM to DER for storage (TLS handshake sends DER)
+      (setf (tls-context-certificate ctx)
+            (cl-ssl.x509:pem-decode bytes))))
   ctx)
 
 (defun tls-context-load-private-key (ctx key-path)
-  "Load private key from file (PEM or DER)."
-  ;; For now, assume DER format
+  "Load private key from file (PEM or DER). Parses PKCS#1/PKCS#8 and creates ironclad key."
   (with-open-file (stream key-path :element-type '(unsigned-byte 8))
     (let ((bytes (make-array (file-length stream) :element-type '(unsigned-byte 8))))
       (read-sequence bytes stream)
-      (setf (tls-context-private-key ctx) bytes)))
+      (let ((parsed (cl-ssl.x509:parse-private-key bytes)))
+        (when parsed
+          (setf (tls-context-private-key-plist ctx) parsed)
+          (let ((type (getf parsed :type)))
+            (case type
+              (:rsa
+               (setf (tls-context-private-key ctx)
+                     (cl-ssl.crypto:make-rsa-private-key
+                      (getf parsed :n)
+                      (getf parsed :e)
+                      (getf parsed :d)
+                      (getf parsed :p)
+                      (getf parsed :q)
+                      (getf parsed :d-p)
+                      (getf parsed :d-q)
+                      (getf parsed :q-inv))))
+              (otherwise
+               (setf (tls-context-private-key ctx) parsed))))))))
+  ctx)
+
+;;; CA certificate management
+
+(defun tls-context-load-ca-certificates (ctx path)
+  "Load CA certificates from PEM file or directory into context."
+  (let ((store (or (tls-context-ca-certificates ctx)
+                   (cl-ssl.x509:make-ca-store))))
+    (if (or (pathname-name path) (pathname-type path))
+        ;; It's a file, load as single PEM bundle
+        (cl-ssl.x509:ca-store-load-pem store path)
+        ;; It's a directory, load all .pem files
+        (dolist (file (directory (merge-pathnames "*.pem" path)))
+          (cl-ssl.x509:ca-store-load-pem store file)))
+    (setf (tls-context-ca-certificates ctx) store))
+  ctx)
+
+(defun tls-context-set-verify-mode (ctx mode)
+  "Set certificate verification mode. MODE is :none, :peer, or :fail-if-no-peer-cert."
+  (setf (tls-context-verify-mode ctx) mode)
   ctx)

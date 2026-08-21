@@ -10,7 +10,8 @@
            #:handshake-client-key-exchange
            #:handshake-change-cipher-spec
            #:handshake-finished
-            #:handshake-state-negotiated-alpn
+             #:handshake-state-negotiated-alpn
+             #:handshake-state-hostname
             #:handshake-state-cipher-suite
             #:handshake-state-server-random
             #:handshake-state-client-random
@@ -53,25 +54,63 @@
            #:+handshake-client-key-exchange+
            #:+handshake-change-cipher-spec+
            #:+handshake-finished+
-           #:+tls-version-1-2+
-           #:+tls-ecdhe-rsa-with-aes-128-gcm-sha256+
-           #:+tls-ecdhe-rsa-with-aes-256-gcm-sha384+
-           #:+tls-rsa-with-aes-128-gcm-sha256+
-           #:+tls-rsa-with-aes-256-gcm-sha384+
-           #:+tls-ecdhe-ecdsa-with-aes-128-gcm-sha256+
-           #:+tls-ecdhe-ecdsa-with-aes-256-gcm-sha384+))
+            #:+tls-version-1-0+
+            #:+tls-version-1-1+
+            #:+tls-version-1-2+
+            #:+tls-version-1-3+
+            #:+tls-rsa-with-aes-128-cbc-sha+
+            #:+tls-rsa-with-aes-256-cbc-sha+
+            #:+tls-rsa-with-aes-128-cbc-sha256+
+            #:+tls-rsa-with-aes-128-gcm-sha256+
+            #:+tls-rsa-with-aes-256-gcm-sha384+
+            #:+tls-ecdhe-rsa-with-aes-128-cbc-sha+
+            #:+tls-ecdhe-rsa-with-aes-256-cbc-sha+
+            #:+tls-ecdhe-rsa-with-aes-128-cbc-sha256+
+            #:+tls-ecdhe-rsa-with-aes-256-cbc-sha384+
+            #:+tls-ecdhe-rsa-with-aes-128-gcm-sha256+
+            #:+tls-ecdhe-rsa-with-aes-256-gcm-sha384+
+            #:+tls-ecdhe-ecdsa-with-aes-128-gcm-sha256+
+            #:+tls-ecdhe-ecdsa-with-aes-256-gcm-sha384+
+            #:+tls-ecdhe-ecdsa-with-aes-128-cbc-sha+
+            #:+tls-ecdhe-ecdsa-with-aes-256-cbc-sha+
+            #:+tls13-aes-128-gcm-sha256+
+            #:+tls13-aes-256-gcm-sha384+
+            #:+tls13-chacha20-poly1305-sha256+
+            #:+tls13-aes-128-ccm-sha256+
+            #:+tls13-aes-128-ccm-8-sha256+))
 
 (defpackage #:cl-ssl
   (:use #:cl)
   (:import-from #:cl-ssl.handshake
-                #:+tls-ecdhe-rsa-with-aes-128-gcm-sha256+
-                #:+tls-ecdhe-rsa-with-aes-256-gcm-sha384+
+                #:+tls-version-1-0+
+                #:+tls-version-1-1+
+                #:+tls-version-1-2+
+                #:+tls-version-1-3+
+                #:+tls-rsa-with-aes-128-cbc-sha+
+                #:+tls-rsa-with-aes-256-cbc-sha+
+                #:+tls-rsa-with-aes-128-cbc-sha256+
                 #:+tls-rsa-with-aes-128-gcm-sha256+
                 #:+tls-rsa-with-aes-256-gcm-sha384+
+                #:+tls-ecdhe-rsa-with-aes-128-cbc-sha+
+                #:+tls-ecdhe-rsa-with-aes-256-cbc-sha+
+                #:+tls-ecdhe-rsa-with-aes-128-cbc-sha256+
+                #:+tls-ecdhe-rsa-with-aes-256-cbc-sha384+
+                #:+tls-ecdhe-rsa-with-aes-128-gcm-sha256+
+                #:+tls-ecdhe-rsa-with-aes-256-gcm-sha384+
                 #:+tls-ecdhe-ecdsa-with-aes-128-gcm-sha256+
                 #:+tls-ecdhe-ecdsa-with-aes-256-gcm-sha384+
-                #:+tls-version-1-2+)
+                #:+tls-ecdhe-ecdsa-with-aes-128-cbc-sha+
+                #:+tls-ecdhe-ecdsa-with-aes-256-cbc-sha+
+                #:+tls13-aes-128-gcm-sha256+
+                #:+tls13-aes-256-gcm-sha384+
+                #:+tls13-chacha20-poly1305-sha256+
+                #:+tls13-aes-128-ccm-sha256+
+                #:+tls13-aes-128-ccm-8-sha256+)
   (:export #:make-tls-context
+           #:make-default-context
+           #:tls13-send-new-session-ticket
+           #:tls13-recv-new-session-ticket
+           #:tls-context-session-cache
            #:tls-handshake
            #:tls-encrypt
            #:tls-decrypt
@@ -80,14 +119,30 @@
            #:tls-context-protocols
            #:tls-context-certificate
            #:tls-context-private-key
+           #:tls-context-private-key-plist
+           #:tls-context-cipher-suites
            #:tls-context-alpn-protocols
            #:tls-context-negotiated-alpn
+           #:tls-context-hostname
            #:tls-context-load-certificate
            #:tls-context-load-private-key
+           #:tls-context-load-ca-certificates
+           #:tls-context-set-verify-mode
+           #:tls-context-set-hostname
+           #:tls-context-verify-mode
+           #:tls-context-ca-certificates
            #:tls-context-write-state
            #:tls-context-read-state
            #:tls-context-handshake-state
-           #:tls-context-stream))
+           #:tls-context-stream
+           #:tls-context-verify-mode
+           #:tls-context-ca-certificates
+           #:make-tls-listen-socket
+           #:tls-accept-connection
+           #:tls-server-loop
+           #:tls-connect
+           #:tls-send-application-data
+           #:tls-receive-application-data))
 
 (defpackage #:cl-ssl.asn1
   (:use #:cl)
@@ -117,6 +172,12 @@
   (:use #:cl)
   (:export #:parse-certificate
            #:pem-decode
+           #:parse-private-key
+           #:parse-rsa-private-key
+           #:parse-pkcs8-private-key
+           #:parse-rsa-public-key
+           #:pem-decode-private-key
+           #:rsa-private-key-to-integer-list
            #:x509-certificate-version
            #:x509-certificate-serial-number
            #:x509-certificate-signature-algorithm
@@ -125,14 +186,47 @@
            #:x509-certificate-not-before
            #:x509-certificate-not-after
            #:x509-certificate-public-key
-           #:x509-certificate-signature))
+            #:x509-certificate-signature-bytes
+            #:x509-certificate-raw-tbs
+            #:x509-certificate-raw-der
+            #:x509-certificate-extensions
+            #:verify-hostname
+            #:parse-subject-alt-names
+            #:extract-cn
+            #:hostname-matches-p
+            #:verify-certificate-signature
+            #:verify-certificate-chain
+            #:verify-certificate-hostname
+            #:check-certificate-validity
+            #:has-basic-constraints-ca-p
+            #:self-signed-p
+            #:cert-issuer-matches-p
+            #:make-ca-store
+            #:ca-store-add-cert
+            #:ca-store-load-pem
+            #:ca-store-find-issuer
+            #:make-default-ca-store
+            #:load-pem-bundle
+            #:signature-algorithm-hash
+            #:signature-algorithm-type
+            #:public-key-type
+            #:key-usage-bits
+            #:has-key-usage-p
+            #:extended-key-usages
+            #:rsa-public-key-size
+            #:hostname-matches-p))
 
 (defpackage #:cl-ssl.crypto
   (:use #:cl)
-  (:export #:sha256
+  (:export #:sha1
+           #:sha256
            #:sha384
+           #:sha512
+           #:md5
+           #:hmac-sha1
            #:hmac-sha256
            #:hmac-sha384
+           #:hmac-md5
            #:aes-128-cbc-encrypt
            #:aes-128-cbc-decrypt
            #:aes-256-cbc-encrypt
@@ -149,20 +243,57 @@
            #:key-expansion
            #:p-hash
            #:compute-record-mac
-           #:record-encrypt
-           #:record-decrypt
-           #:encode-sequence-number
-           #:cipher-suite-mac-key-length
-           #:cipher-suite-enc-key-length
-           #:cipher-suite-iv-length
-           #:derive-cipher-states
-           #:compute-verify-data
-           #:sign-ecdsa
+            #:record-encrypt
+            #:record-decrypt
+            #:encode-sequence-number
+            #:cipher-suite-mac-key-length
+            #:cipher-suite-enc-key-length
+            #:cipher-suite-iv-length
+            #:cipher-suite-mac-output-length
+            #:cipher-suite-mac-hash-type
+            #:cipher-suite-aes-bits
+            #:tls-version-prf-hash
+            #:derive-cipher-states
+            #:compute-verify-data
+            #:sign-ecdsa
            #:verify-ecdsa
            #:encode-ecdsa-signature
            #:decode-ecdsa-signature
            #:make-signed-server-key-exchange
-           #:verify-server-key-exchange-signature))
+           #:verify-server-key-exchange-signature
+            #:make-rsa-private-key
+            #:make-rsa-public-key
+            #:rsa-decrypt
+            #:rsa-encrypt
+            #:rsa-verify
+            #:rsa-sign
+            #:rsa-key-bits
+            #:generate-pre-master-secret
+            #:rsa-encrypt-pre-master-secret
+            #:rsa-decrypt-pre-master-secret
+            #:hkdf-extract
+            #:hkdf-expand
+            #:hkdf
+            #:tls13-extract-secret
+            #:tls13-expand-secret
+            #:tls13-derive-secret
+            #:tls13-derive-traffic-secret
+            #:tls13-derive-traffic-key
+            #:tls13-derive-traffic-iv
+            #:tls13-build-nonce
+            #:tls13-record-encrypt
+            #:tls13-record-decrypt
+            #:aes-256-gcm-encrypt
+            #:aes-256-gcm-decrypt
+            #:tls13-compute-finished-key
+            #:tls13-compute-finished-verify-data
+            #:tls13-certificate-verify-content
+            #:tls13-sign-certificate-verify
+            #:tls13-verify-certificate-verify
+            #:+tls13-cert-verify-context-server+
+            #:+tls13-cert-verify-context-client+
+            #:+tls13-sig-algo-ecdsa-secp256r1-sha256+
+            #:+tls13-sig-algo-rsa-pss-rsae-sha256+))
 
 (defpackage #:cl-ssl.record
   (:use #:cl)

@@ -3,7 +3,13 @@
 ;;; PEM decoding (RFC 7468)
 
 (defun pem-decode (bytes)
-  "Decode PEM bytes to DER. If not PEM, return bytes unchanged."
+  "Decode PEM bytes to DER. If not PEM, return bytes unchanged.
+Checks for the ASCII BEGIN marker before attempting text decoding so
+binary DER input never trips the UTF-8 decoder."
+  ;; Fast path: look for "-----BEGIN" in raw bytes (all ASCII)
+  (let ((marker (map '(vector (unsigned-byte 8)) #'char-code "-----BEGIN")))
+    (unless (search marker bytes)
+      (return-from pem-decode bytes)))
   (let ((text (flexi-streams:octets-to-string bytes :external-format :utf-8)))
     (let ((start (search "-----BEGIN" text)))
       (unless start (return-from pem-decode bytes))
@@ -28,8 +34,10 @@
   not-before
   not-after
   public-key
-  signature
-  raw-tbs)
+  signature-bytes     ; raw signature octets
+  raw-tbs             ; TBS certificate value bytes (for signing)
+  raw-der             ; full DER-encoded certificate
+  extensions)         ; list of parsed extension elements
 
 ;;; Algorithm OIDs
 (defvar *rsa-encryption-oid* '(1 2 840 113549 1 1 1))
@@ -61,7 +69,7 @@
         (setf (x509-certificate-not-after cert) (parse-time (second children)))))))
 
 (defun parse-tbs-fields (tbs-children cert)
-  "Parse remaining TBS fields: serial, sig-alg, issuer, validity, subject, pubkey."
+  "Parse remaining TBS fields: serial, sig-alg, issuer, validity, subject, pubkey, extensions."
   (let ((remaining tbs-children))
     (when remaining
       (let ((ver (parse-tbs-version (first remaining))))
@@ -84,11 +92,30 @@
       (setf (x509-certificate-subject cert) (parse-name (first remaining)))
       (pop remaining))
     (when remaining
-      (setf (x509-certificate-public-key cert) (parse-public-key-info (first remaining))))))
+      (setf (x509-certificate-public-key cert) (parse-public-key-info (first remaining)))
+      (pop remaining))
+    ;; Skip optional issuerUID [1], subjectUID [2] if present
+    (loop while (and remaining
+                     (>= (cl-ssl.asn1:asn1-tag-number
+                          (cl-ssl.asn1:asn1-element-tag (first remaining))) 1)
+                     (<= (cl-ssl.asn1:asn1-tag-number
+                          (cl-ssl.asn1:asn1-element-tag (first remaining))) 2))
+          do (pop remaining))
+    ;; Parse extensions [3] if present
+    (when (and remaining
+               (eql (cl-ssl.asn1:asn1-tag-class (cl-ssl.asn1:asn1-element-tag (first remaining))) 2)
+               (= (cl-ssl.asn1:asn1-tag-number (cl-ssl.asn1:asn1-element-tag (first remaining))) 3))
+      (let* ((ext-elem (first remaining))
+             (inner (cl-ssl.asn1:parse-asn1-sequence
+                     (cl-ssl.asn1:asn1-element-value ext-elem) 0)))
+        (when inner
+          (setf (x509-certificate-extensions cert)
+                (cl-ssl.asn1:asn1-sequence inner)))))))
 
 (defun parse-certificate (der-bytes)
   "Parse X.509 certificate from DER bytes."
   (let ((cert (make-x509-certificate)))
+    (setf (x509-certificate-raw-der cert) der-bytes)
     (let ((outer (cl-ssl.asn1:parse-asn1-sequence der-bytes 0)))
       (unless outer (error "Invalid certificate: cannot parse outer sequence"))
       (let ((outer-children (cl-ssl.asn1:asn1-sequence outer)))
@@ -96,6 +123,14 @@
           (error "Invalid certificate: expected 3 elements in outer sequence"))
         (setf (x509-certificate-raw-tbs cert)
               (cl-ssl.asn1:asn1-element-value (first outer-children)))
+        ;; Parse signature algorithm (2nd element)
+        (setf (x509-certificate-signature-algorithm cert)
+              (parse-algorithm-identifier (second outer-children)))
+        ;; Parse signature (3rd element - BIT STRING)
+        (multiple-value-bind (sig-bytes unused-bits)
+            (cl-ssl.asn1:asn1-bit-string (third outer-children))
+          (declare (ignore unused-bits))
+          (setf (x509-certificate-signature-bytes cert) sig-bytes))
         (let ((tbs-children (cl-ssl.asn1:asn1-sequence (first outer-children))))
           (unless tbs-children
             (error "Invalid certificate: cannot parse TBS certificate"))
@@ -168,3 +203,520 @@
     ((equal alg-oid *ecdsa-with-sha256-oid*) :ecdsa-sha256)
     ((equal alg-oid *ecdsa-with-sha384-oid*) :ecdsa-sha384)
     (t :unknown)))
+
+;;; X.509 Extensions parsing (SAN, CN for hostname verification)
+
+(defun parse-subject-alt-names (certificate)
+  "Parse Subject Alternative Names from certificate extensions.
+Returns list of dNSName strings or NIL."
+  (let ((extensions (x509-certificate-extensions certificate))
+        (san-oid '(2 5 29 17))
+        (result nil))
+    (dolist (ext extensions)
+      (let ((ext-children (cl-ssl.asn1:asn1-sequence ext)))
+        (when (and ext-children (>= (length ext-children) 2))
+          (let ((oid (cl-ssl.asn1:asn1-object-identifier (first ext-children))))
+            (when (equal oid san-oid)
+              (let* ((extn-value (cl-ssl.asn1:asn1-octet-string (second ext-children)))
+                     (san-seq (cl-ssl.asn1:parse-asn1-sequence extn-value 0)))
+                (when san-seq
+                  (dolist (name (cl-ssl.asn1:asn1-sequence san-seq))
+                    ;; dNSName is context-specific [2], primitive
+                    (when (and (= (cl-ssl.asn1:asn1-tag-class (cl-ssl.asn1:asn1-element-tag name)) 2)
+                               (= (cl-ssl.asn1:asn1-tag-number (cl-ssl.asn1:asn1-element-tag name)) 2)
+                               (not (cl-ssl.asn1:asn1-tag-constructed (cl-ssl.asn1:asn1-element-tag name))))
+                      (push (map 'string #'code-char
+                                 (cl-ssl.asn1:asn1-element-value name))
+                            result))))))))))
+    (nreverse result)))
+
+(defun extract-cn (name-alist)
+  "Extract Common Name from a parsed X.500 Name (alist of OID . value).
+Returns the CN string or NIL."
+  (let ((cn-oid '(2 5 4 3)))
+    (dolist (pair name-alist)
+      (when (equal (car pair) cn-oid)
+        (return (cdr pair))))))
+
+(defun verify-hostname (certificate hostname)
+  "Verify that HOSTNAME matches the certificate's SAN or CN.
+Returns T if verified, NIL otherwise."
+  (let ((sans (parse-subject-alt-names certificate))
+        (cn (extract-cn (x509-certificate-subject certificate))))
+    ;; RFC 6125: check SANs first, then fall back to CN
+    (or (dolist (san sans)
+          (when (hostname-matches-p san hostname)
+            (return t)))
+        (when cn
+          (hostname-matches-p cn hostname)))))
+
+(defun hostname-matches-p (pattern hostname)
+  "Check if HOSTNAME matches a certificate name pattern.
+Supports exact match and wildcard matching (RFC 6125 Section 6.4.3).
+A wildcard matches exactly ONE leftmost label: *.example.com matches
+foo.example.com but NOT a.b.example.com or example.com."
+  (flet ((split-labels (s)
+           (loop for start = 0 then (1+ end)
+                 for end = (position #\. s :start start)
+                 collect (subseq s start (or end (length s)))
+                 until (null end))))
+    (cond
+      ;; Exact match (case-insensitive per RFC 6125)
+      ((string-equal pattern hostname) t)
+      ;; Wildcard pattern: *.<domain> must consume exactly one label
+      ((and (>= (length pattern) 2)
+            (char= (char pattern 0) #\*)
+            (char= (char pattern 1) #\.))
+       (let* ((host-labels (split-labels (string-downcase hostname)))
+              (pattern-labels (split-labels (string-downcase pattern))))
+         ;; pattern = ["*", rest...]; hostname = [label, rest...] with same tail
+         (and (>= (length host-labels) (length pattern-labels))
+              (plusp (length (first host-labels)))   ; non-empty label
+              (notany #'(lambda (c) (char= c #\.)) (first host-labels))
+              (equal (rest host-labels) (rest pattern-labels)))))
+      (t nil))))
+
+;;; RSA private key parsing (PKCS#1 RSAPrivateKey, RFC 8017)
+
+(defun parse-rsa-private-key (der-bytes)
+  "Parse PKCS#1 RSAPrivateKey from DER bytes.
+Returns plist with :n :e :d :p :q :dP :dQ :qInv or NIL on error."
+  (let ((seq (cl-ssl.asn1:parse-asn1-sequence der-bytes 0)))
+    (unless seq (return-from parse-rsa-private-key nil))
+    (let ((children (cl-ssl.asn1:asn1-sequence seq)))
+      (unless (and children (>= (length children) 9))
+        (return-from parse-rsa-private-key nil))
+      (let ((version (cl-ssl.asn1:asn1-integer (first children))))
+        (unless (= version 0)
+          (return-from parse-rsa-private-key nil))
+        (list :n (cl-ssl.asn1:asn1-integer (second children))
+              :e (cl-ssl.asn1:asn1-integer (third children))
+              :d (cl-ssl.asn1:asn1-integer (fourth children))
+              :p (cl-ssl.asn1:asn1-integer (fifth children))
+              :q (cl-ssl.asn1:asn1-integer (sixth children))
+              :d-p (cl-ssl.asn1:asn1-integer (seventh children))
+              :d-q (cl-ssl.asn1:asn1-integer (eighth children))
+              :q-inv (cl-ssl.asn1:asn1-integer (ninth children)))))))
+
+(defun parse-pkcs8-private-key (der-bytes)
+  "Parse PKCS#8 PrivateKeyInfo envelope. Returns plist with :algorithm :private-key-bytes
+or NIL. For RSA, :private-key-bytes is PKCS#1 RSAPrivateKey DER."
+  (let ((seq (cl-ssl.asn1:parse-asn1-sequence der-bytes 0)))
+    (unless seq (return-from parse-pkcs8-private-key nil))
+    (let ((children (cl-ssl.asn1:asn1-sequence seq)))
+      (unless (and children (>= (length children) 3))
+        (return-from parse-pkcs8-private-key nil))
+      (let ((version (cl-ssl.asn1:asn1-integer (first children)))
+            (algo-children (cl-ssl.asn1:asn1-sequence (second children)))
+            (private-key-octets (cl-ssl.asn1:asn1-octet-string (third children))))
+        (unless (= version 0)
+          (return-from parse-pkcs8-private-key nil))
+        (unless algo-children
+          (return-from parse-pkcs8-private-key nil))
+        (let ((algo-oid (cl-ssl.asn1:asn1-object-identifier (first algo-children))))
+          (list :algorithm (algorithm-name algo-oid)
+                :private-key-bytes private-key-octets))))))
+
+(defun pem-decode-private-key (bytes)
+  "Decode PEM-encoded private key to DER bytes. Handles RSA PRIVATE KEY, PRIVATE KEY, ENCRYPTED PRIVATE KEY."
+  (pem-decode bytes))
+
+(defun parse-private-key (der-or-pem-bytes)
+  "Parse private key from DER or PEM bytes. Returns plist with key components.
+Handles PKCS#1 RSAPrivateKey, PKCS#8 PrivateKeyInfo, and PEM-wrapped formats."
+  (let ((der-bytes (pem-decode der-or-pem-bytes)))
+    ;; Try PKCS#8 first (has algorithm identifier wrapper)
+    (let ((pkcs8 (parse-pkcs8-private-key der-bytes)))
+      (when pkcs8
+        (return-from parse-private-key
+          (let ((inner (parse-rsa-private-key (getf pkcs8 :private-key-bytes))))
+            (when inner (cons :type (cons (getf pkcs8 :algorithm) inner))))))
+      ;; Try raw PKCS#1 RSAPrivateKey
+      (let ((pkcs1 (parse-rsa-private-key der-bytes)))
+        (when pkcs1
+          (return-from parse-private-key
+            (cons :type (cons :rsa pkcs1))))))))
+
+;;; RSA public key parsing (for certificate verification)
+
+(defun public-key-type (pub-info)
+  "Classify a SubjectPublicKeyInfo plist (:algorithm <algo-id> :key-bytes ...).
+Returns :rsa, :ecdsa, or :unknown."
+  (let ((algo (getf pub-info :algorithm)))
+    (let ((oid (typecase algo
+                 (list (getf algo :algorithm))
+                 (t algo))))
+      (cond
+        ((equal oid *rsa-encryption-oid*) :rsa)
+        ((equal oid *ec-public-key-oid*) :ecdsa)
+        (t :unknown)))))
+
+(defun parse-rsa-public-key (der-or-pem-bytes)
+  "Parse RSA public key from SubjectPublicKeyInfo DER bytes or raw
+RSAPublicKey DER (the BIT STRING content). Returns plist with :n :e or NIL."
+  (let ((der-bytes (pem-decode der-or-pem-bytes)))
+    (let ((seq (cl-ssl.asn1:parse-asn1-sequence der-bytes 0)))
+      (unless seq (return-from parse-rsa-public-key nil))
+      (let ((children (cl-ssl.asn1:asn1-sequence seq)))
+        (unless (and children (>= (length children) 2))
+          (return-from parse-rsa-public-key nil))
+        ;; Raw RSAPublicKey: SEQUENCE { n INTEGER, e INTEGER }
+        ;; vs SubjectPublicKeyInfo: SEQUENCE { AlgorithmIdentifier, BIT STRING }
+        (when (= (cl-ssl.asn1:asn1-tag-number
+                  (cl-ssl.asn1:asn1-element-tag (first children)))
+                 cl-ssl.asn1::+tag-integer+)
+          (return-from parse-rsa-public-key
+            (list :n (cl-ssl.asn1:asn1-integer (first children))
+                  :e (cl-ssl.asn1:asn1-integer (second children)))))
+        ;; SubjectPublicKeyInfo: SEQUENCE { AlgorithmIdentifier, BIT STRING }
+        (let ((algo (cl-ssl.asn1:asn1-sequence (first children)))
+              (bit-string (cl-ssl.asn1:asn1-bit-string (second children))))
+          (let ((algo-children (cl-ssl.asn1:asn1-sequence algo)))
+            (unless algo-children
+              (return-from parse-rsa-public-key nil))
+            (let ((algo-oid (cl-ssl.asn1:asn1-object-identifier (first algo-children))))
+              (unless (equal algo-oid *rsa-encryption-oid*)
+                (return-from parse-rsa-public-key nil))
+              ;; Parse the RSAPublicKey inside the bit string
+              (let ((pub-seq (cl-ssl.asn1:parse-asn1-sequence bit-string 0)))
+                (unless pub-seq
+                  (return-from parse-rsa-public-key nil))
+                (let ((pub-children (cl-ssl.asn1:asn1-sequence pub-seq)))
+                  (unless (and pub-children (>= (length pub-children) 2))
+                    (return-from parse-rsa-public-key nil))
+                  (list :n (cl-ssl.asn1:asn1-integer (first pub-children))
+                        :e (cl-ssl.asn1:asn1-integer (second pub-children))))))))))))
+
+(defun rsa-private-key-to-integer-list (key-plist)
+  "Convert RSA private key plist to list of (n e d p q d-p d-q q-inv) integers."
+  (list (getf key-plist :n)
+        (getf key-plist :e)
+        (getf key-plist :d)
+        (getf key-plist :p)
+        (getf key-plist :q)
+        (getf key-plist :d-p)
+        (getf key-plist :d-q)
+        (getf key-plist :q-inv)))
+
+;;; Certificate signature verification
+
+(defun signature-algorithm-hash (sig-alg)
+  "Map signature algorithm plist to hash keyword."
+  (let ((algo (getf sig-alg :algorithm)))
+    (cond
+      ((equal algo *sha256-with-rsa-encryption-oid*) :sha256)
+      ((equal algo *sha384-with-rsa-encryption-oid*) :sha384)
+      ((equal algo *sha512-with-rsa-encryption-oid*) :sha512)
+      ((equal algo *ecdsa-with-sha256-oid*) :sha256)
+      ((equal algo *ecdsa-with-sha384-oid*) :sha384)
+      (t nil))))
+
+(defun signature-algorithm-type (sig-alg)
+  "Map signature algorithm plist to :rsa or :ecdsa."
+  (let ((algo (getf sig-alg :algorithm)))
+    (cond
+      ((or (equal algo *sha256-with-rsa-encryption-oid*)
+           (equal algo *sha384-with-rsa-encryption-oid*)
+           (equal algo *sha512-with-rsa-encryption-oid*))
+       :rsa)
+      ((or (equal algo *ecdsa-with-sha256-oid*)
+           (equal algo *ecdsa-with-sha384-oid*))
+       :ecdsa)
+      (t nil))))
+
+(defun verify-certificate-signature (cert issuer-cert)
+  "Verify CERT signature using ISSUER-CERT public key. Returns T if valid."
+  (let ((sig-alg (x509-certificate-signature-algorithm cert))
+        (tbs-bytes (x509-certificate-raw-tbs cert))
+        (sig-bytes (x509-certificate-signature-bytes cert))
+        (issuer-pub (x509-certificate-public-key issuer-cert)))
+    (unless (and sig-alg tbs-bytes sig-bytes issuer-pub)
+      (return-from verify-certificate-signature nil))
+    (let ((hash-type (signature-algorithm-hash sig-alg))
+          (sig-type (signature-algorithm-type sig-alg)))
+      (unless (and hash-type sig-type)
+        (return-from verify-certificate-signature nil))
+      (let ((digest (ecase hash-type
+                      (:sha256 (cl-ssl.crypto:sha256 tbs-bytes))
+                      (:sha384 (cl-ssl.crypto:sha384 tbs-bytes))
+                      (:sha512 (cl-ssl.crypto:sha512 tbs-bytes)))))
+        (case sig-type
+          (:rsa
+           (let* ((key-bytes (if (listp issuer-pub)
+                                 (getf issuer-pub :key-bytes)
+                                 issuer-pub))
+                  (rsa-pub (if (and (listp key-bytes) (getf key-bytes :n))
+                               key-bytes
+                               (parse-rsa-public-key key-bytes))))
+             (unless rsa-pub
+               (return-from verify-certificate-signature nil))
+             (let ((pub-key (cl-ssl.crypto:make-rsa-public-key
+                             (getf rsa-pub :n) (getf rsa-pub :e))))
+               (ironclad:verify-signature pub-key digest sig-bytes))))
+          (:ecdsa
+           (multiple-value-bind (r s)
+               (cl-ssl.crypto:decode-ecdsa-signature sig-bytes)
+             (cl-ssl.crypto:verify-ecdsa
+              (if (listp issuer-pub) (getf issuer-pub :key-bytes) issuer-pub)
+              tbs-bytes r s)))
+          (t nil))))))
+
+;;; Validity checking
+
+(defun check-certificate-validity (cert &optional (time (get-universal-time)))
+  "Check certificate validity period. Returns T if valid at TIME."
+  (and (or (null (x509-certificate-not-before cert))
+           (>= time (x509-certificate-not-before cert)))
+       (or (null (x509-certificate-not-after cert))
+           (<= time (x509-certificate-not-after cert)))))
+
+;;; Basic constraints checking
+
+(defun has-basic-constraints-ca-p (cert)
+  "Check if certificate has basicConstraints CA=TRUE."
+  (let ((extensions (x509-certificate-extensions cert))
+        (bc-oid '(2 5 29 19)))
+    (dolist (ext extensions)
+      (let ((ext-children (cl-ssl.asn1:asn1-sequence ext)))
+        (when (and ext-children (>= (length ext-children) 2))
+          (let ((oid (cl-ssl.asn1:asn1-object-identifier (first ext-children))))
+            (when (equal oid bc-oid)
+              (let* ((extn-value (cl-ssl.asn1:asn1-octet-string (second ext-children)))
+                     (bc-seq (cl-ssl.asn1:parse-asn1-sequence extn-value 0)))
+                (when bc-seq
+                  (let ((bc-children (cl-ssl.asn1:asn1-sequence bc-seq)))
+                    (when (and bc-children (>= (length bc-children) 1))
+                      (let ((ca-flag (cl-ssl.asn1:asn1-element-value (first bc-children))))
+                        (return (and ca-flag (> (length ca-flag) 0)
+                                     (not (zerop (aref ca-flag 0)))))))))))))))))
+
+;;; Name matching for chain building
+
+(defun name-alist-equal (a b)
+  "Check if two X.500 Name alists are equal."
+  (and (= (length a) (length b))
+       (every #'(lambda (pa)
+                  (let ((pb (find (car pa) b :test #'equal :key #'car)))
+                    (and pb (string= (cdr pa) (cdr pb)))))
+              a)))
+
+(defun cert-issuer-matches-p (cert issuer)
+  "Check if CERT issuer matches ISSUER subject."
+  (name-alist-equal (x509-certificate-issuer cert)
+                    (x509-certificate-subject issuer)))
+
+;;; Self-signed check
+
+(defun self-signed-p (cert)
+  "Check if certificate is self-signed."
+  (name-alist-equal (x509-certificate-issuer cert)
+                    (x509-certificate-subject cert)))
+
+;;; PEM bundle loading
+
+(defun load-pem-bundle (path)
+  "Load multiple PEM certificates from a bundle file.
+Returns list of parsed x509-certificate objects."
+  (with-open-file (stream path :element-type '(unsigned-byte 8))
+    (let ((bytes (make-array (file-length stream) :element-type '(unsigned-byte 8))))
+      (read-sequence bytes stream)
+      (let ((text (flexi-streams:octets-to-string bytes :external-format :utf-8))
+            (certs nil)
+            (pos 0))
+        (loop
+          (let ((start (search "-----BEGIN" text :start2 pos)))
+            (unless start (return (nreverse certs)))
+            (let ((end (search "-----END" text :start2 start)))
+              (unless end (return (nreverse certs)))
+              (let* ((body-start (or (position #\Newline text :start start) start))
+                     (body-end (or (search "-----END" text :start2 (+ body-start 1)) end)))
+                (let ((base64-chars (remove-if
+                                     #'(lambda (c) (member c '(#\Space #\Tab #\Newline #\Return)))
+                                     (subseq text (1+ body-start) body-end))))
+                  (handler-case
+                      (let* ((der-bytes (cl-base64:base64-string-to-usb8-array base64-chars))
+                             (cert (parse-certificate der-bytes)))
+                        (push cert certs))
+                    (error () nil)))
+                (setf pos (+ (search "-----END" text :start2 start) 10))))))))))
+
+;;; CA store management
+
+(defun make-ca-store ()
+  "Create empty CA certificate store. Returns hash table mapping subject name to cert."
+  (make-hash-table :test 'equal))
+
+(defun ca-store-add-cert (store cert)
+  "Add certificate to CA store."
+  (setf (gethash (x509-certificate-subject cert) store) cert)
+  store)
+
+(defun ca-store-load-pem (store path)
+  "Load PEM bundle into CA store."
+  (dolist (cert (load-pem-bundle path))
+    (ca-store-add-cert store cert))
+  store)
+
+(defun ca-store-find-issuer (store cert)
+  "Find issuer certificate for CERT in store. Returns cert or NIL."
+  (gethash (x509-certificate-issuer cert) store))
+
+(defun make-default-ca-store ()
+  "Create CA store with system certificates."
+  (let ((store (make-ca-store)))
+    (dolist (path '("/etc/ssl/certs/ca-certificates.crt"
+                    "/etc/pki/tls/certs/ca-bundle.crt"
+                    "/etc/ssl/ca-bundle.pem"
+                    "/usr/share/ssl/certs/ca-bundle.crt"
+                    "/etc/ssl/cert.pem"
+                    "/etc/pki/tls/cacert.pem"))
+      (when (probe-file path)
+        (ca-store-load-pem store path)))
+    store))
+
+;;; Certificate chain verification
+
+(defvar *key-usage-oid* '(2 5 29 15))
+(defvar *ext-key-usage-oid* '(2 5 29 37))
+(defvar *server-auth-eku-oid* '(1 3 6 1 5 5 7 3 1))
+
+(defun get-extension-by-oid (cert oid)
+  "Find extension with OID in CERT. Returns the extnValue octet-string bytes or NIL."
+  (let ((exts (x509-certificate-extensions cert)))
+    (dolist (ext exts)
+      (let ((children (and (consp ext) (cl-ssl.asn1:asn1-sequence (first ext)))))
+        (when children
+          (let ((oid-val (cl-ssl.asn1:asn1-object-identifier (first children))))
+            (when (equal oid-val oid)
+              (let ((octet (find-if #'(lambda (c)
+                                        (eq (cl-ssl.asn1:asn1-tag-number
+                                             (cl-ssl.asn1:asn1-element-tag c))
+                                            cl-ssl.asn1::+tag-octet-string+))
+                                    (rest children))))
+                (when octet
+                  (return (cl-ssl.asn1:asn1-octet-string octet)))))))))))
+
+(defun key-usage-bits (cert)
+  "Parse keyUsage extension. Returns list of keywords or NIL if absent.
+Bits per RFC 5280 Section 4.2.1.3 (bit 0 = digitalSignature)."
+  (let ((bytes (get-extension-by-oid cert *key-usage-oid*)))
+    (when bytes
+      ;; keyUsage is a BIT STRING inside the octet string; parse inner DER
+      (let ((elem (ignore-errors (cl-ssl.asn1:parse-asn1 bytes 0))))
+        (when elem
+          (let ((bits (cl-ssl.asn1:asn1-bit-string elem)))
+            (when (and bits (> (length bits) 0))
+              (let ((unused (aref bits 0))
+                    (val nil)
+                    (nbits (- (* (1- (length bits)) 8) unused)))
+                (dotimes (i nbits)
+                  (let ((byte-idx (1+ (floor i 8)))
+                        (bit-idx (- 7 (mod i 8))))
+                    (when (logbitp bit-idx (aref bits byte-idx))
+                      (push (nth i '(digital-signature non-repudiation
+                                     key-encipherment data-encipherment
+                                     key-agreement key-cert-sign
+                                     crl-sign encipher-only))
+                            val))))
+                (nreverse val)))))))))
+
+(defun has-key-usage-p (cert usage)
+  "Check whether CERT's keyUsage includes USAGE."
+  (member usage (key-usage-bits cert)))
+
+(defun extended-key-usages (cert)
+  "Parse extKeyUsage extension. Returns list of OID lists or NIL if absent."
+  (let ((bytes (get-extension-by-oid cert *ext-key-usage-oid*)))
+    (when bytes
+      (let ((seq (ignore-errors (cl-ssl.asn1:parse-asn1-sequence bytes 0))))
+        (when seq
+          (mapcar #'cl-ssl.asn1:asn1-object-identifier
+                  (cl-ssl.asn1:asn1-sequence seq)))))))
+
+(defun rsa-public-key-size (cert)
+  "Return RSA modulus size in bits for CERT, or NIL if not RSA."
+  (let ((pub-info (x509-certificate-public-key cert)))
+    (when (eq (public-key-type pub-info) :rsa)
+      (let ((plist (ignore-errors
+                     (parse-rsa-public-key (getf pub-info :key-bytes)))))
+        (when plist
+          (integer-length (getf plist :n)))))))
+
+(defun verify-certificate-chain (certs ca-store &key (verify-hostname t) hostname
+                                 &allow-other-keys)
+  "Verify certificate chain.
+CERTS is list of x509-certificate objects (leaf first).
+CA-STORE is a hash table of trusted CA certificates.
+Returns T on success, signals error on failure."
+  (unless certs
+    (error "No certificates to verify"))
+  (let ((leaf (first certs))
+        (now (get-universal-time)))
+    ;; Check leaf validity
+    (unless (check-certificate-validity leaf now)
+      (error "Certificate not yet valid or expired"))
+    ;; Check hostname against SANs/CN when requested
+    (when verify-hostname
+      (unless (and hostname (verify-hostname leaf hostname))
+        (error "Hostname verification failed for ~A" hostname)))
+    ;; Leaf key sanity: RSA keys must be at least 2048 bits
+    (let ((bits (rsa-public-key-size leaf)))
+      (when (and bits (< bits 2048))
+        (error "RSA key too weak: ~A bits" bits)))
+    ;; Leaf must be allowed to sign (TLS 1.3 uses signature-based auth)
+    (when (key-usage-bits leaf)
+      (unless (or (has-key-usage-p leaf 'digital-signature)
+                  (has-key-usage-p leaf 'key-cert-sign))
+        (error "Leaf certificate keyUsage forbids digitalSignature")))
+    ;; Walk the chain
+    (let ((current leaf)
+          (remaining (rest certs)))
+      (loop
+        ;; If self-signed and in CA store, we're done
+        (when (and (self-signed-p current)
+                   (ca-store-find-issuer ca-store current))
+          (return-from verify-certificate-chain t))
+        ;; If self-signed but NOT in store, fail
+        (when (self-signed-p current)
+          (error "Self-signed certificate not in trusted store"))
+        ;; Find next certificate in chain
+        (let ((next nil))
+          ;; First check provided chain
+          (dolist (c remaining)
+            (when (cert-issuer-matches-p current c)
+              (setf next c)
+              (return)))
+          ;; If not found in chain, check CA store
+          (unless next
+            (setf next (ca-store-find-issuer ca-store current)))
+          (unless next
+            (error "Could not find issuer for certificate"))
+          ;; Verify signature
+          (unless (verify-certificate-signature current next)
+            (error "Certificate signature verification failed"))
+          ;; Check validity
+          (unless (check-certificate-validity next now)
+            (error "Issuer certificate not yet valid or expired"))
+          ;; Check basic constraints for intermediates
+          (unless (or (self-signed-p next)
+                      (has-basic-constraints-ca-p next))
+            (error "Intermediate certificate lacks basicConstraints CA=TRUE"))
+          ;; CA certificates must assert keyCertSign when keyUsage present
+          (when (key-usage-bits next)
+            (unless (has-key-usage-p next 'key-cert-sign)
+              (error "CA certificate keyUsage lacks keyCertSign")))
+          ;; SHA-1 signed certificates are rejected implicitly:
+          ;; signature-algorithm-hash returns NIL for SHA-1 OIDs and
+          ;; verify-certificate-signature fails on unknown hashes.
+          ;; Move to next
+          (setf current next)
+          (setf remaining (remove-if #'(lambda (c) (eq c next)) remaining)))))))
+
+(defun verify-certificate-hostname (cert hostname)
+  "Verify hostname against certificate. Returns T if valid."
+  (verify-hostname cert hostname))
+
+(defun x509-certificate-hostname-verified-p (cert)
+  "Check if certificate has any SAN or CN (placeholder for hostname check)."
+  (or (parse-subject-alt-names cert)
+      (extract-cn (x509-certificate-subject cert))))

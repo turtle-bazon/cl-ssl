@@ -66,7 +66,7 @@
         (values first-byte consumed)
         ;; Long form
         (let ((num-bytes (logand first-byte #x7F)))
-          (when (>= (+ offset consumed num-bytes) (length bytes))
+          (when (> (+ offset consumed num-bytes) (length bytes))
             (return-from read-length (values nil 0)))
           (let ((length 0))
             (dotimes (i num-bytes)
@@ -151,15 +151,20 @@
 (defun asn1-object-identifier (element)
   "Get OID as list of integers from ASN.1 OBJECT IDENTIFIER element."
   (let ((value (asn1-element-value element))
-        (oids nil)
-        (current 0))
-    (dotimes (i (length value))
-      (let ((byte (aref value i)))
-        (setf current (logior (ash current 7) (logand byte #x7F)))
-        (when (zerop (logand byte #x80))
-          (push current oids)
-          (setf current 0))))
-    ;; oids is reversed; first byte is already 40*X+Y
+        (oids nil))
+    (when (> (length value) 0)
+      ;; First byte encodes 40*X + Y
+      (let ((first-byte (aref value 0)))
+        (push (floor first-byte 40) oids)
+        (push (mod first-byte 40) oids))
+      ;; Remaining bytes use standard variable-length encoding
+      (let ((current 0))
+        (loop for i from 1 below (length value)
+              do (let ((byte (aref value i)))
+                   (setf current (logior (ash current 7) (logand byte #x7F)))
+                   (when (zerop (logand byte #x80))
+                     (push current oids)
+                     (setf current 0))))))
     (nreverse oids)))
 
 (defun asn1-sequence (element)

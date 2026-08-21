@@ -2,17 +2,39 @@
 
 ;;; Cryptographic operations using ironclad (pure CL)
 
+(defun sha1 (data)
+  "Compute SHA-1 hash."
+  (ironclad:digest-sequence :sha1 data))
+
 (defun sha256 (data)
   "Compute SHA-256 hash."
-  (ironclad:digest-sequence :sha256 data))
+  (if (and data (> (length data) 0))
+      (ironclad:digest-sequence :sha256 data)
+      ;; SHA-256("") = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+      (ironclad:hex-string-to-byte-array
+       "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")))
 
 (defun sha384 (data)
   "Compute SHA-384 hash."
-  (ironclad:digest-sequence :sha384 data))
+  (if (and data (> (length data) 0))
+      (ironclad:digest-sequence :sha384 data)
+      ;; SHA-384("") well-known value
+      (ironclad:hex-string-to-byte-array
+       "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b")))
 
 (defun sha512 (data)
   "Compute SHA-512 hash."
   (ironclad:digest-sequence :sha512 data))
+
+(defun md5 (data)
+  "Compute MD5 hash."
+  (ironclad:digest-sequence :md5 data))
+
+(defun hmac-sha1 (key data)
+  "Compute HMAC-SHA1."
+  (let ((hmac (ironclad:make-hmac key :sha1)))
+    (ironclad:update-hmac hmac data)
+    (ironclad:hmac-digest hmac)))
 
 (defun hmac-sha256 (key data)
   "Compute HMAC-SHA256."
@@ -23,6 +45,12 @@
 (defun hmac-sha384 (key data)
   "Compute HMAC-SHA384."
   (let ((hmac (ironclad:make-hmac key :sha384)))
+    (ironclad:update-hmac hmac data)
+    (ironclad:hmac-digest hmac)))
+
+(defun hmac-md5 (key data)
+  "Compute HMAC-MD5."
+  (let ((hmac (ironclad:make-hmac key :md5)))
     (ironclad:update-hmac hmac data)
     (ironclad:hmac-digest hmac)))
 
@@ -62,64 +90,113 @@
 
 ;;; AES-GCM operations (RFC 5288)
 
-(defun ghash (h data)
-  "Compute GHASH(H, X) over data split into 16-byte blocks."
-  (let ((y (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0))
-        (tmp (make-array 16 :element-type '(unsigned-byte 8)))
-        (len (length data))
-        (blocks (ceiling (length data) 16)))
-    (dotimes (i blocks)
-      (let ((start (* i 16)))
-        (dotimes (j 16)
-          (when (< (+ start j) len)
-            (setf (aref y j) (logxor (aref y j) (aref data (+ start j)))))))
-      (gcm-multiply-to y h tmp)
-      (replace y tmp))
-    y))
-
 (defun read-u64be (vec offset)
-  "Read a64-bit big-endian integer from VEC at OFFSET."
+  "Read a 64-bit big-endian integer from VEC at OFFSET."
   (logior (ash (aref vec offset) 56) (ash (aref vec (+ offset 1)) 48)
           (ash (aref vec (+ offset 2)) 40) (ash (aref vec (+ offset 3)) 32)
           (ash (aref vec (+ offset 4)) 24) (ash (aref vec (+ offset 5)) 16)
           (ash (aref vec (+ offset 6)) 8)  (aref vec (+ offset 7))))
 
-(defun gcm-multiply (x h)
-  "Multiply X by H in GF(2^128) — 64-bit right-shift-and-reduce."
-  (let ((x0 (read-u64be x 0)) (x1 (read-u64be x 8))
-        (v0 (read-u64be h 0)) (v1 (read-u64be h 8))
-        (z0 0) (z1 0))
-    (flet ((step-gf (bit)
-             (when bit (setf z0 (logxor z0 v0) z1 (logxor z1 v1)))
-             (let ((carry (logand v1 1)))
-               (setf v1 (logior (ash v1 -1) (ash (logand v0 1) 63))
-                     v0 (ash v0 -1))
-               (when (= carry 1)
-                 (setf v0 (logxor v0 #xE100000000000000))))))
-      (dotimes (i 64) (step-gf (logbitp (- 63 i) x0)))
-      (dotimes (i 64) (step-gf (logbitp (- 63 i) x1))))
-    (let ((result (make-array 16 :element-type '(unsigned-byte 8))))
-      (write-u64-be result 0 z0)
-      (write-u64-be result 8 z1)
-      result)))
+(defun write-u64-be (buf offset value)
+  "Write a 64-bit big-endian value to BUF at OFFSET."
+  (dotimes (i 8)
+    ;; Byte i (0 = most significant): shift right by 8*(7-i)
+    (setf (aref buf (+ offset i))
+          (logand #xFF (ash value (- (* 8 (- 7 i))))))))
 
-(defun gcm-multiply-to (x h result)
-  "Multiply X by H in GF(2^128), write to RESULT (avoids allocation)."
-  (declare (optimize (speed 3) (safety 0)))
-  (let ((x0 (read-u64be x 0)) (x1 (read-u64be x 8))
-        (v0 (read-u64be h 0)) (v1 (read-u64be h 8))
-        (z0 0) (z1 0))
-    (flet ((step-gf (bit)
-             (when bit (setf z0 (logxor z0 v0) z1 (logxor z1 v1)))
-             (let ((carry (logand v1 1)))
-               (setf v1 (logior (ash v1 -1) (ash (logand v0 1) 63))
-                     v0 (ash v0 -1))
-               (when (= carry 1)
-                 (setf v0 (logxor v0 #xE100000000000000))))))
-      (dotimes (i 64) (step-gf (logbitp (- 63 i) x0)))
-      (dotimes (i 64) (step-gf (logbitp (- 63 i) x1))))
-    (write-u64-be result 0 z0)
-    (write-u64-be result 8 z1)))
+;;; GHASH multiply: flat-array lookup with 256-entry table (no cons cells)
+;;; Two separate arrays for hi/lo 64-bit halves — no cons cells.
+
+(defun build-ghash-tables (h0 h1)
+  "Build two flat 256-entry tables for GHASH multiplication by H."
+  (declare (optimize (speed 3) (safety 1)))
+  (let ((hi-t (make-array 256 :element-type '(unsigned-byte 64) :initial-element 0))
+        (lo-t (make-array 256 :element-type '(unsigned-byte 64) :initial-element 0)))
+    (dotimes (b 256 (values hi-t lo-t))
+      (let ((z0 0) (z1 0)
+            (v0 h0) (v1 h1))
+        (dotimes (bit 8)
+          (when (logbitp (- 7 bit) b)
+            (setf z0 (logxor z0 v0) z1 (logxor z1 v1)))
+          (let ((carry (logand v1 1)))
+            (setf v1 (logior (ash v1 -1) (ash (logand v0 1) 63))
+                  v0 (ash v0 -1))
+            (when (= carry 1)
+              (setf v0 (logxor v0 #xE100000000000000)))))
+        (setf (aref hi-t b) z0
+              (aref lo-t b) z1)))))
+
+(defvar *ghash-hi-table* nil)
+(defvar *ghash-lo-table* nil)
+(defvar *ghash-cached-h0* nil)
+(defvar *ghash-cached-h1* nil)
+
+(defun ghash-init (h)
+  "Initialize GHASH tables for hash key H. Caches by H value.
+Returns (values hi-table lo-table)."
+  (let ((h0 (read-u64be h 0)) (h1 (read-u64be h 8)))
+    (unless (and (eql h0 *ghash-cached-h0*) (eql h1 *ghash-cached-h1*))
+      (multiple-value-setq (*ghash-hi-table* *ghash-lo-table*)
+        (build-ghash-tables h0 h1))
+      (setf *ghash-cached-h0* h0 *ghash-cached-h1* h1))
+    (values *ghash-hi-table* *ghash-lo-table*)))
+
+(defun ghash-multiply-by-h (x h0 h1)
+  "Multiply 128-bit value X by H in GF(2^128) (NIST SP 800-38D).
+X is a 16-byte big-endian array; H0/H1 are the 64-bit halves of H.
+Returns (values z0 z1), the 64-bit halves of the product."
+  (declare (optimize (speed 3) (safety 0))
+           (type (simple-array (unsigned-byte 8) (*)) x)
+           (type (unsigned-byte 64) h0 h1))
+  (let ((z0 (the (unsigned-byte 64) 0))
+        (z1 (the (unsigned-byte 64) 0))
+        (x0 (the (unsigned-byte 64) (read-u64be x 0)))
+        (x1 (the (unsigned-byte 64) (read-u64be x 8)))
+        (v0 (the (unsigned-byte 64) h0))
+        (v1 (the (unsigned-byte 64) h1)))
+    (declare (type (unsigned-byte 64) z0 z1 x0 x1 v0 v1))
+    (dotimes (i 128)
+      ;; Process X bits MSB-first; V accumulates H * 2^i
+      (when (if (< i 64)
+                (logbitp (- 63 i) (the (unsigned-byte 64) x0))
+                (logbitp (- 127 i) (the (unsigned-byte 64) x1)))
+        (setf z0 (logxor z0 (the (unsigned-byte 64) v0))
+              z1 (logxor z1 (the (unsigned-byte 64) v1))))
+      ;; V >>= 1 with reduction polynomial R = 0xE1000000...00
+      (let ((carry (logand v1 1)))
+        (setf v1 (logior (ash v1 -1) (ash (logand v0 1) 63))
+              v0 (ash v0 -1))
+        (when (= carry 1)
+          (setf v0 (logxor v0 #xE100000000000000)))))
+    (values z0 z1)))
+
+(defun ghash (h data)
+  "Compute GHASH(H, X) over data split into 16-byte blocks."
+  (let ((h0 (read-u64be h 0)) (h1 (read-u64be h 8)))
+    (let* ((y0 0) (y1 0)
+           (len (length data))
+           (blocks (ceiling len 16))
+           (xor-buf (make-array 16 :element-type '(unsigned-byte 8))))
+      (dotimes (i blocks)
+        ;; Inline write-u64-be for y0 and y1 (big-endian: shift RIGHT)
+        (let ((offset 0) (val y0))
+          (dotimes (k 8)
+            (setf (aref xor-buf (+ offset k))
+                  (logand #xFF (ash val (- (* 8 (- 7 k))))))))
+        (let ((offset 8) (val y1))
+          (dotimes (k 8)
+            (setf (aref xor-buf (+ offset k))
+                  (logand #xFF (ash val (- (* 8 (- 7 k))))))))
+        (let ((start (* i 16)))
+          (dotimes (j 16)
+            (when (< (+ start j) len)
+              (setf (aref xor-buf j) (logxor (aref xor-buf j) (aref data (+ start j)))))))
+        (multiple-value-bind (new-z0 new-z1)
+            (ghash-multiply-by-h xor-buf h0 h1)
+          (setf y0 new-z0 y1 new-z1)))
+      (write-u64-be xor-buf 0 y0)
+      (write-u64-be xor-buf 8 y1)
+      xor-buf)))
 
 (defun compute-aes-ecb-block (key block)
   "Encrypt a single 16-byte block with AES-ECB."
@@ -127,11 +204,6 @@
         (out (copy-seq block)))
     (ironclad:encrypt-in-place cipher out)
     out))
-
-(defun write-u64-be (buf offset value)
-  "Write a 64-bit big-endian value to BUF at OFFSET."
-  (dotimes (i 8)
-    (setf (aref buf (+ offset i)) (logand (ash value (* (- 7 i) 8)) #xFF))))
 
 (defun build-ghash-length-block (aad-len ct-len)
   "Build the 16-byte GHASH length block: len(AAD) in bits || len(CT) in bits."
@@ -141,15 +213,25 @@
     result))
 
 (defun build-ghash-input (aad ciphertext)
-  "Build GHASH input: AAD || ciphertext || length-block."
-  (let* ((aad-len (length (or aad #())))
-         (ct-len (length ciphertext))
-         (result (make-array (+ aad-len ct-len 16) :element-type '(unsigned-byte 8)))
-         (pos 0))
-    (when aad (replace result aad :start1 pos) (incf pos aad-len))
-    (replace result ciphertext :start1 pos) (incf pos ct-len)
-    (replace result (build-ghash-length-block aad-len ct-len) :start1 pos)
-    result))
+  "Build GHASH input per NIST SP 800-38D Section 7.1:
+AAD || pad(AAD) || CT || pad(CT) || len(AAD)_64 || len(CT)_64
+where each of AAD and CT is zero-padded to a 16-byte boundary."
+  (flet ((padded-len (n) (* 16 (ceiling n 16))))
+    (let* ((aad-len (length (or aad #())))
+           (ct-len (length ciphertext))
+           (aad-pad (padded-len aad-len))
+           (ct-pad (padded-len ct-len))
+           (result (make-array (+ aad-pad ct-pad 16)
+                               :element-type '(unsigned-byte 8)))
+           (pos 0))
+      (when (plusp aad-len)
+        (replace result aad :start1 pos)
+        (incf pos aad-pad))
+      (when (plusp ct-len)
+        (replace result ciphertext :start1 pos)
+        (incf pos ct-pad))
+      (replace result (build-ghash-length-block aad-len ct-len) :start1 pos)
+      result)))
 
 (defun gcm-compute-tag (key h j0 aad ciphertext)
   "Compute GCM authentication tag."
@@ -194,6 +276,32 @@ Ciphertext includes the 8-byte explicit nonce prepended."
       (ironclad:decrypt-in-place cipher plaintext)
       plaintext)))
 
+(defun aes-256-gcm-encrypt (key iv data &optional aad)
+  "Encrypt data with AES-256-GCM. KEY must be 32 bytes.
+Returns (values ciphertext tag)."
+  (let* ((h (compute-aes-ecb-block key (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
+         (j0 (make-gcm-j0 iv))
+         (j0-inc (incf-counter (copy-seq j0)))
+         (cipher (ironclad:make-cipher :aes :mode :ctr :key key :initialization-vector j0-inc))
+         (ciphertext (copy-seq data)))
+    (ironclad:encrypt-in-place cipher ciphertext)
+    (let ((tag (gcm-compute-tag key h j0 aad ciphertext)))
+      (values ciphertext tag))))
+
+(defun aes-256-gcm-decrypt (key iv ciphertext tag &optional aad)
+  "Decrypt AES-256-GCM ciphertext. KEY must be 32 bytes.
+Returns plaintext or NIL on auth failure."
+  (let* ((h (compute-aes-ecb-block key (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
+         (j0 (make-gcm-j0 iv))
+         (expected-tag (gcm-compute-tag key h j0 aad ciphertext)))
+    (unless (equalp tag expected-tag)
+      (return-from aes-256-gcm-decrypt nil))
+    (let* ((j0-inc (incf-counter (copy-seq j0)))
+           (cipher (ironclad:make-cipher :aes :mode :ctr :key key :initialization-vector j0-inc))
+           (plaintext (copy-seq ciphertext)))
+      (ironclad:decrypt-in-place cipher plaintext)
+      plaintext)))
+
 (defun incf-counter (block)
   "Increment a 16-byte big-endian counter block."
   (loop for i from 15 downto 0
@@ -227,46 +335,87 @@ Ciphertext includes the 8-byte explicit nonce prepended."
           (when valid
             (subseq data 0 (- (length data) pad-val))))))))
 
-;;; TLS 1.2 PRF (RFC 5246 Section 5)
+;;; TLS PRF (RFC 2246 Section 5 / RFC 5246 Section 5)
 
 (defun p-hash (secret seed output-length &optional (hash-type :sha256))
   "P_hash(secret, seed) = HMAC_hash(secret, A(1) + seed) || ...
 A(0) = seed, A(i) = HMAC_hash(secret, A(i-1))"
-  (let ((result (make-array output-length :element-type '(unsigned-byte 8) :initial-element 0))
+  (let ((hmac-fn (ecase hash-type
+                   (:md5 #'hmac-md5)
+                   (:sha1 #'hmac-sha1)
+                   (:sha256 #'hmac-sha256)
+                   (:sha384 #'hmac-sha384)))
+        (result (make-array output-length :element-type '(unsigned-byte 8) :initial-element 0))
         (pos 0))
     (let ((a (copy-seq seed)))
       (loop while (< pos output-length) do
-        (setf a (hmac-sha256 secret a))
-        (let ((h (hmac-sha256 secret (concatenate '(vector (unsigned-byte 8)) a seed))))
+        (setf a (funcall hmac-fn secret a))
+        (let ((h (funcall hmac-fn secret (concatenate '(vector (unsigned-byte 8)) a seed))))
           (let ((copy-len (min (- output-length pos) (length h))))
             (replace result h :start1 pos :end2 copy-len)
             (incf pos copy-len)))))
     result))
 
 (defun tls-prf (secret label seed output-length &optional (hash-type :sha256))
-  "TLS PRF(secret, label, seed) = P_hash(secret, label + seed).
-For TLS 1.2, secret is used whole (no split) with SHA-256."
+  "TLS 1.2 PRF(secret, label, seed) = P_hash(secret, label + seed).
+For TLS 1.2, secret is used whole (no split)."
   (let ((label+seed (concatenate '(vector (unsigned-byte 8))
                                   (flexi-streams:string-to-octets label :external-format :utf-8)
                                   seed)))
     (p-hash secret label+seed output-length hash-type)))
 
+(defun tls-prf-pre12 (secret label seed output-length)
+  "TLS 1.0/1.1 PRF: split secret in half, compute P_MD5 and P_SHA1, XOR results.
+PRF(secret, label, seed) = P_MD5(S1, label+seed) XOR P_SHA1(S2, label+seed)
+where S1 = first half, S2 = second half of secret."
+  (let* ((label+seed (concatenate '(vector (unsigned-byte 8))
+                                   (flexi-streams:string-to-octets label :external-format :utf-8)
+                                   seed))
+         (half-len (ceiling (length secret) 2))
+         (s1 (subseq secret 0 half-len))
+         (s2 (subseq secret half-len))
+         (p-md5 (p-hash s1 label+seed output-length :md5))
+         (p-sha1 (p-hash s2 label+seed output-length :sha1))
+         (result (make-array output-length :element-type '(unsigned-byte 8))))
+    (dotimes (i output-length result)
+      (setf (aref result i) (logxor (aref p-md5 i) (aref p-sha1 i))))))
+
+(defun tls-version-prf-hash (version)
+  "Return PRF hash type keyword for TLS version."
+  (case version
+    ((#x0301 #x0302) :pre12)  ; TLS 1.0/1.1 use split PRF
+    (#x0303 :sha256)           ; TLS 1.2 uses SHA-256 (or SHA-384 for sha384 suites)
+    (otherwise :sha256)))
+
+(defun tls-prf-for-version (version secret label seed output-length &optional (hash-type :sha256))
+  "Dispatch PRF based on TLS version."
+  (if (member version '(#x0301 #x0302))
+      (tls-prf-pre12 secret label seed output-length)
+      (tls-prf secret label seed output-length hash-type)))
+
 ;;; Master secret derivation (RFC 5246 Section 8.1)
 
-(defun compute-master-secret (pre-master-secret client-random server-random)
-  "Derive 48-byte master secret from pre-master secret and randoms."
+(defun compute-master-secret (pre-master-secret client-random server-random
+                              &optional (version #x0303) (hash-type :sha256))
+  "Derive 48-byte master secret from pre-master secret and randoms.
+VERSION is the TLS version integer. HASH-TYPE is used for TLS 1.2 suites with SHA-384."
   (let ((seed (concatenate '(vector (unsigned-byte 8)) client-random server-random)))
-    (tls-prf pre-master-secret "master secret" seed 48)))
+    (if (member version '(#x0301 #x0302))
+        (tls-prf-pre12 pre-master-secret "master secret" seed 48)
+        (tls-prf pre-master-secret "master secret" seed 48 hash-type))))
 
 ;;; Key expansion (RFC 5246 Section 6.3)
 
 (defun key-expansion (master-secret client-random server-random
-                      mac-key-len enc-key-len iv-len)
+                      mac-key-len enc-key-len iv-len
+                      &optional (version #x0303) (hash-type :sha256))
   "Derive key material from master secret.
 Returns (values client-mac-key server-mac-key client-key server-key client-iv server-iv)."
   (let* ((seed (concatenate '(vector (unsigned-byte 8)) server-random client-random))
          (total (+ (* 2 mac-key-len) (* 2 enc-key-len) (* 2 iv-len)))
-         (material (tls-prf master-secret "key expansion" seed total))
+         (material (if (member version '(#x0301 #x0302))
+                       (tls-prf-pre12 master-secret "key expansion" seed total)
+                       (tls-prf master-secret "key expansion" seed total hash-type)))
          (pos 0))
     (flet ((extract (len)
              (let ((result (make-array len :element-type '(unsigned-byte 8))))
@@ -280,11 +429,257 @@ Returns (values client-mac-key server-mac-key client-key server-key client-iv se
               (extract iv-len)        ; client IV
               (extract iv-len)))))    ; server IV
 
+;;; HKDF (RFC 5869) for TLS 1.3
+
+(defun hkdf-extract (salt ikm &optional (hash-type :sha256))
+  "HKDF-Extract(salt, IKM) = HMAC-Hash(salt, IKM).
+Returns a pseudorandom key (PRK) of HashLen bytes."
+  (let ((hmac-fn (ecase hash-type
+                   (:sha256 #'hmac-sha256)
+                   (:sha384 #'hmac-sha384)
+                   (:sha1 #'hmac-sha1))))
+    (funcall hmac-fn salt ikm)))
+
+(defun hkdf-expand (prk info length &optional (hash-type :sha256))
+  "HKDF-Expand(PRK, info, L) = T(1) || T(2) || ... where T(i) = HMAC-Hash(PRK, T(i-1) || info || i).
+Returns L bytes of output."
+  (let ((hash-len (ecase hash-type
+                    (:sha256 32)
+                    (:sha384 48)
+                    (:sha1 20)))
+        (hmac-fn (ecase hash-type
+                   (:sha256 #'hmac-sha256)
+                   (:sha384 #'hmac-sha384)
+                   (:sha1 #'hmac-sha1)))
+        (result (make-array length :element-type '(unsigned-byte 8)))
+        (pos 0)
+        (prev #()))
+    (loop for i from 1
+          while (< pos length)
+          do (let ((input (concatenate '(vector (unsigned-byte 8))
+                                       prev
+                                       info
+                                       (vector i))))
+               (setf prev (funcall hmac-fn prk input))
+               (let ((copy-len (min (- length pos) hash-len)))
+                 (replace result prev :start1 pos :end2 copy-len)
+                 (incf pos copy-len))))
+    result))
+
+(defun hkdf (salt ikm info length &optional (hash-type :sha256))
+  "HKDF(salt, IKM, info, L) = HKDF-Expand(HKDF-Extract(salt, IKM), info, L).
+One-shot HKDF computation."
+  (let ((prk (hkdf-extract salt ikm hash-type)))
+    (hkdf-expand prk info length hash-type)))
+
+;;; TLS 1.3 Key Schedule (RFC 8446 Section 7.1)
+
+(defconstant +tls13-empty-hash+ :sha256)
+(defconstant +tls13-default-hash+ :sha256)
+
+(defun tls13-extract-secret (salt input &optional (hash-type :sha256))
+  "TLS 1.3 Extract: early/Handshake/Master secret.
+initial_keyed_secret = HKDF-Extract(salt, input)."
+  (hkdf-extract salt input hash-type))
+
+(defun tls13-expand-secret (secret label context hash-type
+                            &optional (length nil length-p))
+  "TLS 1.3 HKDF-Expand-Label (RFC 8446 Section 7.1).
+HkdfLabel = uint16 Length || opaque label<7..255> || opaque context<0..255>.
+LENGTH defaults to the hash output length when not supplied."
+  (let* ((tls13-label (concatenate '(vector (unsigned-byte 8))
+                                   (flexi-streams:string-to-octets
+                                    (concatenate 'string "tls13 " label)
+                                    :external-format :utf-8)))
+         (hash-len (ecase hash-type (:sha256 32) (:sha384 48)))
+         (out-len (if length-p length hash-len))
+         (context-len (length context))
+         (full-label (concatenate '(vector (unsigned-byte 8))
+                                  (vector (ash out-len -8) (logand out-len #xFF))
+                                  (vector (length tls13-label))
+                                  tls13-label
+                                  (vector context-len)
+                                  context)))
+    (hkdf-expand secret full-label out-len hash-type)))
+
+(defun tls13-derive-secret (secret label handshake-messages &optional (hash-type :sha256))
+  "TLS 1.3 Derive-Secret(secret, label, Transcript-Hash(Messages)).
+Derive-Secret = Expand-Label(Derive, Label, Transcript-Hash(Messages), L)"
+  (let ((transcript-hash (ecase hash-type
+                           (:sha256 (sha256 handshake-messages))
+                           (:sha384 (sha384 handshake-messages)))))
+    (tls13-expand-secret secret label transcript-hash hash-type)))
+
+(defun tls13-derive-traffic-secret (secret label transcript-hash &optional (hash-type :sha256))
+  "TLS 1.3 Derive-Secret for traffic secrets.
+LABEL is e.g. \"c hs traffic\", \"s hs traffic\", \"c ap traffic\", \"s ap traffic\".
+TRANSCRIPT-HASH is the transcript hash at the point of derivation."
+  (tls13-expand-secret secret label transcript-hash hash-type))
+
+(defun tls13-derive-traffic-key (secret &optional (hash-type :sha256))
+  "TLS 1.3 traffic key from a traffic secret (RFC 8446 Section 7.3).
+HKDF-Expand-Label(secret, \"key\", \"\", key_length).
+Returns 16 bytes for :sha256 (AES-128), 32 bytes for :sha384 (AES-256)."
+  (let ((key-len (ecase hash-type (:sha256 16) (:sha384 32))))
+    (tls13-expand-secret secret "key" #() hash-type key-len)))
+
+(defun tls13-derive-traffic-iv (secret &optional (hash-type :sha256))
+  "TLS 1.3 traffic IV from a traffic secret (RFC 8446 Section 7.3).
+HKDF-Expand-Label(secret, \"iv\", \"\", iv_length). Returns 12 bytes."
+  (tls13-expand-secret secret "iv" #() hash-type 12))
+
+;;; TLS 1.3 Record Protection (RFC 8446 Section 5.2)
+
+(defun tls13-build-nonce (seq-num iv)
+  "Build 12-byte TLS 1.3 nonce (RFC 8446 Section 5.3):
+nonce = base_iv XOR pad(seq_num), where the 64-bit big-endian sequence
+number is zero-padded on the LEFT to the IV length (i.e. it occupies the
+RIGHTMOST 8 bytes of the 12-byte block)."
+  (let ((nonce (make-array 12 :element-type '(unsigned-byte 8))))
+    ;; Copy IV, then XOR the 8-byte big-endian seq into bytes 4..11
+    (replace nonce iv)
+    (dotimes (i 8)
+      (setf (aref nonce (+ 4 i))
+            (logxor (aref iv (+ 4 i))
+                    (ldb (byte 8 (* 8 (- 7 i))) seq-num))))
+    nonce))
+
+(defun tls13-record-encrypt (key iv seq-num content-type data &optional (hash-type :sha256))
+  "TLS 1.3 record protection (RFC 8446 Section 5.2).
+Inner plaintext is DATA || CONTENT-TYPE (real type inside encryption).
+AAD is the TLSCiphertext header with outer type 23 and version 0x0303.
+Returns encrypted_record bytes (ciphertext || tag) for use in an
+application_data record payload."
+  (let* ((inner (concatenate '(vector (unsigned-byte 8)) data (vector content-type)))
+         (nonce (tls13-build-nonce seq-num iv))
+         ;; AAD: 23(1) || 0x0303(2) || length(inner)+tag(2)
+         (additional-data (vector #x17 #x03 #x03
+                                  (logand (ash (+ (length inner) 16) -8) #xFF)
+                                  (logand (+ (length inner) 16) #xFF)))
+         (aes-bits (ecase hash-type (:sha256 128) (:sha384 256))))
+    (multiple-value-bind (ciphertext tag)
+        (if (= aes-bits 256)
+            (aes-256-gcm-encrypt key nonce inner additional-data)
+            (aes-128-gcm-encrypt key nonce inner additional-data))
+      (concatenate '(vector (unsigned-byte 8)) ciphertext tag))))
+
+(defun tls13-record-decrypt (key iv seq-num encrypted-record &optional (hash-type :sha256))
+  "TLS 1.3 record decryption (RFC 8446 Section 5.2).
+ENCRYPTED-RECORD is ciphertext || tag(16).
+Returns (values content-type plaintext) or NIL on auth failure.
+Content type is extracted from the last byte of the decrypted inner plaintext."
+  (when (< (length encrypted-record) 17)
+    (return-from tls13-record-decrypt nil))
+  (let* ((nonce (tls13-build-nonce seq-num iv))
+         ;; AAD covers the full TLSCiphertext header; length = len(encrypted_record)
+         (additional-data (vector #x17 #x03 #x03
+                                  (logand (ash (length encrypted-record) -8) #xFF)
+                                  (logand (length encrypted-record) #xFF)))
+         (aes-bits (ecase hash-type (:sha256 128) (:sha384 256))))
+    (let ((plaintext (if (= aes-bits 256)
+                         (aes-256-gcm-decrypt key nonce
+                                              (subseq encrypted-record
+                                                      0 (- (length encrypted-record) 16))
+                                              (subseq encrypted-record
+                                                      (- (length encrypted-record) 16))
+                                              additional-data)
+                         (aes-128-gcm-decrypt key nonce
+                                              (subseq encrypted-record
+                                                      0 (- (length encrypted-record) 16))
+                                              (subseq encrypted-record
+                                                      (- (length encrypted-record) 16))
+                                              additional-data))))
+      (when (and plaintext (> (length plaintext) 0))
+        ;; Last byte of inner plaintext is the real content type
+        (values (aref plaintext (1- (length plaintext)))
+                (subseq plaintext 0 (1- (length plaintext))))))))
+
+;;; TLS 1.3 Finished message (RFC 8446 Section 4.4.4)
+;;; finished_key = HKDF-Expand-Label(BaseKey, "finished", "", Hash.length)
+;;; Finished = HMAC(finished_key, Transcript-Hash(Handshake Context))
+
+(defun tls13-compute-finished-key (base-key hash-type)
+  "Compute finished_key from BaseKey."
+  (let ((hash-len (ecase hash-type (:sha256 32) (:sha384 48))))
+    (tls13-expand-secret base-key "finished" #() hash-type)))
+
+(defun tls13-compute-finished-verify-data (base-key transcript-hash hash-type)
+  "Compute TLS 1.3 Finished verify data.
+BASE-KEY is the handshake traffic secret (or application traffic secret).
+TRANSCRIPT-HASH is Transcript-Hash of all handshake messages so far."
+  (let ((finished-key (tls13-compute-finished-key base-key hash-type)))
+    (ecase hash-type
+      (:sha256 (hmac-sha256 finished-key transcript-hash))
+      (:sha384 (hmac-sha384 finished-key transcript-hash)))))
+
+;;; TLS 1.3 CertificateVerify (RFC 8446 Section 4.4.3)
+;;; Content to sign:
+;;;   0x20 repeated 64 times || context_string || 0x00 || Transcript-Hash(context)
+
+(defconstant +tls13-sig-algo-ecdsa-secp256r1-sha256+ #x0403)
+(defconstant +tls13-sig-algo-rsa-pss-rsae-sha256+    #x0804)
+
+(defparameter +tls13-cert-verify-context-server+
+  "TLS 1.3, server CertificateVerify")
+(defparameter +tls13-cert-verify-context-client+
+  "TLS 1.3, client CertificateVerify")
+
+(defun tls13-certificate-verify-content (context-string transcript-hash)
+  "Build the content to be signed/verified for CertificateVerify."
+  (concatenate '(vector (unsigned-byte 8))
+               (make-array 64 :element-type '(unsigned-byte 8) :initial-element #x20)
+               (flexi-streams:string-to-octets context-string :external-format :ascii)
+               (vector #x00)
+               transcript-hash))
+
+(defun tls13-sign-certificate-verify (private-key-plist context-string transcript-hash)
+  "Sign TLS 1.3 CertificateVerify content.
+PRIVATE-KEY-PLIST is (:type :rsa|:ecdsa ...). Returns (values algorithm signature).
+Algorithm is ecdsa_secp256r1_sha256 (#x0403) or rsa_pss_rsae_sha256 (#x0804)."
+  (let ((content (tls13-certificate-verify-content context-string transcript-hash))
+        (key-type (getf private-key-plist :type)))
+    (case key-type
+      (:rsa
+       ;; RSA-PSS with SHA-256 via ironclad
+       (let ((key (make-rsa-private-key (getf private-key-plist :n)
+                                        (getf private-key-plist :e)
+                                        (getf private-key-plist :d)
+                                        (getf private-key-plist :p)
+                                        (getf private-key-plist :q))))
+         (values +tls13-sig-algo-rsa-pss-rsae-sha256+
+                 (ironclad:sign-message key content :pss :sha256))))
+      ((:ecdsa :ec)
+       ;; ECDSA with SHA-256
+       (multiple-value-bind (r s)
+           (sign-ecdsa (getf private-key-plist :private-key-x) content)
+         (values +tls13-sig-algo-ecdsa-secp256r1-sha256+
+                 (encode-ecdsa-signature r s))))
+      (t (error "Unsupported key type for CertificateVerify: ~A" key-type)))))
+
+(defun tls13-verify-certificate-verify (public-key algorithm context-string transcript-hash signature)
+  "Verify TLS 1.3 CertificateVerify signature.
+PUBLIC-KEY depends on ALGORITHM: plist (:n :e) for RSA, raw point bytes for ECDSA.
+Returns T if valid, NIL otherwise."
+  (let ((content (tls13-certificate-verify-content context-string transcript-hash)))
+    (cond
+      ((= algorithm +tls13-sig-algo-rsa-pss-rsae-sha256+)
+       (handler-case
+           (let ((key (make-rsa-public-key (getf public-key :n) (getf public-key :e))))
+             (ironclad:verify-signature key content signature :pss :sha256))
+         (error () nil)))
+      ((= algorithm +tls13-sig-algo-ecdsa-secp256r1-sha256+)
+       (handler-case
+           (multiple-value-bind (r s)
+               (decode-ecdsa-signature signature)
+             (verify-ecdsa public-key content r s))
+         (error () nil)))
+      (t nil))))
+
 ;;; Record-level MAC (RFC 5246 Section 6.2.3.1)
 
-(defun compute-record-mac (mac-key seq-num content-type version data)
+(defun compute-record-mac (mac-key seq-num content-type version data &optional (hash-type :sha256))
   "Compute HMAC over TLS record: seq_num || content_type || version || length || payload."
-  (let ((seq-bytes (encode-sequence-number seq-num))
+  (let ((seq-bytes (cl-ssl.handshake:encode-sequence-number seq-num))
         (len-bytes (make-array 2 :element-type '(unsigned-byte 8))))
     (setf (aref len-bytes 0) (logand (ash (length data) -8) #xFF))
     (setf (aref len-bytes 1) (logand (length data) #xFF))
@@ -295,42 +690,78 @@ Returns (values client-mac-key server-mac-key client-key server-key client-iv se
                                            (logand version #xFF))
                                    len-bytes
                                    data)))
-      (hmac-sha256 mac-key mac-input))))
+      (ecase hash-type
+        (:md5 (hmac-md5 mac-key mac-input))
+        (:sha1 (hmac-sha1 mac-key mac-input))
+        (:sha256 (hmac-sha256 mac-key mac-input))
+        (:sha384 (hmac-sha384 mac-key mac-input))))))
 
 ;;; Record-level encrypt/decrypt (dispatches on cipher suite)
 
 (defun gcm-cipher-suite-p (suite)
   "Return T if SUITE is a GCM cipher suite."
-  (member suite '(#xC02B #xC02C #xC02F #xC030)))
+  (member suite '(#xC02B #xC02C #xC02F #xC030 #x009C #x009D
+                  #x1301 #x1302)))
 
-(defun build-gcm-aad (content-type data)
+(defun cipher-suite-aes-bits (suite)
+  "Return AES key bits for cipher suite. 256 for sha384 suites, 128 otherwise."
+  (if (member suite '(#xC030 #xC02C #x009D #xC028 #x0035 #xC014 #xC00A))
+      256 128))
+
+(defun cipher-suite-mac-hash-type (suite)
+  "Return MAC/hash type keyword for cipher suite.
+For GCM suites, returns the hash used for PRF/verify-data (not MAC).
+For CBC suites, returns the HMAC hash type."
+  (cond
+    ((member suite '(#xC030 #xC02C #x009D)) :sha384)
+    ((member suite '(#xC02F #xC02B #x009C #xC027 #x003C)) :sha256)
+    (t :sha1)))
+
+(defun cipher-suite-mac-output-length (suite)
+  "Return MAC output length (bytes) for cipher suite. 0 for GCM."
+  (if (gcm-cipher-suite-p suite)
+      0
+      (case (cipher-suite-mac-hash-type suite)
+        (:md5 16)
+        (:sha1 20)
+        (:sha256 32)
+        (:sha384 48)
+        (otherwise 20))))
+
+(defun build-gcm-aad (content-type data version)
   "Build AAD for TLS 1.2 GCM: content-type || version || length."
   (let ((aad (make-array 5 :element-type '(unsigned-byte 8)))
         (len-bytes (make-array 2 :element-type '(unsigned-byte 8))))
     (setf (aref aad 0) content-type)
-    (setf (aref aad 1) #x03) (setf (aref aad 2) #x03)
+    (setf (aref aad 1) (logand (ash version -8) #xFF))
+    (setf (aref aad 2) (logand version #xFF))
     (setf (aref len-bytes 0) (logand (ash (length data) -8) #xFF))
     (setf (aref len-bytes 1) (logand (length data) #xFF))
     (replace aad len-bytes :start1 3)
     aad))
 
 (defun build-gcm-nonce (seq-num iv)
-  "Build 12-byte GCM nonce from sequence number and base IV."
+  "Build 12-byte GCM nonce from sequence number and base IV.
+RFC 5288: nonce = implicit_nonce (4 bytes from IV) || explicit_nonce (8 bytes from seq-num)."
   (let ((explicit-nonce (make-array 8 :element-type '(unsigned-byte 8)))
         (nonce (make-array 12 :element-type '(unsigned-byte 8))))
     (dotimes (i 8)
       (setf (aref explicit-nonce (- 7 i))
             (logand (ash seq-num (* (- i) 8)) #xFF)))
-    (replace nonce explicit-nonce)
-    (replace nonce iv :start1 8 :end2 4)
+    ;; implicit nonce (4 bytes from IV) at position 0-3
+    (replace nonce iv :start1 0 :end2 4)
+    ;; explicit nonce (8 bytes) at position 4-11
+    (replace nonce explicit-nonce :start1 4)
     nonce))
 
-(defun record-encrypt-gcm (enc-key iv seq-num content-type data)
+(defun record-encrypt-gcm (enc-key iv seq-num content-type data version aes-bits)
   "Encrypt using AES-GCM."
   (let ((nonce (build-gcm-nonce seq-num iv))
-        (aad (build-gcm-aad content-type data)))
+        (aad (build-gcm-aad content-type data version)))
     (multiple-value-bind (ciphertext tag)
-        (aes-128-gcm-encrypt enc-key nonce data aad)
+        (if (= aes-bits 256)
+            (error "AES-256-GCM not yet implemented")
+            (aes-128-gcm-encrypt enc-key nonce data aad))
       (let ((result (make-array (+ 8 (length ciphertext) 16)
                                 :element-type '(unsigned-byte 8))))
         (dotimes (i 8)
@@ -339,57 +770,78 @@ Returns (values client-mac-key server-mac-key client-key server-key client-iv se
         (replace result tag :start1 (+ 8 (length ciphertext)))
         result))))
 
-(defun record-encrypt-cbc (enc-key iv mac-key seq-num content-type data)
-  "Encrypt using AES-CBC + HMAC-SHA256."
-  (let ((mac (compute-record-mac mac-key seq-num content-type +tls-version-1-2+ data)))
+(defun record-encrypt-cbc (enc-key iv mac-key seq-num content-type data
+                           version mac-hash-type aes-bits)
+  "Encrypt using AES-CBC + HMAC."
+  (let ((mac (compute-record-mac mac-key seq-num content-type version data mac-hash-type)))
     (let ((plaintext (concatenate '(vector (unsigned-byte 8)) data mac)))
       (let ((padded (pkcs7-pad plaintext 16)))
-        (aes-128-cbc-encrypt enc-key iv padded)))))
+        (if (= aes-bits 256)
+            (aes-256-cbc-encrypt enc-key iv padded)
+            (aes-128-cbc-encrypt enc-key iv padded))))))
 
-(defun record-encrypt (cipher-suite write-state content-type data)
+(defun record-encrypt (cipher-suite write-state content-type data
+                       &optional (version #x0303))
   "Encrypt data for TLS record. Returns encrypted payload."
   (let ((enc-key (cl-ssl.handshake:cipher-state-encryption-key write-state))
         (iv (cl-ssl.handshake:cipher-state-iv write-state))
-        (seq-num (or (cl-ssl.handshake:cipher-state-sequence-number write-state) 0)))
+        (seq-num (or (cl-ssl.handshake:cipher-state-sequence-number write-state) 0))
+        (aes-bits (cipher-suite-aes-bits cipher-suite)))
     (let ((result (if (gcm-cipher-suite-p cipher-suite)
-                      (record-encrypt-gcm enc-key iv seq-num content-type data)
+                      (record-encrypt-gcm enc-key iv seq-num content-type data version aes-bits)
                       (record-encrypt-cbc enc-key iv
                                           (cl-ssl.handshake:cipher-state-mac-key write-state)
-                                          seq-num content-type data))))
+                                          seq-num content-type data
+                                          version
+                                          (cipher-suite-mac-hash-type cipher-suite)
+                                          aes-bits))))
       (cl-ssl.handshake:increment-sequence-number write-state)
       result)))
 
-(defun record-decrypt-gcm (enc-key iv seq-num content-type data)
+(defun record-decrypt-gcm (enc-key iv seq-num content-type data version aes-bits)
   "Decrypt using AES-GCM."
   (let ((nonce (build-gcm-nonce seq-num iv))
         (ciphertext (subseq data 8 (- (length data) 16)))
         (tag (subseq data (- (length data) 16))))
-    (let ((aad (build-gcm-aad content-type ciphertext)))
-      (aes-128-gcm-decrypt enc-key nonce ciphertext tag aad))))
+    (let ((aad (build-gcm-aad content-type ciphertext version)))
+      (if (= aes-bits 256)
+          (error "AES-256-GCM not yet implemented")
+          (aes-128-gcm-decrypt enc-key nonce ciphertext tag aad)))))
 
-(defun record-decrypt-cbc (enc-key iv mac-key seq-num content-type data)
-  "Decrypt using AES-CBC + HMAC-SHA256."
-  (let ((decrypted (aes-128-cbc-decrypt enc-key iv data)))
+(defun record-decrypt-cbc (enc-key iv mac-key seq-num content-type data
+                           version mac-hash-type aes-bits)
+  "Decrypt using AES-CBC + HMAC."
+  (let ((decrypted (if (= aes-bits 256)
+                       (aes-256-cbc-decrypt enc-key iv data)
+                       (aes-128-cbc-decrypt enc-key iv data))))
     (let ((unpadded (pkcs7-unpad decrypted 16)))
       (when unpadded
-        (let* ((data-len (- (length unpadded) 32))
+        (let* ((actual-mac-len (case mac-hash-type
+                                 (:md5 16) (:sha1 20) (:sha256 32) (:sha384 48)
+                                 (otherwise 20)))
+               (data-len (- (length unpadded) actual-mac-len))
                (plain (subseq unpadded 0 data-len))
                (received-mac (subseq unpadded data-len)))
-          (let ((expected-mac (compute-record-mac mac-key seq-num content-type +tls-version-1-2+ plain)))
+          (let ((expected-mac (compute-record-mac mac-key seq-num content-type version plain mac-hash-type)))
             (when (equalp received-mac expected-mac)
               plain)))))))
 
-(defun record-decrypt (cipher-suite read-state content-type data)
+(defun record-decrypt (cipher-suite read-state content-type data
+                       &optional (version #x0303))
   "Decrypt TLS record payload. Returns decrypted data or NIL on error."
   (let ((enc-key (cl-ssl.handshake:cipher-state-encryption-key read-state))
         (iv (cl-ssl.handshake:cipher-state-iv read-state))
-        (seq-num (or (cl-ssl.handshake:cipher-state-sequence-number read-state) 0)))
+        (seq-num (or (cl-ssl.handshake:cipher-state-sequence-number read-state) 0))
+        (aes-bits (cipher-suite-aes-bits cipher-suite)))
     (handler-case
         (let ((result (if (gcm-cipher-suite-p cipher-suite)
-                          (record-decrypt-gcm enc-key iv seq-num content-type data)
+                          (record-decrypt-gcm enc-key iv seq-num content-type data version aes-bits)
                           (record-decrypt-cbc enc-key iv
                                               (cl-ssl.handshake:cipher-state-mac-key read-state)
-                                              seq-num content-type data))))
+                                              seq-num content-type data
+                                              version
+                                              (cipher-suite-mac-hash-type cipher-suite)
+                                              aes-bits))))
           (when result
             (cl-ssl.handshake:increment-sequence-number read-state)
             result))
@@ -399,42 +851,60 @@ Returns (values client-mac-key server-mac-key client-key server-key client-iv se
 
 (defun cipher-suite-mac-key-length (suite)
   "Return MAC key length for cipher suite. 0 for GCM suites."
-  (if (gcm-cipher-suite-p suite) 0 32))
+  (if (gcm-cipher-suite-p suite)
+      0
+      (case (cipher-suite-mac-hash-type suite)
+        (:md5 16)
+        (:sha1 20)
+        (:sha256 32)
+        (:sha384 48)
+        (otherwise 20))))
 
 (defun cipher-suite-enc-key-length (suite)
   "Return encryption key length for cipher suite."
-  (if (member suite '(#xC030 #xC02C)) 32 16)) ; 256-bit suites
+  (if (member suite '(#xC030 #xC02C #x009D)) 32 16)) ; 256-bit suites
 
 (defun cipher-suite-iv-length (suite)
-  "Return IV length for cipher suite. 12 for GCM, 16 for CBC."
-  (if (gcm-cipher-suite-p suite) 12 16))
+  "Return IV length for cipher suite. 4 for GCM (RFC 5288 implicit nonce), 16 for CBC."
+  (if (gcm-cipher-suite-p suite) 4 16))
 
-(defun derive-cipher-states (suite master-secret client-random server-random)
-  "Derive read and write cipher states from master secret.
-Returns (values write-state read-state)."
-  (multiple-value-bind (client-mac server-mac client-key server-key client-iv server-iv)
-      (key-expansion master-secret client-random server-random
-                      (cipher-suite-mac-key-length suite)
-                      (cipher-suite-enc-key-length suite)
-                      (cipher-suite-iv-length suite))
-    (let ((write-state (cl-ssl.handshake::make-cipher-state
-                         :mac-key client-mac
-                         :encryption-key client-key
-                         :iv client-iv
-                         :sequence-number 0))
-          (read-state (cl-ssl.handshake::make-cipher-state
-                        :mac-key server-mac
-                        :encryption-key server-key
-                        :iv server-iv
-                        :sequence-number 0)))
-      (values write-state read-state))))
+(defun derive-cipher-states (suite master-secret client-random server-random
+                             &optional (version #x0303))
+  "Derive cipher states from master secret.
+Returns (values client-state server-state): the client state encrypts with
+the client_write keys, the server state with the server_write keys."
+  (let ((mac-hash (cipher-suite-mac-hash-type suite)))
+    (multiple-value-bind (client-mac server-mac client-key server-key client-iv server-iv)
+        (key-expansion master-secret client-random server-random
+                       (cipher-suite-mac-key-length suite)
+                       (cipher-suite-enc-key-length suite)
+                       (cipher-suite-iv-length suite)
+                       version
+                       (or mac-hash :sha256))
+      (let ((client-state (cl-ssl.handshake::make-cipher-state
+                           :mac-key client-mac
+                           :encryption-key client-key
+                           :iv client-iv
+                           :sequence-number 0))
+            (server-state (cl-ssl.handshake::make-cipher-state
+                           :mac-key server-mac
+                           :encryption-key server-key
+                           :iv server-iv
+                           :sequence-number 0)))
+        (values client-state server-state)))))
 
 ;;; Finished message (RFC 5246 Section 7.4.9)
 
-(defun compute-verify-data (master-secret label handshake-messages)
-  "Compute Finished verify_data: PRF(master_secret, label, Hash(handshake_messages))."
-  (let ((hash (sha256 handshake-messages)))
-    (tls-prf master-secret label hash 12)))
+(defun compute-verify-data (master-secret label handshake-messages
+                            &optional (version #x0303) (hash-type :sha256))
+  "Compute Finished verify_data: PRF(master_secret, label, Hash(handshake_messages)).
+For TLS 1.0/1.1, Hash is MD5; for TLS 1.2, Hash depends on cipher suite."
+  (let ((hash (if (member version '(#x0301 #x0302))
+                  (md5 handshake-messages)
+                  (ecase hash-type
+                    (:sha256 (sha256 handshake-messages))
+                    (:sha384 (sha384 handshake-messages))))))
+    (tls-prf-for-version version master-secret label hash 12)))
 
 ;;; ECDH operations
 
@@ -445,11 +915,16 @@ Returns (values write-state read-state)."
     (values x pub)))
 
 (defun ecdh-agree (private-key-x peer-public-key-bytes &optional (curve :secp256r1))
-  "Compute ECDH shared secret. PRIVATE-KEY-X is raw scalar bytes. PEER-PUBLIC-KEY-BYTES is 65-byte uncompressed point."
+  "Compute ECDH shared secret. PRIVATE-KEY-X is raw scalar bytes.
+PEER-PUBLIC-KEY-BYTES is a 65-byte uncompressed point.
+Returns the 32-byte X coordinate of the shared point (the TLS shared secret)."
   (let* ((s (ironclad:ec-decode-scalar curve private-key-x))
          (p (ironclad:ec-decode-point curve peer-public-key-bytes))
          (shared (ironclad:ec-scalar-mult p s)))
-    (ironclad:ec-encode-point shared)))
+    ;; Encode to affine uncompressed form (0x04 || X || Y) and return X.
+    ;; ec-scalar-mult yields projective coordinates; encode-point normalizes.
+    (let ((enc (ironclad:ec-encode-point shared)))
+      (subseq enc 1 33))))
 
 ;;; ECDSA signing (for ServerKeyExchange, RFC 5246 Section 4.7)
 
@@ -502,53 +977,173 @@ Returns (values write-state read-state)."
             (replace s sig-bytes :start1 0 :start2 pos :end2 (+ pos s-len))
             (values r s)))))))
 
-(defun make-signed-server-key-exchange (private-key-x client-random server-random ecdh-params)
-  "Create ServerKeyExchange with signature over client_random + server_random + params."
+(defun make-signed-server-key-exchange (private-key-plist client-random server-random ecdh-params)
+  "Create ServerKeyExchange with signature over client_random + server_random + params.
+PRIVATE-KEY-PLIST selects the algorithm: :type :rsa signs PKCS#1 v1.5 SHA-256,
+:type :ecdsa signs ECDSA SHA-256.
+Payload: params + hash(1)=SHA256 + sig_algo(1)=rsa|ecdsa + sig_len(2) + sig."
   (let ((data-to-sign (concatenate '(vector (unsigned-byte 8))
-                                    client-random server-random ecdh-params)))
-    (multiple-value-bind (r s)
-        (sign-ecdsa private-key-x data-to-sign)
-      (let ((sig-bytes (encode-ecdsa-signature r s)))
-        ;; ServerKeyExchange payload: params + hash_algorithm(1) + signature(2+len)
-        (let ((result (make-array (+ (length ecdh-params) 1 2 (length sig-bytes))
-                                  :element-type '(unsigned-byte 8)))
-              (pos 0))
-          ;; ECDH parameters (curve type + named curve + public key)
-          (replace result ecdh-params :start1 pos) (incf pos (length ecdh-params))
-          ;; Hash algorithm (SHA-256 = 4)
-          (setf (aref result pos) #x04) (incf pos)
-          ;; Signature length
-          (setf (aref result pos) (logand (ash (length sig-bytes) -8) #xFF)) (incf pos)
-          (setf (aref result pos) (logand (length sig-bytes) #xFF)) (incf pos)
-          ;; Signature
-          (replace result sig-bytes :start1 pos)
-          result)))))
+                                   client-random server-random ecdh-params))
+        (key-type (getf private-key-plist :type)))
+    (multiple-value-bind (sig-algo-id sig-bytes)
+        (case key-type
+          (:rsa
+           (values #x01
+                   (rsa-sign (make-rsa-private-key (getf private-key-plist :n)
+                                                   (getf private-key-plist :e)
+                                                   (getf private-key-plist :d)
+                                                   (getf private-key-plist :p)
+                                                   (getf private-key-plist :q))
+                             data-to-sign)))
+          ((:ecdsa :ec)
+           (multiple-value-bind (r s)
+               (sign-ecdsa (getf private-key-plist :private-key-x) data-to-sign)
+             (values #x03 (encode-ecdsa-signature r s))))
+          (t (error "Unsupported SKE key type: ~A" key-type)))
+      (let ((result (make-array (+ (length ecdh-params) 1 1 2 (length sig-bytes))
+                                :element-type '(unsigned-byte 8)))
+            (pos 0))
+        ;; ECDH parameters (curve type + named curve + public key)
+        (replace result ecdh-params :start1 pos) (incf pos (length ecdh-params))
+        ;; Hash algorithm (SHA-256 = 4)
+        (setf (aref result pos) #x04) (incf pos)
+        ;; Signature algorithm (rsa=1, ecdsa=3 per TLS 1.2 SignatureAlgorithm)
+        (setf (aref result pos) sig-algo-id) (incf pos)
+        ;; Signature length
+        (setf (aref result pos) (logand (ash (length sig-bytes) -8) #xFF)) (incf pos)
+        (setf (aref result pos) (logand (length sig-bytes) #xFF)) (incf pos)
+        ;; Signature
+        (replace result sig-bytes :start1 pos)
+        result))))
 
 (defun verify-server-key-exchange-signature (server-pub-key client-random server-random ske-payload)
-  "Verify ServerKeyExchange signature. Returns T if valid."
-  (let ((pos 0))
-    ;; Parse ECDH params: curve_type(1) + named_curve(2) + key_len(1) + key
-    (let ((curve-type (aref ske-payload pos)))
-      (incf pos)
-      (let ((named-curve (logior (ash (aref ske-payload pos) 8)
-                                  (aref ske-payload (1+ pos)))))
-        (incf pos 2)
+  "Verify ServerKeyExchange signature over client_random + server_random + params.
+SERVER-PUB-KEY is a plist (:n :e) for RSA or raw EC point bytes for ECDSA.
+Returns T if valid, NIL otherwise."
+  (handler-case
+      (let ((pos 0))
+        ;; Parse ECDH params: curve_type(1) + named_curve(2) + key_len(1) + key
+        (incf pos)                          ; curve_type
+        (incf pos 2)                        ; named_curve
         (let ((key-len (aref ske-payload pos)))
           (incf pos)
           (let ((ecdh-params (subseq ske-payload 0 (+ 1 2 1 key-len))))
             (incf pos key-len)
             ;; Hash algorithm
-            (let ((hash-algo (aref ske-payload pos)))
-              (incf pos)
+            (incf pos)
+            ;; Signature algorithm (rsa=1, ecdsa=3); absent in legacy payloads
+            (let ((sig-algo (if (< pos (length ske-payload))
+                                (aref ske-payload pos)
+                                #x03)))
+              (when (member sig-algo '(#x01 #x03))
+                (incf pos))
               ;; Signature
               (let ((sig-len (logior (ash (aref ske-payload pos) 8)
-                                      (aref ske-payload (1+ pos)))))
+                                     (aref ske-payload (1+ pos)))))
                 (incf pos 2)
-                (let ((sig-bytes (subseq ske-payload pos (+ pos sig-len))))
-                  ;; Parse signature
-                  (multiple-value-bind (r s)
-                      (decode-ecdsa-signature sig-bytes)
-                    ;; Verify
-                    (let ((data-to-verify (concatenate '(vector (unsigned-byte 8))
-                                                        client-random server-random ecdh-params)))
-                      (verify-ecdsa server-pub-key data-to-verify r s))))))))))))
+                (let ((sig-bytes (subseq ske-payload pos (+ pos sig-len)))
+                      (data-to-verify (concatenate '(vector (unsigned-byte 8))
+                                                   client-random server-random ecdh-params)))
+                  (cond
+                    ((= sig-algo #x01)
+                     ;; RSA PKCS#1 v1.5 SHA-256
+                     (let ((key (if (and (listp server-pub-key) (getf server-pub-key :n))
+                                    (make-rsa-public-key (getf server-pub-key :n)
+                                                         (getf server-pub-key :e))
+                                    server-pub-key)))
+                       (rsa-verify key data-to-verify sig-bytes)))
+                    (t
+                     ;; ECDSA
+                     (multiple-value-bind (r s)
+                         (decode-ecdsa-signature sig-bytes)
+                       (verify-ecdsa server-pub-key data-to-verify r s))))))))))
+    (error () nil)))
+
+;;; RSA PreMasterSecret for TLS 1.2 RSA key exchange (RFC 5246 Section 7.4.7.1)
+
+(defun generate-pre-master-secret (&optional (version #x0303))
+  "Generate 48-byte PreMasterSecret: version(2) + random(46).
+First 2 bytes are the TLS version."
+  (let ((pms (make-array 48 :element-type '(unsigned-byte 8))))
+    (setf (aref pms 0) (logand (ash version -8) #xFF)
+          (aref pms 1) (logand version #xFF))
+    (replace pms (generate-random-bytes 46) :start1 2)
+    pms))
+
+(defun rsa-encrypt-pre-master-secret (server-key-pub pre-master-secret)
+  "Encrypt PreMasterSecret with server RSA public key.
+SERVER-KEY-PUB is either plist (:n <int> :e <int>) from parsed certificate
+or raw SubjectPublicKeyInfo DER bytes.
+Returns encrypted PreMasterSecret octet vector."
+  (let* ((key-plist (if (and (listp server-key-pub) (getf server-key-pub :n))
+                        server-key-pub
+                        (cl-ssl.x509:parse-rsa-public-key server-key-pub)))
+         (key (make-rsa-public-key (getf key-plist :n) (getf key-plist :e))))
+    (rsa-encrypt key pre-master-secret)))
+
+(defun rsa-decrypt-pre-master-secret (private-key encrypted-pms)
+  "Decrypt PreMasterSecret with server RSA private key.
+PRIVATE-KEY is an ironclad RSA private key object.
+Returns decrypted PreMasterSecret octet vector."
+  (rsa-decrypt private-key encrypted-pms))
+
+;;; RSA operations (RFC 8017, for TLS 1.2 RSA key exchange)
+
+(defun int->octets (val)
+  "Convert integer to octet vector for ironclad."
+  (if (integerp val)
+      (ironclad:integer-to-octets val)
+      val))
+
+(defun int->integer (val)
+  "Convert octet vector or integer to integer."
+  (if (integerp val)
+      val
+      (ironclad:octets-to-integer val)))
+
+(defun make-rsa-private-key (n e d p q &optional d-p d-q q-inv)
+  "Create ironclad RSA private key from integer components.
+N, E, D, P, Q can be integers or octet vectors.
+Returns ironclad:rsa-private-key."
+  (ironclad:make-private-key :rsa
+                             :n (int->integer n)
+                             :e (int->integer e)
+                             :d (int->integer d)
+                             :p (int->integer p)
+                             :q (int->integer q)))
+
+(defun make-rsa-public-key (n e)
+  "Create ironclad RSA public key from integer components.
+N and E can be integers or octet vectors.
+Returns ironclad:rsa-public-key."
+  (ironclad:make-public-key :rsa
+                            :n (int->integer n)
+                            :e (int->integer e)))
+
+(defun rsa-decrypt (private-key ciphertext)
+  "Decrypt ciphertext with RSA private key (PKCS#1 v1.5 padding).
+Returns plaintext octet vector."
+  (ironclad:decrypt-message private-key ciphertext))
+
+(defun rsa-encrypt (public-key plaintext &optional (n-bits 2048))
+  "Encrypt plaintext with RSA public key (PKCS#1 v1.5 padding).
+Returns ciphertext octet vector."
+  (ironclad:encrypt-message public-key plaintext :n-bits n-bits))
+
+(defun rsa-verify (public-key message signature)
+  "Verify RSA signature (PKCS#1 v1.5 with SHA-256).
+MESSAGE is the raw data that was signed. SIGNATURE is the signature bytes.
+Returns T if valid."
+  (let ((digest (ironclad:digest-sequence :sha256 message)))
+    (ironclad:verify-signature public-key digest signature)))
+
+(defun rsa-sign (private-key message)
+  "Sign message with RSA private key (PKCS#1 v1.5 with SHA-256).
+Returns signature bytes."
+  (let ((digest (ironclad:digest-sequence :sha256 message)))
+    (ironclad:sign-message private-key digest)))
+
+(defun rsa-key-bits (key)
+  "Get RSA key size in bits. KEY can be an ironclad public or private key."
+  (let ((n (ironclad:rsa-key-modulus key)))
+    (integer-length n)))

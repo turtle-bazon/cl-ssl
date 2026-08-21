@@ -1,3 +1,3 @@
 (defpackage #:cl-ssl-tests
-  (:use #:cl #:fiveam)
+  (:use #:cl)
   (:export #:run-tests))

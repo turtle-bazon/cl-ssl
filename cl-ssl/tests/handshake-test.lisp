@@ -42,9 +42,8 @@
 (test encode-change-cipher-spec
   "Test ChangeCipherSpec encoding"
   (let ((msg (cl-ssl.handshake::encode-change-cipher-spec)))
-    (is (= (length msg) 6))
-    (is (= (aref msg 0) #x14))  ;; ChangeCipherSpec type
-    (is (= (aref msg 5) #x01))))  ;; CCS message
+    (is (= (length msg) 1))
+    (is (= (aref msg 0) #x01))))  ;; CCS message
 
 (test handshake-state-init
   "Test handshake state initialization"

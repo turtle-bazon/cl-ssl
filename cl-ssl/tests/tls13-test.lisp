@@ -1,0 +1,394 @@
+(in-package #:cl-ssl-tests)
+
+;;; TLS 1.3 tests (RFC 8446)
+
+(defun run-tls-1.3-tests (check)
+  ;; --- Version constants ---
+  (funcall check "TLS 1.3 version constant"
+    (lambda ()
+      (= cl-ssl.handshake::+tls-version-1-3+ #x0304)))
+
+  (funcall check "TLS 1.3 version-to-protocol mapping"
+    (lambda ()
+      (eql (cl-ssl::version-to-protocol #x0304) :tls-1.3)))
+
+  ;; --- TLS 1.3 cipher suite constants ---
+  (funcall check "TLS 1.3 cipher suite AES-128-GCM"
+    (lambda ()
+      (= cl-ssl.handshake::+tls13-aes-128-gcm-sha256+ #x1301)))
+
+  (funcall check "TLS 1.3 cipher suite AES-256-GCM"
+    (lambda ()
+      (= cl-ssl.handshake::+tls13-aes-256-gcm-sha384+ #x1302)))
+
+  (funcall check "TLS 1.3 cipher suite ChaCha20-Poly1305"
+    (lambda ()
+      (= cl-ssl.handshake::+tls13-chacha20-poly1305-sha256+ #x1303)))
+
+  (funcall check "TLS 1.3 cipher suite AES-128-CCM"
+    (lambda ()
+      (= cl-ssl.handshake::+tls13-aes-128-ccm-sha256+ #x1304)))
+
+  (funcall check "TLS 1.3 cipher suite AES-128-CCM-8"
+    (lambda ()
+      (= cl-ssl.handshake::+tls13-aes-128-ccm-8-sha256+ #x1305)))
+
+  ;; --- TLS 1.3 cipher suites are all AEAD (GCM) ---
+  (funcall check "All TLS 1.3 suites are AEAD"
+    (lambda ()
+      (and (cl-ssl.crypto::gcm-cipher-suite-p cl-ssl.handshake::+tls13-aes-128-gcm-sha256+)
+           (cl-ssl.crypto::gcm-cipher-suite-p cl-ssl.handshake::+tls13-aes-256-gcm-sha384+))))
+
+  ;; --- HKDF tests (RFC 5869) ---
+  (funcall check "HKDF-Extract produces hash-length output"
+    (lambda ()
+      (let ((salt (cl-ssl.crypto:generate-random-bytes 32))
+            (ikm (cl-ssl.crypto:generate-random-bytes 32)))
+        (= (length (cl-ssl.crypto:hkdf-extract salt ikm :sha256)) 32))))
+
+  (funcall check "HKDF-Extract SHA-384 produces 48-byte output"
+    (lambda ()
+      (let ((salt (cl-ssl.crypto:generate-random-bytes 48))
+            (ikm (cl-ssl.crypto:generate-random-bytes 48)))
+        (= (length (cl-ssl.crypto:hkdf-extract salt ikm :sha384)) 48))))
+
+  (funcall check "HKDF-Extract is deterministic"
+    (lambda ()
+      (let ((salt (cl-ssl.crypto:generate-random-bytes 32))
+            (ikm (cl-ssl.crypto:generate-random-bytes 32)))
+        (equalp (cl-ssl.crypto:hkdf-extract salt ikm :sha256)
+                (cl-ssl.crypto:hkdf-extract salt ikm :sha256)))))
+
+  (funcall check "HKDF-Expand produces requested length"
+    (lambda ()
+      (let ((prk (cl-ssl.crypto:generate-random-bytes 32))
+            (info (cl-ssl.crypto:generate-random-bytes 10)))
+        (and (= (length (cl-ssl.crypto:hkdf-expand prk info 32 :sha256)) 32)
+             (= (length (cl-ssl.crypto:hkdf-expand prk info 64 :sha256)) 64)
+             (= (length (cl-ssl.crypto:hkdf-expand prk info 128 :sha256)) 128)))))
+
+  (funcall check "HKDF-Expand is deterministic"
+    (lambda ()
+      (let ((prk (cl-ssl.crypto:generate-random-bytes 32))
+            (info (cl-ssl.crypto:generate-random-bytes 10)))
+        (equalp (cl-ssl.crypto:hkdf-expand prk info 32 :sha256)
+                (cl-ssl.crypto:hkdf-expand prk info 32 :sha256)))))
+
+  (funcall check "HKDF-Expand different info produces different output"
+    (lambda ()
+      (let ((prk (cl-ssl.crypto:generate-random-bytes 32))
+            (info1 (flexi-streams:string-to-octets "info1" :external-format :utf-8))
+            (info2 (flexi-streams:string-to-octets "info2" :external-format :utf-8)))
+        (not (equalp (cl-ssl.crypto:hkdf-expand prk info1 32 :sha256)
+                     (cl-ssl.crypto:hkdf-expand prk info2 32 :sha256))))))
+
+  (funcall check "HKDF one-shot computation"
+    (lambda ()
+      (let ((salt (cl-ssl.crypto:generate-random-bytes 32))
+            (ikm (cl-ssl.crypto:generate-random-bytes 32))
+            (info (cl-ssl.crypto:generate-random-bytes 10)))
+        (let ((result (cl-ssl.crypto:hkdf salt ikm info 32 :sha256)))
+          (= (length result) 32)))))
+
+  ;; --- HKDF test vectors (RFC 5869 Section A.1 Test Case 1) ---
+  (funcall check "HKDF test vector (RFC 5869 A.1)"
+    (lambda ()
+      (let ((ikm (ironclad:hex-string-to-byte-array
+                  "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"))
+            (salt (ironclad:hex-string-to-byte-array "000102030405060708090a0b0c"))
+            (info (ironclad:hex-string-to-byte-array "f0f1f2f3f4f5f6f7f8f9"))
+            (expected-prk (ironclad:hex-string-to-byte-array
+                           "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"))
+            (expected-okm (ironclad:hex-string-to-byte-array
+                           "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")))
+        (let ((prk (cl-ssl.crypto:hkdf-extract salt ikm :sha256)))
+          (and (equalp prk expected-prk)
+               (equalp (cl-ssl.crypto:hkdf-expand prk info 42 :sha256)
+                       expected-okm))))))
+
+  ;; --- TLS 1.3 Key Schedule ---
+  (funcall check "TLS 1.3 extract secret (zero salt = PSK)"
+    (lambda ()
+      (let ((empty-salt (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
+            (ikm (cl-ssl.crypto:generate-random-bytes 32)))
+        (let ((secret (cl-ssl.crypto:tls13-extract-secret empty-salt ikm :sha256)))
+          (= (length secret) 32)))))
+
+  (funcall check "TLS 1.3 expand secret (HKDF-Expand-Label)"
+    (lambda ()
+      (let ((secret (cl-ssl.crypto:generate-random-bytes 32)))
+        (let ((result (cl-ssl.crypto:tls13-expand-secret secret "derived" #() :sha256)))
+          (= (length result) 32)))))
+
+  (funcall check "TLS 1.3 expand secret different labels produce different output"
+    (lambda ()
+      (let ((secret (cl-ssl.crypto:generate-random-bytes 32)))
+        (let ((r1 (cl-ssl.crypto:tls13-expand-secret secret "c traffic key" #() :sha256))
+              (r2 (cl-ssl.crypto:tls13-expand-secret secret "s traffic key" #() :sha256)))
+          (not (equalp r1 r2))))))
+
+  (funcall check "TLS 1.3 derive-secret with transcript"
+    (lambda ()
+      (let ((secret (cl-ssl.crypto:generate-random-bytes 32))
+            (messages (cl-ssl.crypto:generate-random-bytes 100)))
+        (let ((result (cl-ssl.crypto:tls13-derive-secret secret "derived" messages :sha256)))
+          (= (length result) 32)))))
+
+  (funcall check "TLS 1.3 derive-traffic-key"
+    (lambda ()
+      (let ((secret (cl-ssl.crypto:generate-random-bytes 32)))
+        ;; Key derived from a single traffic secret with label "key"
+        (= (length (cl-ssl.crypto:tls13-derive-traffic-key secret :sha256)) 16))))
+
+  (funcall check "TLS 1.3 derive-traffic-key SHA-384 gives 32 bytes"
+    (lambda ()
+      (let ((secret (cl-ssl.crypto:generate-random-bytes 48)))
+        (= (length (cl-ssl.crypto:tls13-derive-traffic-key secret :sha384)) 32))))
+
+  (funcall check "TLS 1.3 derive-traffic-iv"
+    (lambda ()
+      (let ((secret (cl-ssl.crypto:generate-random-bytes 32)))
+        (= (length (cl-ssl.crypto:tls13-derive-traffic-iv secret :sha256)) 12))))
+
+  (funcall check "TLS 1.3 traffic secrets differ by label"
+    (lambda ()
+      (let* ((secret (cl-ssl.crypto:generate-random-bytes 32))
+             (transcript (cl-ssl.crypto:generate-random-bytes 32))
+             (c-hs (cl-ssl.crypto:tls13-derive-traffic-secret secret "c hs traffic" transcript :sha256))
+             (s-hs (cl-ssl.crypto:tls13-derive-traffic-secret secret "s hs traffic" transcript :sha256)))
+        (and (= (length c-hs) 32)
+             (= (length s-hs) 32)
+             (not (equalp c-hs s-hs))))))
+
+  ;; --- TLS 1.3 Key Schedule full flow ---
+  (funcall check "TLS 1.3 full key schedule"
+    (lambda ()
+      (let ((zeros (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)))
+        (let ((early-secret (cl-ssl.crypto:tls13-extract-secret zeros zeros :sha256)))
+          (let ((derived (cl-ssl.crypto:tls13-derive-secret early-secret "derived" #() :sha256)))
+            (let ((ecdhe-secret (cl-ssl.crypto:generate-random-bytes 32)))
+              (let ((handshake-secret (cl-ssl.crypto:tls13-extract-secret derived ecdhe-secret :sha256)))
+                (let* ((transcript (cl-ssl.crypto:generate-random-bytes 32))
+                       (c-hs-traffic (cl-ssl.crypto:tls13-derive-traffic-secret
+                                      handshake-secret "c hs traffic" transcript :sha256))
+                       (s-hs-traffic (cl-ssl.crypto:tls13-derive-traffic-secret
+                                      handshake-secret "s hs traffic" transcript :sha256)))
+                  (let ((client-key (cl-ssl.crypto:tls13-derive-traffic-key c-hs-traffic :sha256))
+                        (server-key (cl-ssl.crypto:tls13-derive-traffic-key s-hs-traffic :sha256))
+                        (client-iv (cl-ssl.crypto:tls13-derive-traffic-iv c-hs-traffic :sha256))
+                        (server-iv (cl-ssl.crypto:tls13-derive-traffic-iv s-hs-traffic :sha256)))
+                    (and (= (length client-key) 16)
+                         (= (length server-key) 16)
+                         (= (length client-iv) 12)
+                         (= (length server-iv) 12)
+                         (not (equalp client-key server-key))
+                         (not (equalp c-hs-traffic s-hs-traffic))))))))))))
+
+  ;; --- TLS 1.3 Nonce construction ---
+  (funcall check "TLS 1.3 nonce length is 12"
+    (lambda ()
+      (let ((iv (cl-ssl.crypto:generate-random-bytes 12))
+            (seq-num 42))
+        (let ((nonce (cl-ssl.crypto:tls13-build-nonce seq-num iv)))
+          (= (length nonce) 12)))))
+
+  (funcall check "TLS 1.3 nonce uses IV for bytes 8-11"
+    (lambda ()
+      (let ((iv (cl-ssl.crypto:generate-random-bytes 12))
+            (seq-num 0))
+        (let ((nonce (cl-ssl.crypto:tls13-build-nonce seq-num iv)))
+          (equalp (subseq nonce 8 12) (subseq iv 8 12))))))
+
+  (funcall check "TLS 1.3 nonce different from TLS 1.2 nonce"
+    (lambda ()
+      (let ((iv (cl-ssl.crypto:generate-random-bytes 12))
+            (seq-num 0))
+        (let ((nonce-13 (cl-ssl.crypto:tls13-build-nonce seq-num iv)))
+          (not (equalp nonce-13 (cl-ssl.crypto::build-gcm-nonce seq-num (subseq iv 0 4))))))))
+
+  ;; --- TLS 1.3 Record Protection (RFC 8446 Section 5.2) ---
+  (funcall check "TLS 1.3 record encrypt produces correct format"
+    (lambda ()
+      (let ((key (cl-ssl.crypto:generate-random-bytes 16))
+            (iv (cl-ssl.crypto:generate-random-bytes 12))
+            (data (flexi-streams:string-to-octets "hello tls 1.3" :external-format :utf-8)))
+        (let ((encrypted (cl-ssl.crypto:tls13-record-encrypt key iv 0 23 data :sha256)))
+          ;; encrypted_record = ciphertext(data+1 bytes) || tag(16)
+          (and (= (length encrypted) (+ 1 (length data) 16))
+               (not (equalp (subseq encrypted 0 (length data)) data)))))))
+
+  (funcall check "TLS 1.3 AES-256-GCM record roundtrip"
+    (lambda ()
+      (let ((key (cl-ssl.crypto:generate-random-bytes 32))
+            (iv (cl-ssl.crypto:generate-random-bytes 12))
+            (data (flexi-streams:string-to-octets "aes256 test" :external-format :utf-8)))
+        (let ((encrypted (cl-ssl.crypto:tls13-record-encrypt key iv 5 23 data :sha384)))
+          (multiple-value-bind (ct plaintext)
+              (cl-ssl.crypto:tls13-record-decrypt key iv 5 encrypted :sha384)
+            (and (= ct 23)
+                 (equalp plaintext data)))))))
+
+  (funcall check "TLS 1.3 record encrypt/decrypt roundtrip"
+    (lambda ()
+      (let ((key (cl-ssl.crypto:generate-random-bytes 16))
+            (iv (cl-ssl.crypto:generate-random-bytes 12))
+            (data (flexi-streams:string-to-octets "roundtrip test 1.3" :external-format :utf-8)))
+        (let ((encrypted (cl-ssl.crypto:tls13-record-encrypt key iv 0 23 data :sha256)))
+          (multiple-value-bind (ct plaintext)
+              (cl-ssl.crypto:tls13-record-decrypt key iv 0 encrypted :sha256)
+            (and (= ct 23)
+                 (equalp plaintext data)))))))
+
+  (funcall check "TLS 1.3 record decrypt rejects tampered data"
+    (lambda ()
+      (let ((key (cl-ssl.crypto:generate-random-bytes 16))
+            (iv (cl-ssl.crypto:generate-random-bytes 12))
+            (data (flexi-streams:string-to-octets "tamper test" :external-format :utf-8)))
+        (let ((encrypted (cl-ssl.crypto:tls13-record-encrypt key iv 0 23 data :sha256)))
+          (setf (aref encrypted 2) (logxor (aref encrypted 2) #xFF))
+          (null (cl-ssl.crypto:tls13-record-decrypt key iv 0 encrypted :sha256))))))
+
+  (funcall check "TLS 1.3 record multiple records with incrementing seq"
+    (lambda ()
+      (let ((key (cl-ssl.crypto:generate-random-bytes 16))
+            (iv (cl-ssl.crypto:generate-random-bytes 12))
+            (data1 (flexi-streams:string-to-octets "msg1" :external-format :utf-8))
+            (data2 (flexi-streams:string-to-octets "msg2" :external-format :utf-8)))
+        (let ((enc1 (cl-ssl.crypto:tls13-record-encrypt key iv 0 23 data1 :sha256))
+              (enc2 (cl-ssl.crypto:tls13-record-encrypt key iv 1 23 data2 :sha256)))
+          (multiple-value-bind (ct1 p1)
+              (cl-ssl.crypto:tls13-record-decrypt key iv 0 enc1 :sha256)
+            (multiple-value-bind (ct2 p2)
+                (cl-ssl.crypto:tls13-record-decrypt key iv 1 enc2 :sha256)
+              (and (= ct1 23)
+                   (= ct2 23)
+                   (equalp p1 data1)
+                   (equalp p2 data2))))))))
+
+  ;; --- TLS 1.3 version negotiation ---
+  (funcall check "TLS 1.3 can be negotiated via supported_versions"
+    (lambda ()
+      (= (cl-ssl::select-tls-version #x0304 '(:tls-1.2 :tls-1.3)) #x0304)))
+
+  (funcall check "TLS 1.3 fallback to 1.2 when client only supports 1.2"
+    (lambda ()
+      (and (= (cl-ssl::select-tls-version #x0303 '(:tls-1.2 :tls-1.3)) #x0303)
+           (null (cl-ssl::select-tls-version #x0303 '(:tls-1.3))))))
+
+  ;; --- TLS 1.3 handshake support ---
+  (funcall check "TLS 1.3 enabled in default context"
+    (lambda ()
+      (let ((ctx (cl-ssl::make-default-context)))
+        (member :tls-1.3 (cl-ssl:tls-context-protocols ctx)))))
+
+  (funcall check "TLS 1.3 cipher suites in default context"
+    (lambda ()
+      (let ((ctx (cl-ssl::make-default-context)))
+        (and (member cl-ssl.handshake::+tls13-aes-128-gcm-sha256+
+                     (cl-ssl:tls-context-cipher-suites ctx))
+             (member cl-ssl.handshake::+tls13-aes-256-gcm-sha384+
+                     (cl-ssl:tls-context-cipher-suites ctx))))))
+
+  (funcall check "tls13-cipher-suite-p detection"
+    (lambda ()
+      (and (cl-ssl::tls13-cipher-suite-p cl-ssl.handshake::+tls13-aes-128-gcm-sha256+)
+           (cl-ssl::tls13-cipher-suite-p cl-ssl.handshake::+tls13-aes-256-gcm-sha384+)
+           (not (cl-ssl::tls13-cipher-suite-p cl-ssl.handshake::+tls-rsa-with-aes-128-gcm-sha256+)))))
+
+  (funcall check "TLS 1.3 suite hash types"
+    (lambda ()
+      (and (eq (cl-ssl::tls13-suite-hash-type cl-ssl.handshake::+tls13-aes-128-gcm-sha256+) :sha256)
+           (eq (cl-ssl::tls13-suite-hash-type cl-ssl.handshake::+tls13-aes-256-gcm-sha384+) :sha384))))
+
+  ;; --- TLS 1.3 Finished ---
+  (funcall check "TLS 1.3 Finished verify data is 32 bytes"
+    (lambda ()
+      (let ((secret (cl-ssl.crypto:generate-random-bytes 32))
+            (transcript (cl-ssl.crypto:generate-random-bytes 32)))
+        (= (length (cl-ssl.crypto:tls13-compute-finished-verify-data secret transcript :sha256))
+           32))))
+
+  (funcall check "TLS 1.3 Finished verify data SHA-384 is 48 bytes"
+    (lambda ()
+      (let ((secret (cl-ssl.crypto:generate-random-bytes 48))
+            (transcript (cl-ssl.crypto:generate-random-bytes 48)))
+        (= (length (cl-ssl.crypto:tls13-compute-finished-verify-data secret transcript :sha384))
+           48))))
+
+  (funcall check "TLS 1.3 CertificateVerify content structure"
+    (lambda ()
+      (let ((content (cl-ssl.crypto:tls13-certificate-verify-content
+                      cl-ssl.crypto:+tls13-cert-verify-context-server+
+                      (cl-ssl.crypto:generate-random-bytes 32))))
+        ;; 64 spaces + context string + 0x00 + hash(32)
+        (= (length content)
+           (+ 64 (length cl-ssl.crypto:+tls13-cert-verify-context-server+) 1 32)))))
+
+  (funcall check "TLS 1.3 CertificateVerify sign/verify roundtrip (ECDSA)"
+    (lambda ()
+      (handler-case
+          (let* ((pair (multiple-value-list (cl-ssl.crypto:ecdh-generate-key :secp256r1)))
+                 (priv-x (first pair))
+                 (pub (second pair))
+                 (plist (list :type :ecdsa :private-key-x priv-x))
+                 (transcript (cl-ssl.crypto:generate-random-bytes 32)))
+            (multiple-value-bind (algo sig)
+                (cl-ssl.crypto:tls13-sign-certificate-verify
+                 plist cl-ssl.crypto:+tls13-cert-verify-context-server+ transcript)
+              (and (= algo #x0403)
+                   (cl-ssl.crypto:tls13-verify-certificate-verify
+                    pub algo cl-ssl.crypto:+tls13-cert-verify-context-server+
+                    transcript sig))))
+        (error (e) (format t "  [CV ECDSA error: ~A]" e) nil)))))
+
+
+;;; Certificate verification feature tests
+
+(defun run-cert-verify-tests (check)
+  ;; Wildcard matching per RFC 6125
+  (funcall check "Wildcard matches single label"
+    (lambda ()
+      (and (cl-ssl.x509:hostname-matches-p "*.example.com" "foo.example.com")
+           (cl-ssl.x509:hostname-matches-p "*.example.com" "FOO.example.com"))))
+  (funcall check "Wildcard does not match multiple labels"
+    (lambda ()
+      (not (cl-ssl.x509:hostname-matches-p "*.example.com" "a.b.example.com"))))
+
+  (funcall check "Wildcard does not match bare domain"
+    (lambda ()
+      (not (cl-ssl.x509:hostname-matches-p "*.example.com" "example.com"))))
+  (funcall check "Exact match works"
+    (lambda ()
+      (cl-ssl.x509:hostname-matches-p "example.com" "example.com")))
+  (funcall check "Different domain rejected"
+    (lambda ()
+      (not (cl-ssl.x509:hostname-matches-p "*.example.com" "foo.other.org"))))
+
+  ;; Key usage parsing on the test certificate
+  (funcall check "Key usage parsing returns list or nil"
+    (lambda ()
+      (let* ((cert (cl-ssl.x509:parse-certificate
+                    (cl-ssl.x509:pem-decode
+                     (cl-ssl-tests::slurp-file "/home/turtle/pesekey/cl-ssl/tests/certs/server-cert.pem")))))
+        (or (null (cl-ssl.x509:key-usage-bits cert))
+            (listp (cl-ssl.x509:key-usage-bits cert))))))
+
+  (funcall check "RSA public key size detection"
+    (lambda ()
+      (let* ((cert (cl-ssl.x509:parse-certificate
+                    (cl-ssl.x509:pem-decode
+                     (cl-ssl-tests::slurp-file "/home/turtle/pesekey/cl-ssl/tests/certs/server-cert.pem")))))
+        (= (cl-ssl.x509:rsa-public-key-size cert) 2048))))
+
+  (funcall check "Public key type detection"
+    (lambda ()
+      (let* ((cert (cl-ssl.x509:parse-certificate
+                    (cl-ssl.x509:pem-decode
+                     (cl-ssl-tests::slurp-file "/home/turtle/pesekey/cl-ssl/tests/certs/server-cert.pem"))))
+             (pub-info (cl-ssl.x509:x509-certificate-public-key cert)))
+        (eq (cl-ssl.x509:public-key-type pub-info) :rsa)))))
+
+(defun slurp-file (path)
+  (with-open-file (s path :element-type '(unsigned-byte 8))
+    (let ((b (make-array (file-length s) :element-type '(unsigned-byte 8))))
+      (read-sequence b s) b)))

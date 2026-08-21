@@ -5,53 +5,82 @@
 (defconstant +tls-max-record-size+ 16384)
 
 (defun tls-handshake (ctx stream &optional (role :server))
-  "Perform TLS handshake. Returns context on success, NIL on failure."
-  (handler-case
-      (progn
-        (setf (tls-context-stream ctx) stream)
-        (setf (tls-context-handshake-state ctx)
-              (cl-ssl.handshake::init-handshake-state))
-        (case role
-          (:server (tls-server-handshake ctx stream))
-          (:client (tls-client-handshake ctx stream))))
-    (error (e)
-      (format t "TLS handshake error: ~A~%" e)
-      nil)))
+  "Perform TLS handshake. Returns context on success, signals error on failure."
+  (setf (tls-context-stream ctx) stream)
+  (setf (tls-context-handshake-state ctx)
+        (cl-ssl.handshake::init-handshake-state))
+  ;; Role marker used by both TLS 1.2 and TLS 1.3 key assignment
+  (setf (cl-ssl.handshake::handshake-state-tls13-is-server
+         (tls-context-handshake-state ctx))
+        (eq role :server))
+  (case role
+    (:server (tls-server-handshake ctx stream))
+    (:client (tls-client-handshake ctx stream))))
 
-(defun send-handshake-record (stream hs-state data &key (content-type 22))
+(defun send-handshake-record (stream hs-state data &key (content-type 22) (version #x0303))
   "Send handshake data, appending to accumulator first."
   (cl-ssl.handshake:append-handshake-message hs-state data)
-  (send-record stream data :content-type content-type))
+  (send-record stream data :content-type content-type :version version))
 
 ;;; Shared helpers
 
-(defun derive-keys (hs-state cipher-suite pre-master-secret ctx)
-  "Compute master secret and derive cipher states."
-  (let ((master-secret (cl-ssl.crypto:compute-master-secret
-                        pre-master-secret
-                        (cl-ssl.handshake::handshake-state-client-random hs-state)
-                        (cl-ssl.handshake::handshake-state-server-random hs-state))))
+(defun derive-keys (hs-state cipher-suite pre-master-secret ctx &optional (version #x0303))
+  "Compute master secret and derive cipher states.
+CTX may be NIL for transcript-only derivation. States are assigned per role:
+the client writes with client_write keys; the server with server_write keys."
+  (let* ((mac-hash (cl-ssl.crypto:cipher-suite-mac-hash-type cipher-suite))
+         (master-secret (cl-ssl.crypto:compute-master-secret
+                         pre-master-secret
+                         (cl-ssl.handshake::handshake-state-client-random hs-state)
+                         (cl-ssl.handshake::handshake-state-server-random hs-state)
+                         version
+                         (or mac-hash :sha256))))
     (setf (cl-ssl.handshake::handshake-state-master-secret hs-state) master-secret)
-    (multiple-value-bind (write-state read-state)
-        (cl-ssl.crypto:derive-cipher-states
-         cipher-suite master-secret
-         (cl-ssl.handshake::handshake-state-client-random hs-state)
-         (cl-ssl.handshake::handshake-state-server-random hs-state))
-      (setf (tls-context-write-state ctx) write-state)
-      (setf (tls-context-read-state ctx) read-state)))
+    (when ctx
+      (multiple-value-bind (client-state server-state)
+          (cl-ssl.crypto:derive-cipher-states
+           cipher-suite master-secret
+           (cl-ssl.handshake::handshake-state-client-random hs-state)
+           (cl-ssl.handshake::handshake-state-server-random hs-state)
+           version)
+        ;; Server perspective: write with server keys, read with client keys
+        (if (cl-ssl.handshake::handshake-state-tls13-is-server hs-state)
+            (setf (tls-context-write-state ctx) server-state
+                  (tls-context-read-state ctx) client-state)
+            (setf (tls-context-write-state ctx) client-state
+                  (tls-context-read-state ctx) server-state)))))
   (cl-ssl.handshake::handshake-state-master-secret hs-state))
 
-(defun verify-finished-message (stream hs-state master-secret label)
-  "Read Finished record and verify against expected verify data."
+(defun verify-finished-message (stream hs-state ctx master-secret label &optional (version #x0303))
+  "Read Finished record, decrypt if needed, verify against expected verify data.
+Expected data covers the transcript NOT including this Finished; after a
+successful check the Finished is appended so the responder's own Finished
+(whose transcript includes the peer's) is computed correctly."
   (let ((record (cl-ssl.record::decode-record stream)))
     (unless record (error "Failed to read Finished"))
-    (let* ((payload (cl-ssl.record::tls-record-payload record))
+    (let* ((raw-payload (cl-ssl.record::tls-record-payload record))
+           ;; After the peer's ChangeCipherSpec the Finished arrives encrypted
+           (payload (if (tls-context-read-state ctx)
+                        (or (cl-ssl.crypto:record-decrypt
+                             (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+                             (tls-context-read-state ctx)
+                             cl-ssl.record::+content-handshake+
+                             raw-payload
+                             version)
+                            (error "Failed to decrypt ~A" label))
+                        raw-payload))
            (body (subseq payload 4))
+           (mac-hash (cl-ssl.crypto:cipher-suite-mac-hash-type
+                      (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
            (expected (cl-ssl.crypto:compute-verify-data
                       master-secret label
-                      (cl-ssl.handshake::handshake-state-handshake-messages hs-state))))
+                      (cl-ssl.handshake::handshake-state-handshake-messages hs-state)
+                      version
+                      (or mac-hash :sha256))))
       (unless (equalp body expected)
-        (error "~A verification failed" label)))))
+        (error "~A verification failed" label))
+      ;; Include peer's Finished in transcript for our own Finished computation
+      (cl-ssl.handshake:append-handshake-message hs-state payload))))
 
 ;;; Server helpers
 
@@ -67,60 +96,82 @@
     (replace params public-key-bytes :start1 pos)
     params))
 
-(defun send-ske-ecdhe (stream hs-state)
-  "Generate ECDH key pair, build params, sign, and send ServerKeyExchange."
-  (multiple-value-bind (private-key-x public-key-bytes)
-      (cl-ssl.crypto:ecdh-generate-key :secp256r1)
-    (setf (cl-ssl.handshake::handshake-state-private-key hs-state) private-key-x)
-    (let* ((ecdh-params (build-ecdh-params public-key-bytes))
-           (ske-payload (cl-ssl.crypto:make-signed-server-key-exchange
-                         private-key-x
-                         (cl-ssl.handshake::handshake-state-client-random hs-state)
-                         (cl-ssl.handshake::handshake-state-server-random hs-state)
-                         ecdh-params)))
-      (send-handshake-record stream hs-state
-                             (cl-ssl.handshake::encode-server-key-exchange ske-payload)))))
+(defun send-ske-ecdhe (stream hs-state ctx)
+  "Generate ECDH key pair, build params, sign with the certificate key, send SKE."
+  (let ((private-key-plist (or (tls-context-private-key-plist ctx)
+                               (error "Server requires a private key for ECDHE"))))
+    (multiple-value-bind (private-key-x public-key-bytes)
+        (cl-ssl.crypto:ecdh-generate-key :secp256r1)
+      (setf (cl-ssl.handshake::handshake-state-private-key hs-state) private-key-x)
+      (let* ((ecdh-params (build-ecdh-params public-key-bytes))
+             (ske-payload (cl-ssl.crypto:make-signed-server-key-exchange
+                           private-key-plist
+                           (cl-ssl.handshake::handshake-state-client-random hs-state)
+                           (cl-ssl.handshake::handshake-state-server-random hs-state)
+                           ecdh-params)))
+        (send-handshake-record stream hs-state
+                               (cl-ssl.handshake::encode-server-key-exchange ske-payload))))))
 
 (defun read-client-key-exchange (stream hs-state)
-  "Read ClientKeyExchange and return client public key bytes."
+  "Read ClientKeyExchange and return client public key bytes (ECDHE) or encrypted PMS (RSA).
+For ECDHE: returns 65-byte uncompressed point. For RSA: returns encrypted PreMasterSecret."
   (let* ((record (cl-ssl.record::decode-record stream))
          (payload (cl-ssl.record::tls-record-payload record)))
     (unless (and payload (= (aref payload 0) cl-ssl.handshake::+handshake-client-key-exchange+))
       (error "Expected ClientKeyExchange"))
-    (let* ((body (subseq payload 4))
-           (pk-len (aref body 0))
-           (pub-key (make-array pk-len :element-type '(unsigned-byte 8))))
-      (replace pub-key body :start1 0 :start2 1)
-      (cl-ssl.handshake:append-handshake-message hs-state (subseq payload 4))
-      pub-key)))
+    (cl-ssl.handshake:append-handshake-message hs-state payload)
+    (subseq payload 4)))
 
-(defun read-client-changespec-and-finished (stream hs-state cipher-suite client-public-key)
-  "Read client ChangeCipherSpec and Finished, derive keys, verify."
+(defun read-client-changespec-and-finished (stream hs-state ctx cipher-suite cke-payload &optional (version #x0303))
+  "Read client ChangeCipherSpec and Finished, derive keys, verify.
+For RSA: cke-payload is the raw ClientKeyExchange body.
+For ECDHE: cke-payload is the ECDH public key bytes."
   (let ((ccs (cl-ssl.record::decode-record stream)))
     (unless ccs (error "Failed to read ChangeCipherSpec"))
     (unless (= (cl-ssl.record::tls-record-content-type ccs) cl-ssl.record::+content-change-cipher-spec+)
       (error "Expected ChangeCipherSpec")))
-  (let ((pre-master-secret (cl-ssl.crypto:ecdh-agree
-                            (cl-ssl.handshake::handshake-state-private-key hs-state)
-                            client-public-key :secp256r1)))
+  (let ((pre-master-secret
+          (cond
+            ((rsa-cipher-suite-p cipher-suite)
+             ;; RSA: cke-payload contains 2-byte length + encrypted PMS
+             (let* ((enc-len (logior (ash (aref cke-payload 1) 8) (aref cke-payload 2)))
+                    (encrypted-pms (subseq cke-payload 3 (+ 3 enc-len)))
+                    (private-key (cl-ssl.handshake:handshake-state-private-key hs-state)))
+               (cl-ssl.crypto:rsa-decrypt-pre-master-secret private-key encrypted-pms)))
+            ((ecdhe-cipher-suite-p cipher-suite)
+             ;; ECDHE: cke-payload is raw ECDH public key
+             (let* ((pk-len (aref cke-payload 0))
+                    (pub-key (subseq cke-payload 1 (+ 1 pk-len))))
+               (cl-ssl.crypto:ecdh-agree
+                (cl-ssl.handshake::handshake-state-private-key hs-state)
+                pub-key :secp256r1)))
+            (t (error "Unknown cipher suite type for key exchange")))))
     (setf (cl-ssl.handshake::handshake-state-shared-secret hs-state) pre-master-secret)
-    (let ((master-secret (derive-keys hs-state cipher-suite pre-master-secret nil)))
-      (verify-finished-message stream hs-state master-secret "client finished"))))
+    (let ((master-secret (derive-keys hs-state cipher-suite pre-master-secret ctx version)))
+      (verify-finished-message stream hs-state ctx master-secret "client finished" version))))
 
-(defun send-server-finished (stream hs-state)
-  "Send server ChangeCipherSpec and Finished."
-  (send-record stream (cl-ssl.handshake::encode-change-cipher-spec) :content-type 20)
-  (let ((verify-data (cl-ssl.crypto:compute-verify-data
-                      (cl-ssl.handshake::handshake-state-master-secret hs-state)
-                      "server finished"
-                      (cl-ssl.handshake::handshake-state-handshake-messages hs-state))))
-    (send-handshake-record stream hs-state
-                           (cl-ssl.handshake::encode-finished verify-data))))
+(defun send-server-finished (stream hs-state ctx &optional (version #x0303))
+  "Send server ChangeCipherSpec then encrypted Finished (RFC 5246 Section 7.4.9)."
+  (send-record stream (cl-ssl.handshake::encode-change-cipher-spec)
+               :content-type 20 :version version)
+  (let* ((mac-hash (cl-ssl.crypto:cipher-suite-mac-hash-type
+                    (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
+         (verify-data (cl-ssl.crypto:compute-verify-data
+                       (cl-ssl.handshake::handshake-state-master-secret hs-state)
+                       "server finished"
+                       (cl-ssl.handshake::handshake-state-handshake-messages hs-state)
+                       version
+                       (or mac-hash :sha256)))
+         (finished-msg (cl-ssl.handshake::encode-finished verify-data)))
+    (append-handshake-and-send-encrypted stream hs-state ctx finished-msg version)))
 
 ;;; Client helpers
 
-(defun process-server-certificate (stream hs-state)
-  "Read Certificate message, parse X.509, extract public key."
+(defun process-server-certificate (stream hs-state ctx)
+  "Read Certificate message, parse X.509, extract public key.
+For RSA certs, stores plist (:n <int> :e <int>). For ECDSA, stores raw key bytes.
+If hostname is set on handshake state, verifies certificate hostname.
+If verify-mode is :peer, verifies certificate chain against CA store."
   (let* ((record (cl-ssl.record::decode-record stream))
          (payload (cl-ssl.record::tls-record-payload record)))
     (unless record (error "Failed to read Certificate"))
@@ -128,14 +179,47 @@
       (let* ((body (subseq payload 4))
              (chain-len (logior (ash (aref body 0) 16) (ash (aref body 1) 8) (aref body 2)))
              (cert-der (subseq body 3 (+ 3 chain-len))))
-        (cl-ssl.handshake:append-handshake-message hs-state (subseq payload 4))
-        (let ((der-bytes (handler-case (cl-ssl.x509:pem-decode cert-der)
-                           (error () cert-der))))
-          (let ((parsed (cl-ssl.x509:parse-certificate der-bytes)))
-            (setf (cl-ssl.handshake::handshake-state-server-certificate hs-state) parsed)
-            (let ((pub-info (cl-ssl.x509:x509-certificate-public-key parsed)))
-              (setf (cl-ssl.handshake::handshake-state-server-key-pub hs-state)
-                    (if (listp pub-info) (getf pub-info :key-bytes) pub-info)))))))))
+        (cl-ssl.handshake:append-handshake-message hs-state payload)
+        ;; Parse all certificates in chain
+        (let ((certs nil)
+              (pos 0))
+          (loop while (< pos (length cert-der))
+                do (let* ((cert-len (logior (ash (aref cert-der pos) 16)
+                                            (ash (aref cert-der (+ pos 1)) 8)
+                                            (aref cert-der (+ pos 2))))
+                          (single-cert (subseq cert-der (+ pos 3) (+ pos 3 cert-len))))
+                     (incf pos 3)
+                     (incf pos cert-len)
+                     (let* ((der (handler-case (cl-ssl.x509:pem-decode single-cert)
+                                   (error () single-cert)))
+                            (parsed (cl-ssl.x509:parse-certificate der)))
+                       (when parsed (push parsed certs)))))
+          (setf certs (nreverse certs))
+          (when certs
+            (let ((leaf (first certs)))
+              (setf (cl-ssl.handshake::handshake-state-server-certificate hs-state) leaf)
+              ;; Verify hostname if set
+              (when (cl-ssl.handshake:handshake-state-hostname hs-state)
+                (unless (cl-ssl.x509:verify-hostname
+                         leaf
+                         (cl-ssl.handshake:handshake-state-hostname hs-state))
+                  (error "Certificate hostname verification failed for ~A"
+                         (cl-ssl.handshake:handshake-state-hostname hs-state))))
+              ;; Verify chain if verify-mode is :peer
+              (when (eq (tls-context-verify-mode ctx) :peer)
+                (let ((ca-store (tls-context-ca-certificates ctx)))
+                  (unless ca-store
+                    (error "No CA certificates loaded for verification"))
+                  (cl-ssl.x509:verify-certificate-chain
+                   certs ca-store :verify-hostname nil
+                   :hostname (cl-ssl.handshake::handshake-state-hostname hs-state))))
+              ;; Extract public key from leaf
+              (let* ((pub-info (cl-ssl.x509:x509-certificate-public-key leaf))
+                     (key-bytes (if (listp pub-info) (getf pub-info :key-bytes) pub-info)))
+                (setf (cl-ssl.handshake::handshake-state-server-key-pub hs-state)
+                      (if (eq (cl-ssl.x509:public-key-type pub-info) :rsa)
+                          (cl-ssl.x509:parse-rsa-public-key key-bytes)
+                          key-bytes))))))))))
 
 (defun parse-ecdhe-ske (ske-body)
   "Parse ECDH params from ServerKeyExchange body. Returns server ECDH public key."
@@ -157,41 +241,90 @@
     (unless record (error "Failed to read ServerKeyExchange"))
     (when (and payload (= (aref payload 0) cl-ssl.handshake::+handshake-server-key-exchange+))
       (let ((ske-body (subseq payload 4)))
-        (cl-ssl.handshake:append-handshake-message hs-state ske-body)
+        (cl-ssl.handshake:append-handshake-message hs-state payload)
         (setf (cl-ssl.handshake::handshake-state-shared-secret hs-state)
               (parse-ecdhe-ske ske-body))
         (let ((server-pub-key (cl-ssl.handshake::handshake-state-server-key-pub hs-state)))
-          (when server-pub-key
-            (handler-case
-                (cl-ssl.crypto:verify-server-key-exchange-signature
-                 server-pub-key
-                 (cl-ssl.handshake::handshake-state-client-random hs-state)
-                 (cl-ssl.handshake::handshake-state-server-random hs-state)
-                 ske-body)
-              (error (e)
-                (format t "SKE signature verification error: ~A~%" e)))))))))
+          (unless server-pub-key
+            (error "No server public key available for SKE verification"))
+          (unless (cl-ssl.crypto:verify-server-key-exchange-signature
+                   server-pub-key
+                   (cl-ssl.handshake::handshake-state-client-random hs-state)
+                   (cl-ssl.handshake::handshake-state-server-random hs-state)
+                   ske-body)
+            (error "ServerKeyExchange signature verification failed")))))))
 
-(defun read-server-changespec-and-finished (stream hs-state master-secret)
+(defun read-server-changespec-and-finished (stream hs-state ctx master-secret &optional (version #x0303))
   "Read server ChangeCipherSpec and Finished, verify."
   (let ((ccs (cl-ssl.record::decode-record stream)))
     (unless ccs (error "Failed to read server ChangeCipherSpec")))
-  (verify-finished-message stream hs-state master-secret "server finished"))
+  (verify-finished-message stream hs-state ctx master-secret "server finished" version))
 
 (defun send-client-key-exchange (stream hs-state public-key-bytes)
   "Send ClientKeyExchange message. encode-client-key-exchange adds the length prefix."
   (send-handshake-record stream hs-state
                          (cl-ssl.handshake::encode-client-key-exchange public-key-bytes)))
 
-(defun send-client-finished (stream hs-state master-secret)
-  "Send client ChangeCipherSpec and Finished."
-  (send-record stream (cl-ssl.handshake::encode-change-cipher-spec) :content-type 20)
-  (let ((verify-data (cl-ssl.crypto:compute-verify-data
-                      master-secret "client finished"
-                      (cl-ssl.handshake::handshake-state-handshake-messages hs-state))))
-    (send-handshake-record stream hs-state
-                           (cl-ssl.handshake::encode-finished verify-data))))
+(defun send-client-key-exchange-rsa (stream hs-state encrypted-pms)
+  "Send ClientKeyExchange for RSA key exchange."
+  (send-handshake-record stream hs-state
+                         (cl-ssl.handshake::encode-client-key-exchange-rsa encrypted-pms)))
+
+(defun send-client-finished (stream hs-state ctx master-secret &optional (version #x0303))
+  "Send client ChangeCipherSpec then encrypted Finished (RFC 5246 Section 7.4.9)."
+  (send-record stream (cl-ssl.handshake::encode-change-cipher-spec)
+               :content-type 20 :version version)
+  (let* ((mac-hash (cl-ssl.crypto:cipher-suite-mac-hash-type
+                    (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
+         (verify-data (cl-ssl.crypto:compute-verify-data
+                       master-secret "client finished"
+                       (cl-ssl.handshake::handshake-state-handshake-messages hs-state)
+                       version
+                       (or mac-hash :sha256)))
+         (finished-msg (cl-ssl.handshake::encode-finished verify-data)))
+    (append-handshake-and-send-encrypted stream hs-state ctx finished-msg version)))
+
+(defun append-handshake-and-send-encrypted (stream hs-state ctx message-bytes version)
+  "Append MESSAGE-BYTES to the transcript and send as an encrypted handshake
+record using the context write state (TLS 1.2 style: outer type stays 22)."
+  (cl-ssl.handshake:append-handshake-message hs-state message-bytes)
+  (let ((write-state (tls-context-write-state ctx)))
+    (if write-state
+        (let ((encrypted (cl-ssl.crypto:record-encrypt
+                          (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+                          write-state
+                          cl-ssl.record::+content-handshake+
+                          message-bytes
+                          version)))
+          (send-record stream encrypted
+                       :content-type cl-ssl.record::+content-handshake+
+                       :version version))
+        ;; No keys yet (shouldn't happen post-CCS): send plaintext
+        (send-record stream message-bytes
+                     :content-type cl-ssl.record::+content-handshake+
+                     :version version))))
 
 ;;; Server handshake
+
+(defun select-tls-version (client-max-version server-protocols)
+  "Select TLS version. Returns highest version supported by both, or NIL."
+  (let ((server-versions (loop for p in server-protocols
+                               collect (case p
+                                        (:tls-1.0 #x0301)
+                                        (:tls-1.1 #x0302)
+                                        (:tls-1.2 #x0303)
+                                        (:tls-1.3 #x0304)))))
+    (loop for v in (sort server-versions #'>)
+          when (<= v client-max-version)
+            return v)))
+
+(defun version-to-protocol (version)
+  "Convert TLS version integer to keyword."
+  (case version
+    (#x0301 :tls-1.0)
+    (#x0302 :tls-1.1)
+    (#x0303 :tls-1.2)
+    (#x0304 :tls-1.3)))
 
 (defun read-client-hello (stream hs-state ctx)
   "Read and process ClientHello. Returns cipher-suite and client-hello plist."
@@ -203,15 +336,68 @@
     (unless (= (aref payload 0) cl-ssl.handshake::+handshake-client-hello+)
       (error "Expected ClientHello"))
     (let ((ch-payload (subseq payload 4)))
-      (cl-ssl.handshake:append-handshake-message hs-state ch-payload)
+      ;; Transcript uses the FULL handshake message including 4-byte header
+      (cl-ssl.handshake:append-handshake-message hs-state payload)
       (let ((client-hello (cl-ssl.handshake::decode-client-hello ch-payload)))
         (setf (cl-ssl.handshake::handshake-state-client-random hs-state)
               (getf client-hello :client-random))
-        (let ((cipher-suite (select-cipher-suite
-                             (getf client-hello :cipher-suites)
-                             (tls-context-cipher-suites ctx))))
+        ;; Negotiate version: prefer supported_versions extension (TLS 1.3+),
+        ;; fall back to legacy_version field
+        (let* ((client-version (getf client-hello :version))
+               (supported-versions (getf client-hello :supported-versions))
+               (negotiated-version
+                 (if supported-versions
+                     ;; Client offered explicit versions; pick highest common
+                     (let ((server-versions
+                             (loop for p in (tls-context-protocols ctx)
+                                   for v = (case p
+                                             (:tls-1.0 #x0301)
+                                             (:tls-1.1 #x0302)
+                                             (:tls-1.2 #x0303)
+                                             (:tls-1.3 #x0304))
+                                   when v collect v)))
+                       (loop for v in (sort server-versions #'>)
+                             when (member v supported-versions)
+                               return v))
+                     ;; Legacy negotiation only
+                     (select-tls-version client-version
+                                         (remove :tls-1.3 (tls-context-protocols ctx))))))
+          (unless negotiated-version
+            (error "No common TLS version (client max: #x~4,'0X)" client-version))
+          (setf (cl-ssl.handshake::handshake-state-version hs-state) negotiated-version)
+          ;; Echo client's legacy_session_id (RFC 8446 requires it)
+          (setf (cl-ssl.handshake::handshake-state-session-id hs-state)
+                (getf client-hello :session-id))
+          ;; TLS 1.3: store client key share matching a group we support
+          (when (= negotiated-version #x0304)
+            (let ((shares (or (getf client-hello :key-shares)
+                              (list (getf client-hello :key-share))))
+                  (our-group cl-ssl.handshake::+group-secp256r1+))
+              (let ((ks (assoc our-group shares :test #'=)))
+                (unless ks
+                  (error "No mutually supported key exchange group"))
+                (setf (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)
+                      (cdr ks))
+                (setf (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
+                      (car ks))))))
+        ;; Select cipher suite, filtering by negotiated version
+        ;; (TLS 1.3 suites are only valid for TLS 1.3 and vice versa)
+        (let* ((negotiated (cl-ssl.handshake::handshake-state-version hs-state))
+               (offered (remove-if
+                         (lambda (s)
+                           (if (= negotiated #x0304)
+                               (not (tls13-cipher-suite-p s))
+                               (tls13-cipher-suite-p s)))
+                         (parse-cipher-suites (getf client-hello :cipher-suites))))
+               (cipher-suite (dolist (s (tls-context-cipher-suites ctx))
+                               (when (member s offered)
+                                 (return s)))))
           (unless cipher-suite (error "No common cipher suite"))
           (setf (cl-ssl.handshake::handshake-state-cipher-suite hs-state) cipher-suite)
+          ;; TLS 1.3: hash type comes from the negotiated suite
+          (when (= (cl-ssl.handshake::handshake-state-version hs-state) #x0304)
+            (setf (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)
+                  (tls13-suite-hash-type cipher-suite)))
           (let ((alpn (cl-ssl.handshake::negotiate-alpn
                        (getf client-hello :alpn)
                        (tls-context-alpn-protocols ctx))))
@@ -221,47 +407,81 @@
 
 (defun send-server-hello-and-certificates (stream hs-state ctx cipher-suite)
   "Send ServerHello, Certificate, ServerKeyExchange (if ECDHE), ServerHelloDone."
-  (setf (cl-ssl.handshake::handshake-state-server-random hs-state)
-        (cl-ssl.crypto:generate-random-bytes 32))
-  (send-handshake-record stream hs-state
-                         (cl-ssl.handshake::encode-server-hello hs-state))
-  (when (tls-context-certificate ctx)
+  (let ((version (cl-ssl.handshake::handshake-state-version hs-state)))
+    (setf (cl-ssl.handshake::handshake-state-server-random hs-state)
+          (cl-ssl.crypto:generate-random-bytes 32))
     (send-handshake-record stream hs-state
-                           (cl-ssl.handshake::encode-certificate
-                            (tls-context-certificate ctx))))
-  (when (ecdhe-cipher-suite-p cipher-suite)
-    (send-ske-ecdhe stream hs-state))
-  (send-handshake-record stream hs-state
-                         (cl-ssl.handshake::encode-server-hello-done)))
+                           (cl-ssl.handshake::encode-server-hello hs-state)
+                           :version version)
+    (when (tls-context-certificate ctx)
+      (send-handshake-record stream hs-state
+                             (cl-ssl.handshake::encode-certificate
+                              (tls-context-certificate ctx))
+                             :version version))
+    (when (ecdhe-cipher-suite-p cipher-suite)
+      (send-ske-ecdhe stream hs-state ctx))
+    (send-handshake-record stream hs-state
+                           (cl-ssl.handshake::encode-server-hello-done)
+                           :version version)))
 
 (defun tls-server-handshake (ctx stream)
   "Perform server-side TLS handshake."
   (let ((hs-state (tls-context-handshake-state ctx)))
-    (let ((cipher-suite (read-client-hello stream hs-state ctx)))
-      (send-server-hello-and-certificates stream hs-state ctx cipher-suite)
-      (let ((client-public-key (read-client-key-exchange stream hs-state)))
-        (read-client-changespec-and-finished
-         stream hs-state cipher-suite client-public-key))
-      (send-server-finished stream hs-state))
+    (let ((cipher-suite (read-client-hello stream hs-state ctx))
+          (version (cl-ssl.handshake::handshake-state-version
+                    (tls-context-handshake-state ctx))))
+      ;; TLS 1.3 has a completely different flow
+      (if (= version #x0304)
+          (progn
+            (setf (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+                  cipher-suite)
+            (tls13-server-handshake ctx stream))
+          (progn
+            (send-server-hello-and-certificates stream hs-state ctx cipher-suite)
+            ;; For RSA, set the private key on handshake state
+            (when (and (rsa-cipher-suite-p cipher-suite) (tls-context-private-key ctx))
+              (setf (cl-ssl.handshake::handshake-state-private-key hs-state)
+                    (tls-context-private-key ctx)))
+            (let ((cke-payload (read-client-key-exchange stream hs-state)))
+              (read-client-changespec-and-finished
+               stream hs-state ctx cipher-suite cke-payload version))
+            (send-server-finished stream hs-state ctx version))))
     ctx))
 
 ;;; Client handshake
 
 (defun read-server-hello-for-client (stream hs-state ctx)
-  "Read ServerHello, store cipher suite, server random, ALPN."
+  "Read ServerHello, store cipher suite, server random, ALPN, negotiated version."
   (let* ((record (cl-ssl.record::decode-record stream))
          (payload (cl-ssl.record::tls-record-payload record)))
     (unless record (error "Failed to read ServerHello"))
     (unless (= (aref payload 0) cl-ssl.handshake::+handshake-server-hello+)
       (error "Expected ServerHello"))
-    (let ((sh-data (cl-ssl.handshake::decode-server-hello (subseq payload 4))))
-      (cl-ssl.handshake:append-handshake-message hs-state (subseq payload 4))
-      (setf (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
-            (getf sh-data :cipher-suite))
-      (setf (cl-ssl.handshake::handshake-state-server-random hs-state)
-            (getf sh-data :server-random))
-      (when (getf sh-data :alpn)
-        (setf (tls-context-negotiated-alpn ctx) (getf sh-data :alpn))))))
+      (let ((sh-payload (subseq payload 4))
+            (version-pos 4))
+        ;; Extract negotiated version from ServerHello (first 2 bytes of payload)
+        (let ((server-version (logior (ash (aref sh-payload 0) 8)
+                                      (aref sh-payload 1))))
+          (setf (cl-ssl.handshake::handshake-state-version hs-state) server-version))
+        (let ((sh-data (cl-ssl.handshake::decode-server-hello sh-payload)))
+          ;; Transcript uses the FULL handshake message including header
+          (cl-ssl.handshake:append-handshake-message hs-state payload)
+          (setf (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+                (getf sh-data :cipher-suite))
+          (setf (cl-ssl.handshake::handshake-state-server-random hs-state)
+                (getf sh-data :server-random))
+          ;; TLS 1.3: negotiated version comes from supported_versions extension
+          (when (getf sh-data :supported-version)
+            (setf (cl-ssl.handshake::handshake-state-version hs-state)
+                  (getf sh-data :supported-version)))
+          ;; TLS 1.3: store server key share
+          (when (getf sh-data :key-share)
+            (setf (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)
+                  (cdr (getf sh-data :key-share)))
+            (setf (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
+                  (car (getf sh-data :key-share))))
+          (when (getf sh-data :alpn)
+            (setf (tls-context-negotiated-alpn ctx) (getf sh-data :alpn)))))))
 
 (defun read-server-hello-done (stream hs-state)
   "Read ServerHelloDone and accumulate."
@@ -269,46 +489,529 @@
     (unless record (error "Failed to read ServerHelloDone"))
     (let ((payload (cl-ssl.record::tls-record-payload record)))
       (when (and payload (= (aref payload 0) cl-ssl.handshake::+handshake-server-hello-done+))
-        (cl-ssl.handshake:append-handshake-message hs-state (subseq payload 4))))))
+        (cl-ssl.handshake:append-handshake-message hs-state payload)))))
 
 (defun tls-client-handshake (ctx stream)
   "Perform client-side TLS handshake."
   (let ((hs-state (tls-context-handshake-state ctx)))
+    ;; Set max supported version (highest in context protocols)
+    (let ((max-version (loop for p in (tls-context-protocols ctx)
+                             maximize (case p
+                                        (:tls-1.0 #x0301)
+                                        (:tls-1.1 #x0302)
+                                        (:tls-1.2 #x0303)
+                                        (:tls-1.3 #x0304)
+                                        (otherwise 0)))))
+      (setf (cl-ssl.handshake::handshake-state-version hs-state)
+            (or (and (plusp max-version) max-version) #x0303)))
     (setf (cl-ssl.handshake::handshake-state-client-random hs-state)
           (cl-ssl.crypto:generate-random-bytes 32))
     (when (tls-context-alpn-protocols ctx)
       (setf (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state)
             (first (tls-context-alpn-protocols ctx))))
+    (when (tls-context-hostname ctx)
+      (setf (cl-ssl.handshake::handshake-state-hostname hs-state)
+            (tls-context-hostname ctx)))
     (send-handshake-record stream hs-state
                            (cl-ssl.handshake::encode-client-hello hs-state))
     (read-server-hello-for-client stream hs-state ctx)
-    (process-server-certificate stream hs-state)
-    (process-server-key-exchange stream hs-state)
-    (read-server-hello-done stream hs-state)
-    (multiple-value-bind (private-key-x public-key-bytes)
-        (cl-ssl.crypto:ecdh-generate-key :secp256r1)
-      (setf (cl-ssl.handshake::handshake-state-private-key hs-state) private-key-x)
-      (let* ((pre-master-secret (cl-ssl.crypto:ecdh-agree
-                                 private-key-x
-                                 (cl-ssl.handshake::handshake-state-shared-secret hs-state)
-                                 :secp256r1))
-             (master-secret (derive-keys
-                              hs-state
-                              (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
-                              pre-master-secret ctx)))
-        (send-client-key-exchange stream hs-state public-key-bytes)
-        (send-client-finished stream hs-state master-secret)
-        (read-server-changespec-and-finished stream hs-state master-secret)))
+    ;; TLS 1.3 has a completely different flow after ServerHello
+    (if (= (cl-ssl.handshake::handshake-state-version hs-state) #x0304)
+        (tls13-client-handshake ctx stream)
+        (progn
+          (process-server-certificate stream hs-state ctx)
+          (let ((negotiated-suite (cl-ssl.handshake::handshake-state-cipher-suite hs-state))
+                (version (cl-ssl.handshake::handshake-state-version hs-state)))
+            ;; ServerKeyExchange is only sent for ECDHE suites, not for RSA
+            (when (ecdhe-cipher-suite-p negotiated-suite)
+              (process-server-key-exchange stream hs-state))
+            (read-server-hello-done stream hs-state)
+            (cond
+              ((rsa-cipher-suite-p negotiated-suite)
+               ;; RSA key exchange: encrypt pre-master secret with server's RSA public key
+               (let* ((pre-master-secret (cl-ssl.crypto:generate-pre-master-secret version))
+                      (server-pub (cl-ssl.handshake::handshake-state-server-key-pub hs-state))
+                      (encrypted-pms (cl-ssl.crypto:rsa-encrypt-pre-master-secret
+                                      server-pub pre-master-secret))
+                      (master-secret (derive-keys
+                                      hs-state negotiated-suite pre-master-secret ctx version)))
+                 (send-client-key-exchange-rsa stream hs-state encrypted-pms)
+                 (send-client-finished stream hs-state ctx master-secret version)
+                 (read-server-changespec-and-finished stream hs-state ctx master-secret version)))
+              ((ecdhe-cipher-suite-p negotiated-suite)
+               ;; ECDHE key exchange: generate ECDH key pair and perform key agreement
+               (multiple-value-bind (private-key-x public-key-bytes)
+                   (cl-ssl.crypto:ecdh-generate-key :secp256r1)
+                 (setf (cl-ssl.handshake::handshake-state-private-key hs-state) private-key-x)
+                 (let* ((pre-master-secret (cl-ssl.crypto:ecdh-agree
+                                            private-key-x
+                                            (cl-ssl.handshake::handshake-state-shared-secret hs-state)
+                                            :secp256r1))
+                        (master-secret (derive-keys
+                                         hs-state negotiated-suite pre-master-secret ctx version)))
+                   (send-client-key-exchange stream hs-state public-key-bytes)
+                   (send-client-finished stream hs-state ctx master-secret version)
+                   (read-server-changespec-and-finished stream hs-state ctx master-secret version))))
+              (t (error "Unsupported cipher suite: ~A" negotiated-suite))))))
     ctx))
+
+;;; TLS 1.3 handshake (RFC 8446)
+
+(defun tls13-cipher-suite-p (suite)
+  "Check if cipher suite is a TLS 1.3 suite."
+  (member suite (list cl-ssl.handshake::+tls13-aes-128-gcm-sha256+
+                      cl-ssl.handshake::+tls13-aes-256-gcm-sha384+
+                      cl-ssl.handshake::+tls13-chacha20-poly1305-sha256+
+                      cl-ssl.handshake::+tls13-aes-128-ccm-sha256+
+                      cl-ssl.handshake::+tls13-aes-128-ccm-8-sha256+)))
+
+(defun tls13-suite-hash-type (suite)
+  "Hash type for TLS 1.3 cipher suite: :sha384 for AES-256 suites, :sha256 otherwise."
+  (if (= suite cl-ssl.handshake::+tls13-aes-256-gcm-sha384+)
+      :sha384 :sha256))
+
+(defun tls13-recompute-transcript (hs-state)
+  "Recompute transcript hash over all accumulated handshake messages."
+  (let ((hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)))
+    (setf (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state)
+          (ecase hash-type
+            (:sha256 (cl-ssl.crypto:sha256
+                      (cl-ssl.handshake::handshake-state-handshake-messages hs-state)))
+            (:sha384 (cl-ssl.crypto:sha384
+                      (cl-ssl.handshake::handshake-state-handshake-messages hs-state))))))
+  hs-state)
+
+(defun tls13-derive-handshake-keys (hs-state)
+  "Derive TLS 1.3 handshake traffic keys from ECDH shared secret.
+Requires transcript through ServerHello."
+  (let* ((hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
+         (hash-len (ecase hash-type (:sha256 32) (:sha384 48)))
+         (zeros (make-array hash-len :element-type '(unsigned-byte 8) :initial-element 0))
+         ;; early_secret = HKDF-Extract(salt=0, IKM=0)
+         (early-secret (cl-ssl.crypto:tls13-extract-secret zeros zeros hash-type))
+         ;; derived = Derive-Secret(early_secret, "derived", "")
+         (derived (cl-ssl.crypto:tls13-derive-secret early-secret "derived"
+                                                     (make-array 0 :element-type '(unsigned-byte 8))
+                                                     hash-type))
+         ;; handshake_secret = HKDF-Extract(derived, ECDHE)
+         (handshake-secret (cl-ssl.crypto:tls13-extract-secret
+                            derived
+                            (cl-ssl.handshake::handshake-state-shared-secret hs-state)
+                            hash-type))
+         (transcript (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state))
+         ;; c/s hs traffic secrets
+         (c-hs-traffic (cl-ssl.crypto:tls13-derive-traffic-secret
+                        handshake-secret "c hs traffic" transcript hash-type))
+         (s-hs-traffic (cl-ssl.crypto:tls13-derive-traffic-secret
+                        handshake-secret "s hs traffic" transcript hash-type)))
+    (setf (cl-ssl.handshake::handshake-state-tls13-early-secret hs-state) early-secret)
+    (setf (cl-ssl.handshake::handshake-state-master-secret hs-state) handshake-secret)
+    (setf (cl-ssl.handshake::handshake-state-tls13-c-hs-traffic-secret hs-state) c-hs-traffic)
+    (setf (cl-ssl.handshake::handshake-state-tls13-s-hs-traffic-secret hs-state) s-hs-traffic)
+    (setf (cl-ssl.handshake::handshake-state-tls13-client-handshake-key hs-state)
+          (cl-ssl.crypto:tls13-derive-traffic-key c-hs-traffic hash-type))
+    (setf (cl-ssl.handshake::handshake-state-tls13-client-handshake-iv hs-state)
+          (cl-ssl.crypto:tls13-derive-traffic-iv c-hs-traffic hash-type))
+    (setf (cl-ssl.handshake::handshake-state-tls13-server-handshake-key hs-state)
+          (cl-ssl.crypto:tls13-derive-traffic-key s-hs-traffic hash-type))
+    (setf (cl-ssl.handshake::handshake-state-tls13-server-handshake-iv hs-state)
+          (cl-ssl.crypto:tls13-derive-traffic-iv s-hs-traffic hash-type))
+    handshake-secret))
+
+(defun tls13-switch-to-app-keys (hs-state &optional transcript-hash)
+  "Derive TLS 1.3 application traffic keys from master secret.
+Per RFC 8446 Section 7.1 the app secrets cover ClientHello...server Finished,
+so TRANSCRIPT-HASH must be the hash captured right after the server Finished
+(NOT including the client Finished). Defaults to the current transcript."
+  (let* ((hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
+         (hash-len (ecase hash-type (:sha256 32) (:sha384 48)))
+         (zeros (make-array hash-len :element-type '(unsigned-byte 8) :initial-element 0))
+         (handshake-secret (cl-ssl.handshake::handshake-state-master-secret hs-state))
+         (derived2 (cl-ssl.crypto:tls13-derive-secret handshake-secret "derived"
+                                                      (make-array 0 :element-type '(unsigned-byte 8))
+                                                      hash-type))
+         (master-secret (cl-ssl.crypto:tls13-extract-secret derived2 zeros hash-type))
+         (transcript (or transcript-hash
+                         (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state)))
+         (c-ap-traffic (cl-ssl.crypto:tls13-derive-traffic-secret
+                        master-secret "c ap traffic" transcript hash-type))
+         (s-ap-traffic (cl-ssl.crypto:tls13-derive-traffic-secret
+                        master-secret "s ap traffic" transcript hash-type)))
+    (setf (cl-ssl.handshake::handshake-state-tls13-master-secret hs-state) master-secret)
+    (setf (cl-ssl.handshake::handshake-state-tls13-c-ap-traffic-secret hs-state) c-ap-traffic)
+    (setf (cl-ssl.handshake::handshake-state-tls13-s-ap-traffic-secret hs-state) s-ap-traffic)
+    (setf (cl-ssl.handshake::handshake-state-tls13-client-app-key hs-state)
+          (cl-ssl.crypto:tls13-derive-traffic-key c-ap-traffic hash-type))
+    (setf (cl-ssl.handshake::handshake-state-tls13-client-app-iv hs-state)
+          (cl-ssl.crypto:tls13-derive-traffic-iv c-ap-traffic hash-type))
+    (setf (cl-ssl.handshake::handshake-state-tls13-server-app-key hs-state)
+          (cl-ssl.crypto:tls13-derive-traffic-key s-ap-traffic hash-type))
+    (setf (cl-ssl.handshake::handshake-state-tls13-server-app-iv hs-state)
+          (cl-ssl.crypto:tls13-derive-traffic-iv s-ap-traffic hash-type))
+    master-secret))
+
+(defun tls13-write-keys (hs-state phase)
+  "Return (values key iv) for writing in PHASE (:handshake or :application).
+Server writes with server keys; client writes with client keys."
+  (let ((server-p (cl-ssl.handshake::handshake-state-tls13-is-server hs-state)))
+    (if (eq phase :application)
+        (if server-p
+            (values (cl-ssl.handshake::handshake-state-tls13-server-app-key hs-state)
+                    (cl-ssl.handshake::handshake-state-tls13-server-app-iv hs-state))
+            (values (cl-ssl.handshake::handshake-state-tls13-client-app-key hs-state)
+                    (cl-ssl.handshake::handshake-state-tls13-client-app-iv hs-state)))
+        (if server-p
+            (values (cl-ssl.handshake::handshake-state-tls13-server-handshake-key hs-state)
+                    (cl-ssl.handshake::handshake-state-tls13-server-handshake-iv hs-state))
+            (values (cl-ssl.handshake::handshake-state-tls13-client-handshake-key hs-state)
+                    (cl-ssl.handshake::handshake-state-tls13-client-handshake-iv hs-state))))))
+
+(defun tls13-read-keys (hs-state phase)
+  "Return (values key iv) for reading in PHASE (:handshake or :application).
+Server reads peer (client) records with client keys; client reads server records."
+  (let ((server-p (cl-ssl.handshake::handshake-state-tls13-is-server hs-state)))
+    (if (eq phase :application)
+        (if server-p
+            (values (cl-ssl.handshake::handshake-state-tls13-client-app-key hs-state)
+                    (cl-ssl.handshake::handshake-state-tls13-client-app-iv hs-state))
+            (values (cl-ssl.handshake::handshake-state-tls13-server-app-key hs-state)
+                    (cl-ssl.handshake::handshake-state-tls13-server-app-iv hs-state)))
+        (if server-p
+            (values (cl-ssl.handshake::handshake-state-tls13-client-handshake-key hs-state)
+                    (cl-ssl.handshake::handshake-state-tls13-client-handshake-iv hs-state))
+            (values (cl-ssl.handshake::handshake-state-tls13-server-handshake-key hs-state)
+                    (cl-ssl.handshake::handshake-state-tls13-server-handshake-iv hs-state))))))
+
+(defun tls13-send-record (stream hs-state content-type data &optional (phase :handshake))
+  "Send encrypted record in TLS 1.3 format (server side).
+Outer record always uses content type application_data and version 0x0303."
+  (multiple-value-bind (key iv)
+      (tls13-write-keys hs-state phase)
+    (unless key (error "TLS 1.3 write keys not derived"))
+    (let* ((seq-symbol (if (eq phase :application)
+                           'app-write 'hs-write))
+           (seq-num (case seq-symbol
+                      (app-write (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state))
+                      (otherwise (cl-ssl.handshake::handshake-state-tls13-handshake-write-seq hs-state))))
+           (encrypted (cl-ssl.crypto:tls13-record-encrypt
+                       key iv seq-num content-type data
+                       (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))))
+      ;; Increment sequence number
+      (case seq-symbol
+        (app-write (incf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state)))
+        (otherwise (incf (cl-ssl.handshake::handshake-state-tls13-handshake-write-seq hs-state))))
+      (send-record stream encrypted
+                   :content-type cl-ssl.record::+content-application-data+
+                   :version #x0303))))
+
+(defun tls13-recv-record (stream hs-state &optional (phase :handshake))
+  "Read and decrypt a TLS 1.3 record (server side reads client records).
+Skips compatibility ChangeCipherSpec records. Returns (values content-type plaintext)."
+  (loop
+    do (let ((record (cl-ssl.record::decode-record stream)))
+         (unless record (error "Connection closed while reading TLS 1.3 record"))
+         (let ((outer-type (cl-ssl.record::tls-record-content-type record)))
+           (unless (= outer-type cl-ssl.record::+content-change-cipher-spec+)
+             ;; Compatibility CCS records are skipped; process everything else
+             (multiple-value-bind (key iv)
+                 (tls13-read-keys hs-state phase)
+               (unless key (error "TLS 1.3 read keys not derived"))
+               (let ((seq-num (cl-ssl.handshake::handshake-state-tls13-handshake-read-seq hs-state)))
+                 (multiple-value-bind (ct plaintext)
+                     (cl-ssl.crypto:tls13-record-decrypt
+                      key iv seq-num
+                      (cl-ssl.record::tls-record-payload record)
+                      (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
+                   (unless ct (error "TLS 1.3 record decryption failed (bad auth tag)"))
+                   (incf (cl-ssl.handshake::handshake-state-tls13-handshake-read-seq hs-state))
+                   (return (values ct plaintext))))))))))
+
+(defun tls13-send-handshake-message (stream hs-state message-bytes &optional (phase :handshake))
+  "Append full handshake message to transcript, recompute hash, send encrypted."
+  (cl-ssl.handshake:append-handshake-message hs-state message-bytes)
+  (tls13-recompute-transcript hs-state)
+  (tls13-send-record stream hs-state cl-ssl.record::+content-handshake+ message-bytes phase))
+
+(defun tls13-recv-handshake-message (stream hs-state expected-type &optional (phase :handshake))
+  "Read encrypted handshake message, verify type, append to transcript.
+Returns the message payload (without header)."
+  (multiple-value-bind (ct payload)
+      (tls13-recv-record stream hs-state phase)
+    (unless (= ct cl-ssl.record::+content-handshake+)
+      (error "Expected handshake record, got content type ~A" ct))
+    (unless (= (aref payload 0) expected-type)
+      (error "Expected handshake message type ~A, got ~A" expected-type (aref payload 0)))
+    (cl-ssl.handshake:append-handshake-message hs-state payload)
+    (tls13-recompute-transcript hs-state)
+    (subseq payload 4)))
+
+(defun tls13-compute-finished (hs-state traffic-secret)
+  "Compute TLS 1.3 Finished verify data over current transcript."
+  (cl-ssl.crypto:tls13-compute-finished-verify-data
+   traffic-secret
+   (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state)
+   (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)))
+
+(defun tls13-server-handshake (ctx stream)
+  "Perform server-side TLS 1.3 handshake (RFC 8446)."
+  (let ((hs-state (tls-context-handshake-state ctx)))
+    (setf (cl-ssl.handshake::handshake-state-tls13-is-server hs-state) t)
+    ;; 1. ClientHello already read by caller; version is #x0304
+    ;; 2. Generate server ECDH key pair, compute shared secret
+    (multiple-value-bind (priv pub)
+        (cl-ssl.crypto:ecdh-generate-key :secp256r1)
+      (setf (cl-ssl.handshake::handshake-state-tls13-key-share-private hs-state) priv)
+      (setf (cl-ssl.handshake::handshake-state-tls13-key-share-public hs-state) pub)
+      (setf (cl-ssl.handshake::handshake-state-shared-secret hs-state)
+            (cl-ssl.crypto:ecdh-agree
+             priv
+             (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)
+             :secp256r1)))
+    ;; 3. Send ServerHello in plaintext, update transcript
+    (let ((sh-msg (cl-ssl.handshake::encode-server-hello hs-state)))
+      (send-record stream sh-msg :content-type cl-ssl.record::+content-handshake+
+                   :version #x0303)
+      (cl-ssl.handshake:append-handshake-message hs-state sh-msg)
+      (tls13-recompute-transcript hs-state))
+    ;; 4. Derive handshake traffic keys
+    (tls13-derive-handshake-keys hs-state)
+    ;; 5. EncryptedExtensions (ALPN selection if negotiated)
+    (let ((ee-exts (if (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state)
+                       (cl-ssl.handshake::encode-alpn-extension-for-server-hello
+                        (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state))
+                       (make-array 0 :element-type '(unsigned-byte 8)))))
+      (tls13-send-handshake-message stream hs-state
+                                    (cl-ssl.handshake::encode-encrypted-extensions ee-exts)))
+    ;; 6. Certificate
+    (unless (tls-context-certificate ctx)
+      (error "TLS 1.3 server requires a certificate"))
+    (tls13-send-handshake-message stream hs-state
+                                  (cl-ssl.handshake::encode-tls13-certificate
+                                   (list (tls-context-certificate ctx))))
+    ;; 7. CertificateVerify (sign transcript through Certificate)
+    (let ((private-key-plist (or (tls-context-private-key-plist ctx)
+                                 (error "TLS 1.3 server requires a private key"))))
+      (multiple-value-bind (algo signature)
+          (cl-ssl.crypto:tls13-sign-certificate-verify
+           private-key-plist
+           cl-ssl.crypto:+tls13-cert-verify-context-server+
+           (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state))
+        (tls13-send-handshake-message stream hs-state
+                                      (cl-ssl.handshake::encode-certificate-verify
+                                       algo signature))))
+    ;; 8. Server Finished
+    (let ((verify-data (tls13-compute-finished
+                        hs-state
+                        (cl-ssl.handshake::handshake-state-tls13-s-hs-traffic-secret hs-state))))
+      (tls13-send-handshake-message stream hs-state
+                                    (cl-ssl.handshake::encode-finished verify-data)))
+    ;; 9. Capture transcript through server Finished for app secrets
+    (let ((th-after-sfin (copy-seq
+                          (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state))))
+      (setf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state) 0)
+    ;; 10. Read and verify client Finished; it covers the transcript NOT
+    ;; including itself, so capture the hash first
+    (let* ((transcript-before-fin (copy-seq
+                                   (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state)))
+           (fin-payload (tls13-recv-handshake-message
+                         stream hs-state cl-ssl.handshake::+handshake-finished+))
+           (expected (cl-ssl.crypto:tls13-compute-finished-verify-data
+                      (cl-ssl.handshake::handshake-state-tls13-c-hs-traffic-secret hs-state)
+                      transcript-before-fin
+                      (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))))
+      (unless (equalp fin-payload expected)
+        (error "TLS 1.3 client Finished verification failed")))
+    ;; 11. Derive application traffic keys (ClientHello...server Finished)
+    (tls13-switch-to-app-keys hs-state th-after-sfin)
+    (setf (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state) 0)
+    ;; Mark encryption active for tls-encrypt/tls-decrypt
+    (setf (tls-context-write-state ctx) :tls13)
+    (setf (tls-context-read-state ctx) :tls13))
+    ctx))
+
+(defun tls13-send-new-session-ticket (ctx &key (lifetime 7200))
+  "Send a NewSessionTicket post-handshake (RFC 8446 Section 4.6.1).
+The ticket is the hex of random bytes; a production server would store
+PSK state keyed by ticket identity."
+  (let* ((hs-state (tls-context-handshake-state ctx))
+         (ticket (cl-ssl.crypto:generate-random-bytes 32))
+         (age-add (cl-ssl.crypto:generate-random-bytes 4)))
+    (tls13-send-record
+     (tls-context-stream ctx) hs-state cl-ssl.record::+content-handshake+
+     (cl-ssl.handshake::encode-new-session-ticket ticket lifetime age-add #())
+     :application)
+    ticket))
+
+(defun tls13-recv-new-session-ticket (ctx)
+  "Read one post-handshake NewSessionTicket and store it in the context
+session cache. Returns the ticket bytes or NIL if the record was not a
+handshake message carrying a ticket."
+  (let* ((hs-state (tls-context-handshake-state ctx))
+         (read-keys (multiple-value-list (tls13-app-read-keys hs-state))))
+    (destructuring-bind (key iv) read-keys
+      (let ((seq-num (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state)))
+        (multiple-value-bind (ct plaintext)
+            (cl-ssl.crypto:tls13-record-decrypt
+             key iv seq-num
+             (cl-ssl.record::tls-record-payload
+              (or (cl-ssl.record::decode-record (tls-context-stream ctx))
+                  (error "No record for session ticket")))
+             (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
+          (when (and (= ct cl-ssl.record::+content-handshake+)
+                     (= (aref plaintext 0) cl-ssl.handshake::+handshake-new-session-ticket+))
+            (incf (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state))
+            (let ((nst (cl-ssl.handshake::decode-new-session-ticket
+                        (subseq plaintext 4))))
+              ;; Store in session cache keyed by ticket
+              (let ((cache (tls-context-session-cache ctx)))
+                (when cache
+                  (setf (gethash (bytes->hex-string (getf nst :ticket)) cache)
+                        (list :lifetime (getf nst :lifetime)
+                              :age-add (getf nst :age-add)
+                              :nonce (getf nst :nonce)
+                              :cipher-suite
+                              (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))))
+              (getf nst :ticket))))))))
+
+(defun bytes->hex-string (bytes)
+  (format nil "~{~2,'0X~}" (coerce bytes 'list)))
+
+(defun tls13-client-handshake (ctx stream)
+  "Perform client-side TLS 1.3 handshake (RFC 8446).
+ClientHello has already been sent by the caller."
+  (let ((hs-state (tls-context-handshake-state ctx)))
+    (setf (cl-ssl.handshake::handshake-state-tls13-is-server hs-state) nil)
+    ;; Hash type comes from the negotiated cipher suite
+    (setf (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)
+          (tls13-suite-hash-type (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
+    ;; Transcript covers ClientHello..ServerHello (appended by earlier steps)
+    (tls13-recompute-transcript hs-state)
+    ;; 1. Compute shared secret with server key share from ServerHello
+    (setf (cl-ssl.handshake::handshake-state-shared-secret hs-state)
+          (cl-ssl.crypto:ecdh-agree
+           (cl-ssl.handshake::handshake-state-tls13-key-share-private hs-state)
+           (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)
+           :secp256r1))
+    ;; 2. Derive handshake traffic keys (transcript is CH..SH)
+    (tls13-derive-handshake-keys hs-state)
+    ;; 3. EncryptedExtensions (may carry ALPN selection)
+    (let ((ee-payload (tls13-recv-handshake-message stream hs-state
+                                                    cl-ssl.handshake::+handshake-encrypted-extensions+)))
+      ;; EE body: extensions_length(2) + extension TLVs; parse-tls13-extensions
+      ;; reads the outer length itself when invoked at position 0
+      (when (>= (length ee-payload) 2)
+        (let ((exts (cl-ssl.handshake::parse-tls13-extensions ee-payload 0)))
+          (when (getf exts :alpn)
+            (setf (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state)
+                  (first (getf exts :alpn)))
+            (setf (tls-context-negotiated-alpn ctx)
+                  (first (getf exts :alpn)))))))
+    ;; 4. Certificate - parse and verify like TLS 1.2
+    (let ((cert-payload (tls13-recv-handshake-message
+                         stream hs-state cl-ssl.handshake::+handshake-certificate+)))
+      (process-tls13-certificate cert-payload hs-state ctx))
+    ;; 5. CertificateVerify - signature covers transcript NOT including this message,
+    ;; so capture the hash before receiving it
+    (let* ((transcript-before-cv (copy-seq
+                                  (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state)))
+           (cv-payload (tls13-recv-handshake-message
+                        stream hs-state cl-ssl.handshake::+handshake-certificate-verify+))
+           (algo (logior (ash (aref cv-payload 0) 8) (aref cv-payload 1)))
+           (sig-len (logior (ash (aref cv-payload 2) 8) (aref cv-payload 3)))
+           (signature (subseq cv-payload 4 (+ 4 sig-len))))
+      (unless (cl-ssl.crypto:tls13-verify-certificate-verify
+               (cl-ssl.handshake::handshake-state-server-key-pub hs-state)
+               algo
+               cl-ssl.crypto:+tls13-cert-verify-context-server+
+               transcript-before-cv
+               signature)
+        (error "TLS 1.3 CertificateVerify verification failed")))
+    ;; 6. Server Finished - verify BEFORE updating transcript with it
+    (let* ((transcript-before-fin (copy-seq
+                                   (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state)))
+           (expected (cl-ssl.crypto:tls13-compute-finished-verify-data
+                      (cl-ssl.handshake::handshake-state-tls13-s-hs-traffic-secret hs-state)
+                      transcript-before-fin
+                      (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))))
+      (let ((fin-payload (tls13-recv-handshake-message
+                          stream hs-state cl-ssl.handshake::+handshake-finished+)))
+        (unless (equalp fin-payload expected)
+          (error "TLS 1.3 server Finished verification failed"))))
+    ;; Capture transcript through server Finished for app secrets
+    ;; (must NOT include our own Finished per RFC 8446 Section 7.1)
+    (let ((th-after-sfin (copy-seq
+                          (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state))))
+      ;; 7. Send client Finished (client handshake write keys)
+      (let ((verify-data (tls13-compute-finished
+                          hs-state
+                          (cl-ssl.handshake::handshake-state-tls13-c-hs-traffic-secret hs-state))))
+        (tls13-send-handshake-message stream hs-state
+                                      (cl-ssl.handshake::encode-finished verify-data)))
+      ;; 8. Derive application keys (ClientHello...server Finished)
+      (tls13-switch-to-app-keys hs-state th-after-sfin))
+    (setf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state) 0)
+    (setf (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state) 0)
+    ;; Mark encryption active for tls-encrypt/tls-decrypt
+    (setf (tls-context-write-state ctx) :tls13)
+    (setf (tls-context-read-state ctx) :tls13)
+    ctx))
+
+(defun process-tls13-certificate (cert-payload hs-state ctx)
+  "Parse TLS 1.3 Certificate message payload (without header) and verify.
+Format: request_context_len(1) + context + certs_len(3) + entries."
+  (let ((pos 0)
+        (ctx-len (aref cert-payload 0)))
+    (incf pos) (incf pos ctx-len)
+    (let ((chain-len (logior (ash (aref cert-payload pos) 16)
+                             (ash (aref cert-payload (+ pos 1)) 8)
+                             (aref cert-payload (+ pos 2)))))
+      (incf pos 3)
+      (let ((chain-end (+ pos chain-len))
+            (certs nil))
+        (loop while (< pos chain-end)
+              do (let* ((cert-len (logior (ash (aref cert-payload pos) 16)
+                                          (ash (aref cert-payload (+ pos 1)) 8)
+                                          (aref cert-payload (+ pos 2))))
+                        (der (subseq cert-payload (+ pos 3) (+ pos 3 cert-len))))
+                   (incf pos 3)
+                   (incf pos cert-len)
+                   ;; Skip certificate extensions (2-byte length)
+                   (incf pos 2)
+                   (push (cl-ssl.x509:parse-certificate der) certs)))
+        (setf certs (nreverse certs))
+        (when certs
+          (let ((leaf (first certs)))
+            (setf (cl-ssl.handshake::handshake-state-server-certificate hs-state) leaf)
+            ;; Hostname verification
+            (when (cl-ssl.handshake::handshake-state-hostname hs-state)
+              (unless (cl-ssl.x509:verify-hostname
+                       leaf
+                       (cl-ssl.handshake::handshake-state-hostname hs-state))
+                (error "Certificate hostname verification failed for ~A"
+                       (cl-ssl.handshake::handshake-state-hostname hs-state))))
+            ;; Chain verification if requested
+            (when (eq (tls-context-verify-mode ctx) :peer)
+              (let ((ca-store (tls-context-ca-certificates ctx)))
+                (unless ca-store
+                  (error "No CA certificates loaded for verification"))
+                (cl-ssl.x509:verify-certificate-chain certs ca-store :verify-hostname nil)))
+            ;; Extract public key
+            (let* ((pub-info (cl-ssl.x509:x509-certificate-public-key leaf))
+                   (key-bytes (if (listp pub-info) (getf pub-info :key-bytes) pub-info)))
+              (setf (cl-ssl.handshake::handshake-state-server-key-pub hs-state)
+                    (if (eq (cl-ssl.x509:public-key-type pub-info) :rsa)
+                        (cl-ssl.x509:parse-rsa-public-key key-bytes)
+                        key-bytes)))))))))
 
 ;;; Utility functions
 
-(defun send-record (stream data &key (content-type 22))
-  "Wrap DATA in TLS record and send to stream. CONTENT-TYPE defaults to handshake (22)."
+(defun send-record (stream data &key (content-type 22) (version #x0303))
+  "Wrap DATA in TLS record and send to stream. CONTENT-TYPE defaults to handshake (22).
+VERSION defaults to TLS 1.2 but should be overridden with negotiated version."
   (let ((record-bytes (cl-ssl.record::encode-record
                        (cl-ssl.record::make-tls-record
                         :content-type content-type
-                        :version +tls-version-1-2+
+                        :version version
                         :length (length data)
                         :payload data))))
     (write-sequence record-bytes stream)
@@ -340,37 +1043,126 @@
                       cl-ssl.handshake::+tls-ecdhe-ecdsa-with-aes-128-gcm-sha256+
                       cl-ssl.handshake::+tls-ecdhe-ecdsa-with-aes-256-gcm-sha384+)))
 
+(defun rsa-cipher-suite-p (suite)
+  "Check if cipher suite uses RSA key exchange (not ECDHE)."
+  (member suite (list cl-ssl.handshake::+tls-rsa-with-aes-128-cbc-sha+
+                      cl-ssl.handshake::+tls-rsa-with-aes-256-cbc-sha+
+                      cl-ssl.handshake::+tls-rsa-with-aes-128-cbc-sha256+
+                      cl-ssl.handshake::+tls-rsa-with-aes-128-gcm-sha256+
+                      cl-ssl.handshake::+tls-rsa-with-aes-256-gcm-sha384+)))
+
+(defun tls13-app-write-keys (hs-state)
+  "Return (values key iv) for application data writes based on role."
+  (if (cl-ssl.handshake::handshake-state-tls13-is-server hs-state)
+      (values (cl-ssl.handshake::handshake-state-tls13-server-app-key hs-state)
+              (cl-ssl.handshake::handshake-state-tls13-server-app-iv hs-state))
+      (values (cl-ssl.handshake::handshake-state-tls13-client-app-key hs-state)
+              (cl-ssl.handshake::handshake-state-tls13-client-app-iv hs-state))))
+
+(defun tls13-app-read-keys (hs-state)
+  "Return (values key iv) for application data reads based on role."
+  (if (cl-ssl.handshake::handshake-state-tls13-is-server hs-state)
+      (values (cl-ssl.handshake::handshake-state-tls13-client-app-key hs-state)
+              (cl-ssl.handshake::handshake-state-tls13-client-app-iv hs-state))
+      (values (cl-ssl.handshake::handshake-state-tls13-server-app-key hs-state)
+              (cl-ssl.handshake::handshake-state-tls13-server-app-iv hs-state))))
+
 (defun tls-encrypt (ctx data)
   "Encrypt data for sending."
-  (let ((write-state (tls-context-write-state ctx)))
-    (if write-state
-        (let ((encrypted (cl-ssl.crypto:record-encrypt
-                           (cl-ssl.handshake::handshake-state-cipher-suite
-                            (tls-context-handshake-state ctx))
-                           write-state
-                           cl-ssl.record::+content-application-data+
-                           data)))
-          (send-record (tls-context-stream ctx) encrypted
-                       :content-type cl-ssl.record::+content-application-data+))
-        (send-record (tls-context-stream ctx) data
-                     :content-type cl-ssl.record::+content-application-data+))))
+  (let ((hs-state (tls-context-handshake-state ctx)))
+    (if (= (or (cl-ssl.handshake::handshake-state-version hs-state) #x0303) #x0304)
+        ;; TLS 1.3 path
+        (let ((write-state (tls-context-write-state ctx)))
+          (when write-state
+            (multiple-value-bind (key iv)
+                (tls13-app-write-keys hs-state)
+              (let* ((seq-num (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state))
+                     (encrypted (cl-ssl.crypto:tls13-record-encrypt
+                                 key iv seq-num
+                                 cl-ssl.record::+content-application-data+
+                                 data
+                                 (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))))
+                (incf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state))
+                (send-record (tls-context-stream ctx) encrypted
+                             :content-type cl-ssl.record::+content-application-data+
+                             :version #x0303)))))
+        ;; TLS 1.2 and earlier
+        (let ((write-state (tls-context-write-state ctx)))
+          (if write-state
+              (let* ((version (cl-ssl.handshake::handshake-state-version hs-state))
+                     (encrypted (cl-ssl.crypto:record-encrypt
+                                 (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+                                 write-state
+                                 cl-ssl.record::+content-application-data+
+                                 data
+                                 version)))
+                (send-record (tls-context-stream ctx) encrypted
+                             :content-type cl-ssl.record::+content-application-data+
+                             :version version))
+              (send-record (tls-context-stream ctx) data
+                           :content-type cl-ssl.record::+content-application-data+))))))
 
 (defun tls-decrypt (ctx record)
-  "Decrypt received record."
-  (let ((read-state (tls-context-read-state ctx)))
-    (if read-state
-        (cl-ssl.crypto:record-decrypt
-         (cl-ssl.handshake::handshake-state-cipher-suite
-          (tls-context-handshake-state ctx))
-         read-state
-         (cl-ssl.record::tls-record-content-type record)
-         (cl-ssl.record::tls-record-payload record))
-        (cl-ssl.record::tls-record-payload record))))
+  "Decrypt received record. Returns plaintext bytes or NIL for non-data records."
+  (let ((hs-state (tls-context-handshake-state ctx)))
+    (if (= (or (cl-ssl.handshake::handshake-state-version hs-state) #x0303) #x0304)
+        ;; TLS 1.3 path
+        (let ((read-state (tls-context-read-state ctx)))
+          (when read-state
+            (multiple-value-bind (key iv)
+                (tls13-app-read-keys hs-state)
+              (let ((seq-num (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state)))
+                (multiple-value-bind (ct plaintext)
+                    (cl-ssl.crypto:tls13-record-decrypt
+                     key iv seq-num
+                     (cl-ssl.record::tls-record-payload record)
+                     (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
+                  (declare (ignore ct))
+                  (when plaintext
+                    (incf (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state))
+                    plaintext))))))
+        ;; TLS 1.2 and earlier
+        (let ((read-state (tls-context-read-state ctx)))
+          (if read-state
+              (let* ((version (cl-ssl.handshake::handshake-state-version hs-state)))
+                (cl-ssl.crypto:record-decrypt
+                 (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+                 read-state
+                 (cl-ssl.record::tls-record-content-type record)
+                 (cl-ssl.record::tls-record-payload record)
+                 version))
+              (cl-ssl.record::tls-record-payload record))))))
 
 (defun tls-close (ctx)
-  "Close TLS connection."
-  (let ((alert (vector #x01 #x00)))
-    (send-record (tls-context-stream ctx) alert :content-type cl-ssl.record::+content-alert+)))
+  "Close TLS connection by sending close_notify alert."
+  (let* ((hs-state (tls-context-handshake-state ctx))
+         (version (if hs-state
+                      (cl-ssl.handshake::handshake-state-version hs-state)
+                      #x0303))
+         (alert (vector #x01 #x00)))  ; warning + close_notify
+    (cond
+      ;; TLS 1.3: alert must be encrypted with application traffic keys
+      ((and hs-state (= version #x0304)
+            (cl-ssl.handshake::handshake-state-tls13-c-ap-traffic-secret hs-state))
+       (multiple-value-bind (key iv)
+           (tls13-app-write-keys hs-state)
+         (when key
+           (let* ((seq-num (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state))
+                  (encrypted (cl-ssl.crypto:tls13-record-encrypt
+                              key iv seq-num
+                              cl-ssl.record::+content-alert+
+                              alert
+                              (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))))
+             (incf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state))
+             (send-record (tls-context-stream ctx) encrypted
+                          :content-type cl-ssl.record::+content-application-data+
+                          :version #x0303))))))
+    ;; Plaintext close for pre-TLS 1.3 or unencrypted state
+    (unless (and hs-state (= version #x0304)
+                 (cl-ssl.handshake::handshake-state-tls13-c-ap-traffic-secret hs-state))
+      (send-record (tls-context-stream ctx) alert
+                   :content-type cl-ssl.record::+content-alert+
+                   :version version))))
 
 (defun tls-get-alpn (ctx)
   "Get negotiated ALPN protocol."

@@ -5,12 +5,22 @@
 ;;; Handshake types
 (defconstant +handshake-client-hello+       1)
 (defconstant +handshake-server-hello+       2)
+(defconstant +handshake-new-session-ticket+ 4)
+(defconstant +handshake-encrypted-extensions+ 8)
 (defconstant +handshake-certificate+        11)
 (defconstant +handshake-server-key-exchange+ 12)
+(defconstant +handshake-certificate-request+ 13)
 (defconstant +handshake-server-hello-done+  14)
+(defconstant +handshake-certificate-verify+ 15)
 (defconstant +handshake-client-key-exchange+ 16)
 (defconstant +handshake-change-cipher-spec+ 255)  ;; Not really a handshake
 (defconstant +handshake-finished+           20)
+
+;;; TLS versions
+(defconstant +tls-version-1-0+ #x0301)
+(defconstant +tls-version-1-1+ #x0302)
+(defconstant +tls-version-1-2+ #x0303)
+(defconstant +tls-version-1-3+ #x0304)
 
 ;;; Cipher suites
 (defconstant +tls-rsa-with-aes-128-cbc-sha+          #x002F)
@@ -21,16 +31,47 @@
 (defconstant +tls-ecdhe-rsa-with-aes-128-cbc-sha+    #xC013)
 (defconstant +tls-ecdhe-rsa-with-aes-256-cbc-sha+    #xC014)
 (defconstant +tls-ecdhe-rsa-with-aes-128-cbc-sha256+ #xC027)
+(defconstant +tls-ecdhe-rsa-with-aes-256-cbc-sha384+ #xC028)
 (defconstant +tls-ecdhe-rsa-with-aes-128-gcm-sha256+ #xC02F)
 (defconstant +tls-ecdhe-rsa-with-aes-256-gcm-sha384+ #xC030)
 (defconstant +tls-ecdhe-ecdsa-with-aes-128-gcm-sha256+ #xC02B)
 (defconstant +tls-ecdhe-ecdsa-with-aes-256-gcm-sha384+ #xC02C)
+(defconstant +tls-ecdhe-ecdsa-with-aes-128-cbc-sha+  #xC009)
+(defconstant +tls-ecdhe-ecdsa-with-aes-256-cbc-sha+  #xC00A)
+
+;;; TLS 1.3 cipher suites (RFC 8446 Section B.4)
+(defconstant +tls13-aes-128-gcm-sha256+              #x1301)
+(defconstant +tls13-aes-256-gcm-sha384+              #x1302)
+(defconstant +tls13-chacha20-poly1305-sha256+         #x1303)
+(defconstant +tls13-aes-128-ccm-sha256+               #x1304)
+(defconstant +tls13-aes-128-ccm-8-sha256+             #x1305)
+
+;;; Extension types (RFC 8446 Section 4.2)
+(defconstant +ext-server-name+              #x0000)
+(defconstant +ext-status-request+           #x0005)
+(defconstant +ext-supported-groups+         #x000A)
+(defconstant +ext-signature-algorithms+     #x000D)
+(defconstant +ext-application-layer-protocol-negotiation+ #x0010)
+(defconstant +ext-session-ticket+           #x0023)
+(defconstant +ext-early-data+               #x002A)
+(defconstant +ext-supported-versions+       #x002B)
+(defconstant +ext-psk-key-exchange-modes+   #x002D)
+(defconstant +ext-key-share+                #x0033)
+
+;;; Named groups (RFC 8446 Section 4.2.7)
+(defconstant +group-secp256r1+ #x0017)
+(defconstant +group-secp384r1+ #x0018)
+(defconstant +group-secp521r1+ #x0019)
+(defconstant +group-x25519+    #x001D)
+
+;;; Signature algorithms (RFC 8446 Section 4.2.3)
+(defconstant +sig-algo-ecdsa-secp256r1-sha256+      #x0403)
+(defconstant +sig-algo-rsa-pss-rsae-sha256+         #x0804)
+(defconstant +sig-algo-rsa-pss-rsae-sha384+         #x0805)
+(defconstant +sig-algo-rsa-pss-rsae-sha512+         #x0806)
 
 ;;; Compression methods
 (defconstant +compression-null+ 0)
-
-;;; TLS versions
-(defconstant +tls-version-1-2+ #x0303)
 
 (defstruct handshake-state
   state                          ; :init, :client-hello-sent, :server-hello-received, etc.
@@ -40,18 +81,48 @@
   session-id                     ; session ID
   client-random                  ; 32 bytes
   server-random                  ; 32 bytes
-  master-secret                  ; 48 bytes
+  master-secret                  ; 48 bytes (TLS 1.2) or handshake secret (TLS 1.3)
   key-material                   ; derived key material
   server-certificate              ; parsed server certificate
-  server-key-pub                 ; server public key
-  private-key                    ; client private key
-  shared-secret                  ; ECDH shared secret
+  server-key-pub                 ; server public key (plist for RSA, bytes for ECDHE/ECDSA)
+  private-key                    ; client private key or server private key for RSA decrypt
+  shared-secret                  ; ECDH shared secret or RSA encrypted PMS
   pending-write-state            ; pending encryption state
   pending-read-state             ; pending decryption state
   write-state                    ; active write state
   read-state                     ; active read state
   handshake-messages            ; concatenation of handshake messages
-  negotiated-alpn)               ; negotiated ALPN protocol string
+  negotiated-alpn               ; negotiated ALPN protocol string
+  hostname                       ; target hostname for SNI extension
+  ;; TLS 1.3 fields
+  tls13-transcript-hash         ; running transcript hash (octets)
+  tls13-early-secret            ; early secret
+  tls13-master-secret           ; master secret (post-handshake)
+  tls13-c-hs-traffic-secret     ; client handshake traffic secret
+  tls13-s-hs-traffic-secret     ; server handshake traffic secret
+  tls13-c-ap-traffic-secret     ; client application traffic secret
+  tls13-s-ap-traffic-secret     ; server application traffic secret
+  tls13-client-handshake-key    ; client handshake traffic key
+  tls13-server-handshake-key    ; server handshake traffic key
+  tls13-client-handshake-iv     ; client handshake traffic IV
+  tls13-server-handshake-iv     ; server handshake traffic IV
+  tls13-handshake-write-seq    ; handshake write sequence number
+  tls13-handshake-read-seq     ; handshake read sequence number
+  tls13-app-write-seq           ; application write sequence number
+  tls13-app-read-seq            ; application read sequence number
+  tls13-client-app-key          ; client application traffic key
+  tls13-server-app-key          ; server application traffic key
+  tls13-client-app-iv           ; client application traffic IV
+  tls13-server-app-iv           ; server application traffic IV
+  tls13-key-share-private       ; our ECDHE private key for TLS 1.3
+  tls13-key-share-public        ; our ECDHE public key bytes for TLS 1.3
+  tls13-peer-key-share          ; peer's key share public key bytes
+  tls13-selected-group          ; negotiated named group
+  tls13-hash-type               ; hash algorithm for TLS 1.3 (:sha256 or :sha384)
+  tls13-is-server               ; T if this is the server side
+  tls13-finished-received       ; T if Finished from peer received
+  tls13-server-finished-verify  ; expected server Finished verify data
+  tls13-client-finished-verify) ; expected client Finished verify data
 
 (defstruct cipher-state
   key
@@ -84,7 +155,13 @@
    :version +tls-version-1-2+
    :client-random (cl-ssl.crypto:generate-random-bytes 32)
    :handshake-messages (make-array 0 :element-type '(unsigned-byte 8) :adjustable t
-                                    :fill-pointer 0)))
+                                    :fill-pointer 0)
+   :tls13-transcript-hash (make-array 0 :element-type '(unsigned-byte 8))
+   :tls13-handshake-write-seq 0
+   :tls13-handshake-read-seq 0
+   :tls13-app-write-seq 0
+   :tls13-app-read-seq 0
+   :tls13-hash-type :sha256))
 
 (defun append-handshake-message (state msg-bytes)
   "Append handshake message bytes to the accumulator."
@@ -115,15 +192,20 @@
 
 (defun encode-client-hello-payload (state cipher-suites compression extensions ext-len)
   "Build ClientHello payload byte vector."
-  (let ((payload (make-array (+ 2 32 1 0 2 (length cipher-suites)
+  (let* ((sid (or (handshake-state-session-id state) #()))
+         (payload (make-array (+ 2 32 1 (length sid) 2 (length cipher-suites)
                                     1 (length compression)
                                     (if extensions (+ 2 ext-len) 0))
-                             :element-type '(unsigned-byte 8)))
-        (pos 0))
-    (setf (aref payload pos) #x03) (incf pos)
-    (setf (aref payload pos) #x03) (incf pos)
-    (replace payload (handshake-state-client-random state) :start1 pos) (incf pos 32)
-    (setf (aref payload pos) 0) (incf pos)
+                              :element-type '(unsigned-byte 8)))
+         (pos 0)
+         (version (or (handshake-state-version state) #x0303)))
+    (let ((sid (or (handshake-state-session-id state) #())))
+      (setf (aref payload pos) (logand (ash version -8) #xFF)) (incf pos)
+      (setf (aref payload pos) (logand version #xFF)) (incf pos)
+      (replace payload (handshake-state-client-random state) :start1 pos) (incf pos 32)
+      (setf (aref payload pos) (length sid)) (incf pos)
+      (when (> (length sid) 0)
+        (replace payload sid :start1 pos) (incf pos (length sid))))
     (setf (aref payload pos) (logand (ash (length cipher-suites) -8) #xFF))
     (setf (aref payload (1+ pos)) (logand (length cipher-suites) #xFF))
     (incf pos 2)
@@ -138,27 +220,101 @@
     payload))
 
 (defun encode-client-hello (state)
-  "Encode ClientHello message."
-  (let* ((cipher-suites (if (handshake-state-cipher-suite state)
-                            (handshake-state-cipher-suite state)
-                            #(#x00 #x2F #x00 #x35 #x00 #x3C
-                              #xC0 #x13 #xC0 #x14
-                              #xC0 #x27 #xC0 #x2F #xC0 #x30)))
+  "Encode ClientHello message. Includes SNI if hostname is set.
+For TLS 1.3 offers, legacy_version is always #x0303 and the real versions
+are carried in the supported_versions extension along with key_share."
+  (let* ((version (or (handshake-state-version state) #x0303))
+         (tls13-p (>= version +tls-version-1-3+))
+         ;; TLS 1.3 ClientHello must use legacy_version 0x0303
+         (legacy-version (if tls13-p +tls-version-1-2+ version))
+         (cipher-suites (cond
+                          ((handshake-state-cipher-suite state)
+                           (handshake-state-cipher-suite state))
+                          (tls13-p
+                           ;; TLS 1.3 suites plus TLS 1.2 fallbacks
+                           #(#x13 #x01 #x13 #x02
+                             #xC0 #x2F #xC0 #x30
+                             #x00 #x9C #x00 #x9D))
+                          ((>= legacy-version #x0303)
+                           ;; TLS 1.2+: prefer GCM suites
+                           #(#x00 #x2F #x00 #x35 #x00 #x3C
+                             #xC0 #x13 #xC0 #x14
+                             #xC0 #x27 #xC0 #x2F #xC0 #x30))
+                          (t
+                           ;; TLS 1.0/1.1: CBC suites only (no GCM)
+                           #(#x00 #x2F #x00 #x35
+                             #xC0 #x13 #xC0 #x14))))
          (compression #(#x00))
-         (extensions (if (handshake-state-negotiated-alpn state)
-                         (list (encode-alpn (list (handshake-state-negotiated-alpn state))))
-                         nil))
-         (ext-len (loop for ext in extensions sum (length ext))))
-    (encode-handshake +handshake-client-hello+
-                      (encode-client-hello-payload state cipher-suites compression extensions ext-len))))
+         ;; TLS 1.3 compatibility mode requires a non-empty legacy_session_id
+         (session-id (if tls13-p
+                         (cl-ssl.crypto:generate-random-bytes 32)
+                         #()))
+         (extensions nil)
+         (ext-len 0))
+    (setf (handshake-state-session-id state) session-id)
+    ;; Add SNI extension if hostname is set
+    (when (handshake-state-hostname state)
+      (let ((sni-ext (encode-sni (handshake-state-hostname state))))
+        (push sni-ext extensions)
+        (incf ext-len (length sni-ext))))
+    ;; Add ALPN extension if negotiated
+    (when (handshake-state-negotiated-alpn state)
+      (let ((alpn-ext (encode-alpn (list (handshake-state-negotiated-alpn state)))))
+        (push alpn-ext extensions)
+        (incf ext-len (length alpn-ext))))
+    ;; TLS 1.3 extensions
+    (when tls13-p
+      ;; supported_versions: offer 1.3 and 1.2
+      (let ((sv-ext (encode-supported-versions-extension
+                     (list +tls-version-1-3+ +tls-version-1-2+))))
+        (push sv-ext extensions)
+        (incf ext-len (length sv-ext)))
+      ;; key_share: generate ECDH P-256 key pair
+      (multiple-value-bind (private-key-x public-key-bytes)
+          (cl-ssl.crypto:ecdh-generate-key :secp256r1)
+        (setf (handshake-state-tls13-key-share-private state) private-key-x)
+        (setf (handshake-state-tls13-key-share-public state) public-key-bytes)
+        (let ((ks-ext (encode-key-share-extension
+                       (list (cons +group-secp256r1+ public-key-bytes)))))
+          (push ks-ext extensions)
+          (incf ext-len (length ks-ext))))
+      ;; supported_groups (required when key_share present)
+      (let ((sg-ext (encode-supported-groups-extension
+                     (list +group-secp256r1+))))
+        (push sg-ext extensions)
+        (incf ext-len (length sg-ext)))
+      ;; signature_algorithms
+      (let ((sa-ext (encode-signature-algorithms-extension
+                     (list +sig-algo-ecdsa-secp256r1-sha256+
+                           +sig-algo-rsa-pss-rsae-sha256+))))
+        (push sa-ext extensions)
+        (incf ext-len (length sa-ext))))
+    ;; Use legacy version in payload for TLS 1.3
+    (let ((payload (encode-client-hello-payload state cipher-suites compression
+                                                 (nreverse extensions) ext-len)))
+      (when tls13-p
+        ;; Patch legacy_version to 0x0303
+        (setf (aref payload 0) #x03)
+        (setf (aref payload 1) #x03))
+      (encode-handshake +handshake-client-hello+ payload))))
 
 (defun encode-server-hello (state)
-  "Encode ServerHello message. Uses negotiated-alpn from state if set."
-  (let ((session-id (or (handshake-state-session-id state)
-                        (cl-ssl.crypto:generate-random-bytes 32)))
-        (cipher-suite-bytes (encode-cipher-suite (handshake-state-cipher-suite state)))
-        (extensions-bytes (encode-server-hello-extensions
-                           (handshake-state-negotiated-alpn state))))
+  "Encode ServerHello message. Uses negotiated-alpn from state if set.
+For TLS 1.3, legacy_version is #x0303 and supported_versions + key_share
+extensions carry the negotiated version and server key exchange."
+  (let* ((tls13-p (= (handshake-state-version state) +tls-version-1-3+))
+         (session-id (or (handshake-state-session-id state)
+                         (cl-ssl.crypto:generate-random-bytes 32)))
+         (cipher-suite-bytes (encode-cipher-suite (handshake-state-cipher-suite state)))
+         (extensions-bytes (encode-server-hello-extensions
+                            (handshake-state-negotiated-alpn state)
+                            (when tls13-p
+                              ;; group stored on state along with our public key share
+                              (cons (or (handshake-state-tls13-selected-group state)
+                                        +group-secp256r1+)
+                                    (handshake-state-tls13-key-share-public state)))))
+         (version (if tls13-p +tls-version-1-2+
+                      (or (handshake-state-version state) #x0303))))
     (let ((payload (make-array (+ 2         ;; version
                                    32        ;; server random
                                    1         ;; session ID length
@@ -170,8 +326,8 @@
                                        0))
                                 :element-type '(unsigned-byte 8)))
           (pos 0))
-      (setf (aref payload pos) #x03) (incf pos)
-      (setf (aref payload pos) #x03) (incf pos)
+      (setf (aref payload pos) (logand (ash version -8) #xFF)) (incf pos)
+      (setf (aref payload pos) (logand version #xFF)) (incf pos)
       (replace payload (handshake-state-server-random state) :start1 pos)
       (incf pos 32)
       (setf (aref payload pos) (length session-id))
@@ -193,14 +349,20 @@
           (logand suite #xFF)))
 
 (defun encode-certificate (cert-bytes)
-  "Encode Certificate message."
-  (let ((payload (make-array (+ 3 (length cert-bytes))
-                             :element-type '(unsigned-byte 8))))
-    ;; Certificate chain length
-    (setf (aref payload 0) (logand (ash (length cert-bytes) -16) #xFF))
-    (setf (aref payload 1) (logand (ash (length cert-bytes) -8) #xFF))
-    (setf (aref payload 2) (logand (length cert-bytes) #xFF))
-    (replace payload cert-bytes :start1 3)
+  "Encode Certificate message (RFC 5246 Section 7.4.2):
+certificate_list_length(3) || certificate_length(3) || certificate_der."
+  (let* ((cert-len (length cert-bytes))
+         (list-len (+ 3 cert-len))
+         (payload (make-array (+ 3 list-len) :element-type '(unsigned-byte 8))))
+    ;; Certificate list length
+    (setf (aref payload 0) (logand (ash list-len -16) #xFF))
+    (setf (aref payload 1) (logand (ash list-len -8) #xFF))
+    (setf (aref payload 2) (logand list-len #xFF))
+    ;; Single certificate entry: length prefix + DER
+    (setf (aref payload 3) (logand (ash cert-len -16) #xFF))
+    (setf (aref payload 4) (logand (ash cert-len -8) #xFF))
+    (setf (aref payload 5) (logand cert-len #xFF))
+    (replace payload cert-bytes :start1 6)
     (encode-handshake +handshake-certificate+ payload)))
 
 (defun encode-server-key-exchange (params)
@@ -211,13 +373,229 @@
   "Encode ServerHelloDone message."
   (encode-handshake +handshake-server-hello-done+ #()))
 
+;;; TLS 1.3 extension encoding
+
+(defun encode-extension (ext-type ext-data)
+  "Encode a TLS extension: type(2) + length(2) + data."
+  (let* ((data-len (length ext-data))
+         (result (make-array (+ 4 data-len) :element-type '(unsigned-byte 8))))
+    (setf (aref result 0) (logand (ash ext-type -8) #xFF))
+    (setf (aref result 1) (logand ext-type #xFF))
+    (setf (aref result 2) (logand (ash data-len -8) #xFF))
+    (setf (aref result 3) (logand data-len #xFF))
+    (when (> data-len 0)
+      (replace result ext-data :start1 4))
+    result))
+
+(defun encode-supported-versions-extension (versions)
+  "Encode supported_versions extension. VERSIONS is a list of version integers."
+  (let* ((data-len (+ 1 (* 2 (length versions))))
+         (data (make-array data-len :element-type '(unsigned-byte 8)))
+         (pos 0))
+    ;; Version list length (1 byte)
+    (setf (aref data pos) (* 2 (length versions))) (incf pos)
+    ;; Versions (2 bytes each, big-endian, most recent first)
+    (dolist (v (sort versions #'>))
+      (setf (aref data pos) (logand (ash v -8) #xFF)) (incf pos)
+      (setf (aref data pos) (logand v #xFF)) (incf pos))
+    (encode-extension +ext-supported-versions+ data)))
+
+(defun encode-key-share-entry (group key-exchange)
+  "Encode a single key_share entry: group(2) + length(2) + key_exchange."
+  (let* ((ke-len (length key-exchange))
+         (entry (make-array (+ 4 ke-len) :element-type '(unsigned-byte 8))))
+    (setf (aref entry 0) (logand (ash group -8) #xFF))
+    (setf (aref entry 1) (logand group #xFF))
+    (setf (aref entry 2) (logand (ash ke-len -8) #xFF))
+    (setf (aref entry 3) (logand ke-len #xFF))
+    (when (> ke-len 0)
+      (replace entry key-exchange :start1 4))
+    entry))
+
+(defun encode-key-share-extension (entries &optional server-hello-p)
+  "Encode key_share extension.
+ClientHello form (default): client_shares vector = u16 length + entries.
+ServerHello form (SERVER-HELLO-P): single KeyShareEntry without outer length."
+  (let ((all-entries (apply #'concatenate '(vector (unsigned-byte 8))
+                            (mapcar (lambda (e)
+                                      (encode-key-share-entry (car e) (cdr e)))
+                                    entries))))
+    (if server-hello-p
+        (encode-extension +ext-key-share+ all-entries)
+        (let ((data (concatenate '(vector (unsigned-byte 8))
+                                 (vector (logand (ash (length all-entries) -8) #xFF)
+                                         (logand (length all-entries) #xFF))
+                                 all-entries)))
+          (encode-extension +ext-key-share+ data)))))
+
+(defun encode-signature-algorithms-extension (algos)
+  "Encode signature_algorithms extension. ALGOS is a list of 2-byte algorithm IDs."
+  (let ((data (make-array (+ 2 (* 2 (length algos))) :element-type '(unsigned-byte 8)))
+        (pos 0))
+    ;; Algorithm list length
+    (setf (aref data pos) (logand (ash (* 2 (length algos)) -8) #xFF)) (incf pos)
+    (setf (aref data pos) (logand (* 2 (length algos)) #xFF)) (incf pos)
+    ;; Algorithms
+    (dolist (algo algos)
+      (setf (aref data pos) (logand (ash algo -8) #xFF)) (incf pos)
+      (setf (aref data pos) (logand algo #xFF)) (incf pos))
+    (encode-extension +ext-signature-algorithms+ data)))
+
+(defun encode-supported-groups-extension (groups)
+  "Encode supported_groups extension. GROUPS is a list of 2-byte group IDs."
+  (let ((data (make-array (+ 2 (* 2 (length groups))) :element-type '(unsigned-byte 8)))
+        (pos 0))
+    ;; Group list length
+    (setf (aref data pos) (logand (ash (* 2 (length groups)) -8) #xFF)) (incf pos)
+    (setf (aref data pos) (logand (* 2 (length groups)) #xFF)) (incf pos)
+    ;; Groups
+    (dolist (g groups)
+      (setf (aref data pos) (logand (ash g -8) #xFF)) (incf pos)
+      (setf (aref data pos) (logand g #xFF)) (incf pos))
+    (encode-extension +ext-supported-groups+ data)))
+
+;;; TLS 1.3 message encoding
+
+(defun encode-encrypted-extensions (ext-data)
+  "Encode EncryptedExtensions message (TLS 1.3)."
+  (let ((payload (make-array (+ 2 (length ext-data)) :element-type '(unsigned-byte 8))))
+    ;; Extensions length (2 bytes)
+    (setf (aref payload 0) (logand (ash (length ext-data) -8) #xFF))
+    (setf (aref payload 1) (logand (length ext-data) #xFF))
+    (when (> (length ext-data) 0)
+      (replace payload ext-data :start1 2))
+    (encode-handshake +handshake-encrypted-extensions+ payload)))
+
+(defun encode-tls13-certificate (cert-list &optional (context #()))
+  "Encode TLS 1.3 Certificate message.
+CERT-LIST is a list of DER-encoded certificates.
+CONTEXT is the request_context (empty for now)."
+  (let ((certs-data nil)
+        (total-len 0))
+    ;; Build certificate entries
+    (dolist (cert cert-list)
+      (let* ((cert-bytes (if (and (consp cert) (getf cert :der))
+                             (getf cert :der)
+                             cert))
+             (entry-len (+ 3 (length cert-bytes) 2)))  ;; cert_len(3) + cert + extensions_len(2)
+        (let ((entry (make-array entry-len :element-type '(unsigned-byte 8)))
+              (pos 0))
+          ;; Certificate length (3 bytes)
+          (setf (aref entry pos) (logand (ash (length cert-bytes) -16) #xFF)) (incf pos)
+          (setf (aref entry pos) (logand (ash (length cert-bytes) -8) #xFF)) (incf pos)
+          (setf (aref entry pos) (logand (length cert-bytes) #xFF)) (incf pos)
+          ;; Certificate
+          (replace entry cert-bytes :start1 pos) (incf pos (length cert-bytes))
+          ;; Extensions length (0 for now)
+          (setf (aref entry pos) #x00) (incf pos)
+          (setf (aref entry pos) #x00) (incf pos)
+          (push entry certs-data)
+          (incf total-len entry-len))))
+    ;; Build payload: request_context_len(1) + context + certs_len(3) + entries
+    (let ((payload (make-array (+ 1 (length context) 3 total-len)
+                               :element-type '(unsigned-byte 8)))
+          (pos 0))
+      ;; Request context length
+      (setf (aref payload pos) (length context)) (incf pos)
+      ;; Context
+      (when (> (length context) 0)
+        (replace payload context :start1 pos) (incf pos (length context)))
+      ;; Certificate list length (3 bytes)
+      (setf (aref payload pos) (logand (ash total-len -16) #xFF)) (incf pos)
+      (setf (aref payload pos) (logand (ash total-len -8) #xFF)) (incf pos)
+      (setf (aref payload pos) (logand total-len #xFF)) (incf pos)
+      ;; Certificate entries
+      (dolist (entry (nreverse certs-data))
+        (replace payload entry :start1 pos) (incf pos (length entry)))
+      (encode-handshake +handshake-certificate+ payload))))
+
+(defun encode-new-session-ticket (ticket lifetime age-add nonce)
+  "Encode NewSessionTicket message (RFC 8446 Section 4.6.1).
+TICKET is the opaque identity bytes, LIFETIME in seconds,
+AGE-ADD is a 4-byte obfuscation value, NONCE is ticket_nonce bytes."
+  (let* ((nonce-len (length nonce))
+         (ticket-len (length ticket))
+         (payload (make-array (+ 4 4 1 nonce-len 2 ticket-len 2)
+                              :element-type '(unsigned-byte 8)))
+         (pos 0))
+    ;; ticket_lifetime (uint32)
+    (setf (aref payload pos) (ldb (byte 8 24) lifetime)) (incf pos)
+    (setf (aref payload pos) (ldb (byte 8 16) lifetime)) (incf pos)
+    (setf (aref payload pos) (ldb (byte 8 8) lifetime)) (incf pos)
+    (setf (aref payload pos) (ldb (byte 8 0) lifetime)) (incf pos)
+    ;; ticket_age_add (uint32)
+    (dotimes (i 4)
+      (setf (aref payload pos) (aref age-add i)) (incf pos))
+    ;; ticket_nonce <0..255>
+    (setf (aref payload pos) nonce-len) (incf pos)
+    (replace payload nonce :start1 pos) (incf pos nonce-len)
+    ;; ticket <1..2^16-1>
+    (setf (aref payload pos) (ldb (byte 8 8) ticket-len)) (incf pos)
+    (setf (aref payload pos) (ldb (byte 8 0) ticket-len)) (incf pos)
+    (replace payload ticket :start1 pos) (incf pos ticket-len)
+    ;; extensions <0..2^16-1> (empty)
+    (setf (aref payload pos) #x00) (incf pos)
+    (setf (aref payload pos) #x00) (incf pos)
+    (encode-handshake +handshake-new-session-ticket+ payload)))
+
+(defun decode-new-session-ticket (payload)
+  "Decode NewSessionTicket payload (without handshake header).
+Returns plist (:lifetime :age-add :nonce :ticket)."
+  (let ((pos 0))
+    (let ((lifetime (logior (ash (aref payload pos) 24)
+                            (ash (aref payload (+ pos 1)) 16)
+                            (ash (aref payload (+ pos 2)) 8)
+                            (aref payload (+ pos 3)))))
+      (incf pos 4)
+      (let ((age-add (subseq payload pos (+ pos 4))))
+        (incf pos 4)
+        (let ((nonce-len (aref payload pos)))
+          (incf pos)
+          (let ((nonce (subseq payload pos (+ pos nonce-len))))
+            (incf pos nonce-len)
+            (let ((ticket-len (logior (ash (aref payload pos) 8)
+                                      (aref payload (+ pos 1)))))
+              (incf pos 2)
+              (let ((ticket (subseq payload pos (+ pos ticket-len))))
+                (list :lifetime lifetime
+                      :age-add age-add
+                      :nonce nonce
+                      :ticket ticket)))))))))
+
+(defun encode-certificate-verify (algorithm signature)
+  "Encode CertificateVerify message (TLS 1.3).
+ALGORITHM is a 2-byte signature algorithm ID.
+SIGNATURE is the raw signature bytes."
+  (let* ((sig-len (length signature))
+         (payload (make-array (+ 2 2 sig-len) :element-type '(unsigned-byte 8))))
+    ;; Algorithm
+    (setf (aref payload 0) (logand (ash algorithm -8) #xFF))
+    (setf (aref payload 1) (logand algorithm #xFF))
+    ;; Signature length (2 bytes)
+    (setf (aref payload 2) (logand (ash sig-len -8) #xFF))
+    (setf (aref payload 3) (logand sig-len #xFF))
+    ;; Signature
+    (replace payload signature :start1 4)
+    (encode-handshake +handshake-certificate-verify+ payload)))
+
 (defun encode-client-key-exchange (public-key)
-  "Encode ClientKeyExchange message."
+  "Encode ClientKeyExchange message. For ECDHE, PUBLIC-KEY is the raw 65-byte point."
   (let ((payload (make-array (+ 1 (length public-key))
                              :element-type '(unsigned-byte 8))))
-    ;; Public key length
+    ;; Public key length (1 byte for ECDHE)
     (setf (aref payload 0) (length public-key))
     (replace payload public-key :start1 1)
+    (encode-handshake +handshake-client-key-exchange+ payload)))
+
+(defun encode-client-key-exchange-rsa (encrypted-pms)
+  "Encode ClientKeyExchange for RSA key exchange.
+ENCRYPTED-PMS is the RSA-encrypted PreMasterSecret (raw ciphertext).
+Format: 2-byte length prefix + encrypted data (RFC 5246 Section 7.4.7.1)."
+  (let* ((len (length encrypted-pms))
+         (payload (make-array (+ 2 len) :element-type '(unsigned-byte 8))))
+    (setf (aref payload 0) (logand (ash len -8) #xFF))
+    (setf (aref payload 1) (logand len #xFF))
+    (replace payload encrypted-pms :start1 2)
     (encode-handshake +handshake-client-key-exchange+ payload)))
 
 (defun encode-change-cipher-spec ()
@@ -229,6 +607,33 @@
   (encode-handshake +handshake-finished+ verify-data))
 
 ;;; ALPN (Application-Layer Protocol Negotiation, RFC 7301)
+
+(defun encode-sni (hostname)
+  "Encode Server Name Indication extension (RFC 6066 Section 3).
+HOSTNAME is a string like \"example.com\"."
+  (let* ((name-bytes (flexi-streams:string-to-octets hostname :external-format :utf-8))
+         (name-len (length name-bytes))
+         ;; server_name extension: ext_type(2) + ext_len(2) + list_len(2) + name_type(1) + name_len(2) + name
+         (ext-data-len (+ 2 1 2 name-len))
+         (payload (make-array (+ 2 2 ext-data-len) :element-type '(unsigned-byte 8)))
+         (pos 0))
+    ;; Extension type: server_name (0x0000)
+    (setf (aref payload pos) #x00) (incf pos)
+    (setf (aref payload pos) #x00) (incf pos)
+    ;; Extension length
+    (setf (aref payload pos) (logand (ash ext-data-len -8) #xFF)) (incf pos)
+    (setf (aref payload pos) (logand ext-data-len #xFF)) (incf pos)
+    ;; Server name list length
+    (setf (aref payload pos) (logand (ash (+ 1 2 name-len) -8) #xFF)) (incf pos)
+    (setf (aref payload pos) (logand (+ 1 2 name-len) #xFF)) (incf pos)
+    ;; Server name type: host_name (0x00)
+    (setf (aref payload pos) #x00) (incf pos)
+    ;; Server name length
+    (setf (aref payload pos) (logand (ash name-len -8) #xFF)) (incf pos)
+    (setf (aref payload pos) (logand name-len #xFF)) (incf pos)
+    ;; Server name
+    (replace payload name-bytes :start1 pos)
+    payload))
 
 (defun encode-alpn (protocols)
   "Encode ALPN extension. PROTOCOLS is a list of strings."
@@ -291,6 +696,96 @@
         (replace payload bytes :start1 0 :start2 (+ offset 4) :end2 (+ offset 4 length)))
       (values msg-type payload))))
 
+;;; TLS 1.3 extension/message parsing
+
+(defun parse-tls13-extensions (payload pos &optional (end (length payload)))
+  "Parse extensions from payload. Returns plist with :supported-versions, :key-share, :alpn, etc."
+  (when (>= pos end) (return-from parse-tls13-extensions nil))
+  (let ((ext-total-len (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
+    (incf pos 2)
+    (let ((ext-end (+ pos ext-total-len))
+          (result nil))
+      (loop while (< pos ext-end)
+            do (let ((ext-type (logior (ash (aref payload pos) 8) (aref payload (1+ pos))))
+                     (ext-len (logior (ash (aref payload (+ pos 2)) 8) (aref payload (+ pos 3)))))
+                 (incf pos 4)
+                 (cond
+                   ;; supported_versions: ServerHello carries a single 2-byte
+                   ;; version; ClientHello carries u8-length + version list
+                   ((= ext-type +ext-supported-versions+)
+                    (if (= ext-len 2)
+                        (progn
+                          (setf (getf result :supported-version)
+                                (logior (ash (aref payload pos) 8) (aref payload (1+ pos))))
+                          (incf pos 2))
+                        (let ((num-versions (ash (aref payload pos) -1)))
+                          (incf pos)
+                          (let ((versions nil))
+                            (dotimes (i num-versions)
+                              (let ((v (logior (ash (aref payload pos) 8)
+                                               (aref payload (1+ pos)))))
+                                (push v versions) (incf pos 2)))
+                            (setf (getf result :supported-versions)
+                                  (nreverse versions))))))
+                   ;; key_share: ServerHello carries one entry directly;
+                   ;; ClientHello wraps entries in a u16-length vector
+                   ((= ext-type +ext-key-share+)
+                    (let ((entries nil)
+                          (entry-end (+ pos ext-len)))
+                      ;; Detect ClientHello form: outer u16 length equals rest
+                      (when (= (+ pos 2 ext-len) (+ pos ext-len))
+                        nil) ; no-op, structure check below
+                      (let* ((maybe-outer-len (logior (ash (aref payload pos) 8)
+                                                      (aref payload (1+ pos))))
+                             (ch-style-p (= maybe-outer-len (- ext-len 2))))
+                        (when ch-style-p
+                          (incf pos 2))
+                        (loop while (< pos entry-end)
+                              do (let ((group (logior (ash (aref payload pos) 8)
+                                                      (aref payload (1+ pos))))
+                                       (ke-len (logior (ash (aref payload (+ pos 2)) 8)
+                                                       (aref payload (+ pos 3)))))
+                                   (incf pos 4)
+                                   (let ((key-exchange (make-array ke-len :element-type '(unsigned-byte 8))))
+                                     (replace key-exchange payload :start1 0 :start2 pos :end2 (+ pos ke-len))
+                                     (incf pos ke-len)
+                                     (push (cons group key-exchange) entries)))))
+                      (setf (getf result :key-share) (nreverse entries))))
+                   ;; signature_algorithms
+                   ((= ext-type +ext-signature-algorithms+)
+                    (let ((list-len (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
+                      (incf pos 2)
+                      (let ((algos nil))
+                        (dotimes (i (ash list-len -1))
+                          (let ((a (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
+                            (push a algos) (incf pos 2)))
+                        (setf (getf result :signature-algorithms) (nreverse algos)))))
+                   ;; ALPN
+                   ((= ext-type +ext-application-layer-protocol-negotiation+)
+                    (let ((list-len (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
+                      (incf pos 2)
+                      (let ((list-end (+ pos list-len))
+                            (protocols nil))
+                        (loop while (< pos list-end)
+                              do (let ((proto-len (aref payload pos)))
+                                   (incf pos)
+                                   (when (<= (+ pos proto-len) list-end)
+                                     (push (flexi-streams:octets-to-string
+                                            (subseq payload pos (+ pos proto-len))
+                                            :external-format :utf-8)
+                                           protocols))
+                                   (incf pos proto-len)))
+                        (setf (getf result :alpn) (nreverse protocols)))))
+                   ;; session_ticket, psk_key_exchange_modes, etc: skip
+                   (t (incf pos ext-len)))))
+      result)))
+
+(defun parse-tls13-key-share (payload group)
+  "Parse key_share extension and extract key for specific GROUP. Returns key bytes or NIL."
+  (let ((entries (getf payload :key-share)))
+    (when entries
+      (cdr (assoc group entries :test #'=)))))
+
 (defun parse-server-hello-extensions (payload pos)
   "Parse ServerHello extensions starting at POS. Returns ALPN string or NIL."
   (when (>= pos (length payload)) (return-from parse-server-hello-extensions nil))
@@ -316,7 +811,7 @@
       alpn)))
 
 (defun decode-server-hello (payload)
-  "Decode ServerHello payload."
+  "Decode ServerHello payload. Returns plist including TLS 1.3 extension data."
   (let ((pos 0))
     (incf pos 2) ; version
     (let ((server-random (make-array 32 :element-type '(unsigned-byte 8))))
@@ -328,10 +823,14 @@
           (incf pos 2)
           (let ((compression (aref payload pos)))
             (incf pos)
-            (list :server-random server-random
-                  :cipher-suite cipher-suite
-                  :compression compression
-                  :alpn (parse-server-hello-extensions payload pos))))))))
+            (let ((exts (parse-tls13-extensions payload pos)))
+              (list :server-random server-random
+                    :cipher-suite cipher-suite
+                    :compression compression
+                    :alpn (first (getf exts :alpn))
+                    :supported-version (or (getf exts :supported-version)
+                                           (first (getf exts :supported-versions)))
+                    :key-share (first (getf exts :key-share))))))))))
 
 (defun parse-client-hello-extensions (payload pos)
   "Parse ClientHello extensions. Returns (values alpn extensions)."
@@ -360,8 +859,11 @@
       (let ((client-random (make-array 32 :element-type '(unsigned-byte 8))))
         (replace client-random payload :start1 0 :start2 pos :end2 (+ pos 32))
         (incf pos 32)
-        (let ((session-id-len (aref payload pos)))
-          (incf pos) (incf pos session-id-len)
+        (let* ((session-id-len (aref payload pos))
+               (session-id (make-array session-id-len :element-type '(unsigned-byte 8))))
+          (incf pos)
+          (replace session-id payload :start1 0 :start2 pos :end2 (+ pos session-id-len))
+          (incf pos session-id-len)
           (let ((cipher-suites-len (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
             (incf pos 2)
             (let ((cipher-suites (make-array cipher-suites-len :element-type '(unsigned-byte 8))))
@@ -369,13 +871,16 @@
               (incf pos cipher-suites-len)
               (let ((comp-len (aref payload pos)))
                 (incf pos) (incf pos comp-len)
-                (multiple-value-bind (alpn extensions)
-                    (parse-client-hello-extensions payload pos)
+                (let ((exts (parse-tls13-extensions payload pos)))
                   (list :version (logior (ash major 8) minor)
                         :client-random client-random
+                        :session-id session-id
                         :cipher-suites cipher-suites
-                        :extensions extensions
-                        :alpn alpn))))))))))
+                        :extensions exts
+                        :supported-versions (getf exts :supported-versions)
+                        :key-shares (getf exts :key-share)
+                        :signature-algorithms (getf exts :signature-algorithms)
+                        :alpn (first (getf exts :alpn))))))))))))
 (defun decode-alpn-extension (payload offset length)
   "Decode ALPN extension from payload at offset. Returns list of protocol strings."
   (let ((pos offset)
@@ -416,14 +921,27 @@
 
 ;;; ServerHello extensions
 
-(defun encode-server-hello-extensions (alpn-protocol)
-  "Encode ServerHello extensions. Returns raw extension TLVs without length prefix."
+(defun encode-server-hello-extensions (alpn-protocol &optional tls13-key-share)
+  "Encode ServerHello extensions. Returns raw extension TLVs without length prefix.
+TLS13-KEY-SHARE is (group . key-exchange) for TLS 1.3."
   (let ((extensions nil)
         (total-len 0))
     (when alpn-protocol
       (let ((alpn-ext (encode-alpn-extension-for-server-hello alpn-protocol)))
         (push alpn-ext extensions)
         (incf total-len (length alpn-ext))))
+    (when tls13-key-share
+      ;; supported_versions confirming TLS 1.3
+      (let ((sv-ext (encode-extension +ext-supported-versions+
+                                      (vector #x03 #x04))))
+        (push sv-ext extensions)
+        (incf total-len (length sv-ext)))
+      ;; server key_share (ServerHello form: no outer vector length)
+      (let ((ks-ext (encode-key-share-extension
+                     (list (cons (car tls13-key-share) (cdr tls13-key-share)))
+                     t)))
+        (push ks-ext extensions)
+        (incf total-len (length ks-ext))))
     (when extensions
       (let ((result (make-array total-len :element-type '(unsigned-byte 8)))
             (pos 0))
