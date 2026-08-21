@@ -10,6 +10,7 @@
 (defconstant +handshake-certificate+        11)
 (defconstant +handshake-server-key-exchange+ 12)
 (defconstant +handshake-certificate-request+ 13)
+(defconstant +handshake-key-update+           24)
 (defconstant +handshake-server-hello-done+  14)
 (defconstant +handshake-certificate-verify+ 15)
 (defconstant +handshake-client-key-exchange+ 16)
@@ -719,6 +720,19 @@ certificate_request_context<0..255> + empty extensions<2..2^16-1>."
   "Decode CertificateRequest body. Returns the request_context bytes."
   (let ((ctx-len (aref payload 0)))
     (subseq payload 1 (+ 1 ctx-len))))
+
+(defconstant +key-update-not-sent+   0)
+(defconstant +key-update-requested+  1)
+
+(defun encode-key-update (request-update)
+  "Encode KeyUpdate message (RFC 8446 Section 4.6.3).
+REQUEST-UPDATE is +key-update-not-sent+ (0) or +key-update-requested+ (1)."
+  (encode-handshake +handshake-key-update+
+                    (vector (if (= request-update 1) 1 0))))
+
+(defun decode-key-update (payload)
+  "Decode KeyUpdate payload. Returns :not-sent or :requested."
+  (if (= (aref payload 0) 1) :requested :not-sent))
 
 (defun encode-new-session-ticket (ticket lifetime age-add nonce)
   "Encode NewSessionTicket message (RFC 8446 Section 4.6.1).

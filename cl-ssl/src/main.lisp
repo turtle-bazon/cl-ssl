@@ -1708,3 +1708,86 @@ VERSION defaults to TLS 1.2 but should be overridden with negotiated version."
 (defun tls-get-alpn (ctx)
   "Get negotiated ALPN protocol."
   (tls-context-negotiated-alpn ctx))
+
+;;; KeyUpdate (RFC 8446 Section 4.6.3)
+
+(defun tls13-send-key-update (ctx &key request-update)
+  "Send a KeyUpdate message and switch write keys (RFC 8446 Section 4.6.3)."
+  (let ((hs-state (tls-context-handshake-state ctx))
+        (hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
+        (key-len (if (= (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+                         #x1303)
+                     32
+                     (ecase hash-type (:sha256 16) (:sha384 32))))
+        (is-server (cl-ssl.handshake::handshake-state-tls13-is-server hs-state)))
+    ;; Send under CURRENT keys
+    (tls13-send-record
+     (tls-context-stream ctx) hs-state cl-ssl.record::+content-handshake+
+     (cl-ssl.handshake::encode-key-update
+      (if request-update 1 0))
+     :application)
+    ;; Rotate WRITE keys: new_secret = HKDF-Expand(old_secret, "tls13 upd"||00, len)
+    (let* ((old-secret (if is-server
+                           (cl-ssl.handshake::handshake-state-tls13-s-ap-traffic-secret hs-state)
+                           (cl-ssl.handshake::handshake-state-tls13-c-ap-traffic-secret hs-state)))
+           (label (flexi-streams:string-to-octets "tls13 upd" :external-format :ascii))
+           (info (concatenate '(vector (unsigned-byte 8))
+                              (vector 0 0) ;; length placeholder filled by expand-label
+                              label
+                              #(0)))
+           (new-key-iv (cl-ssl.crypto:hkdf-expand
+                        old-secret info (+ key-len 12))))
+      (let ((new-key (subseq new-key-iv 0 key-len))
+            (new-iv (subseq new-key-iv key-len (+ key-len 12))))
+        (if is-server
+            (setf (cl-ssl.handshake::handshake-state-tls13-server-app-key hs-state) new-key
+                  (cl-ssl.handshake::handshake-state-tls13-server-app-iv hs-state) new-iv)
+            (setf (cl-ssl.handshake::handshake-state-tls13-client-app-key hs-state) new-key
+                  (cl-ssl.handshake::handshake-state-tls13-client-app-iv hs-state) new-iv))
+        (setf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state) 0)))))
+
+(defun tls13-recv-key-update (ctx)
+  "Read a KeyUpdate from the peer, rotate read keys.
+Returns :requested if we should also send our own KeyUpdate, or :not-sent."
+  (let* ((hs-state (tls-context-handshake-state ctx))
+         (hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
+         (key-len (if (= (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+                          #x1303)
+                      32
+                      (ecase hash-type (:sha256 16) (:sha384 32))))
+        (is-server (cl-ssl.handshake::handshake-state-tls13-is-server hs-state)))
+    (multiple-value-bind (rkey riv)
+        (if is-server
+            (values (cl-ssl.handshake::handshake-state-tls13-client-app-key hs-state)
+                    (cl-ssl.handshake::handshake-state-tls13-client-app-iv hs-state))
+            (values (cl-ssl.handshake::handshake-state-tls13-server-app-key hs-state)
+                    (cl-ssl.handshake::handshake-state-tls13-server-app-iv hs-state)))
+      (let ((seq-num (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state)))
+        (multiple-value-bind (ct plaintext)
+            (cl-ssl.crypto:tls13-record-decrypt
+             rkey riv seq-num
+             (cl-ssl.record::tls-record-payload
+              (or (cl-ssl.record::decode-record (tls-context-stream ctx))
+                  (error "No record for KeyUpdate")))
+             hash-type)
+          (when (and (= ct cl-ssl.record::+content-handshake+)
+                     (= (aref plaintext 0) cl-ssl.handshake::+handshake-key-update+))
+            ;; Rotate READ keys
+            (let* ((old-secret (if is-server
+                                   (cl-ssl.handshake::handshake-state-tls13-c-ap-traffic-secret hs-state)
+                                   (cl-ssl.handshake::handshake-state-tls13-s-ap-traffic-secret hs-state)))
+                   (label (flexi-streams:string-to-octets "tls13 upd" :external-format :ascii))
+                   (new-key-iv (cl-ssl.crypto:hkdf-expand
+                                old-secret
+                                (concatenate '(vector (unsigned-byte 8))
+                                             (vector 0 0) label #(0))
+                                (+ key-len 12))))
+              (let ((new-key (subseq new-key-iv 0 key-len))
+                    (new-iv (subseq new-key-iv key-len (+ key-len 12))))
+                (if is-server
+                    (setf (cl-ssl.handshake::handshake-state-tls13-client-app-key hs-state) new-key
+                          (cl-ssl.handshake::handshake-state-tls13-client-app-iv hs-state) new-iv)
+                    (setf (cl-ssl.handshake::handshake-state-tls13-server-app-key hs-state) new-key
+                          (cl-ssl.handshake::handshake-state-tls13-server-app-iv hs-state) new-iv))
+                (setf (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state) 0)
+                (cl-ssl.handshake::decode-key-update (subseq plaintext 4))))))))))

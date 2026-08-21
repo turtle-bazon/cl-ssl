@@ -114,6 +114,8 @@
            #:tls13-session-entry-valid-p
            #:tls13-resumption-offered-p
            #:tls13-resumption-accepted-p
+           #:tls13-send-key-update
+           #:tls13-recv-key-update
            #:tls-context-session-cache
            #:tls-context-preferred-group
            #:tls-handshake
