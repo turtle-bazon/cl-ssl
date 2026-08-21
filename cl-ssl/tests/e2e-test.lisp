@@ -200,6 +200,9 @@ Returns the client body result; signals if either side failed."
                     (when (getf client-setup :server-protocols)
                       (setf (cl-ssl:tls-context-protocols sctx)
                             (getf client-setup :server-protocols)))
+                    (when (getf client-setup :cipher-suite)
+                      (setf (cl-ssl:tls-context-cipher-suites sctx)
+                            (list (getf client-setup :cipher-suite))))
                     (cl-ssl:tls-handshake sctx server-stream :server)
                     (funcall server-body-fn server-stream sctx))
                 (error (e)
@@ -212,6 +215,9 @@ Returns the client body result; signals if either side failed."
         (when (getf client-setup :client-protocols)
           (setf (cl-ssl:tls-context-protocols cctx)
                 (getf client-setup :client-protocols)))
+        (when (getf client-setup :cipher-suite)
+          (setf (cl-ssl:tls-context-cipher-suites cctx)
+                (list (getf client-setup :cipher-suite))))
         (handler-case
             (progn
               (cl-ssl:tls-handshake cctx client-stream :client)
@@ -419,3 +425,29 @@ Returns the client body result; signals if either side failed."
 (defun run-resumption-tests (check)
   (funcall check "TLS 1.3 PSK session resumption across connections"
            (lambda () (e2e-psk-resumption))))
+
+
+(defun e2e-tls13-chacha20 ()
+  "Handshake forced onto TLS_CHACHA20_POLY1305_SHA256 with data exchange."
+  (e2e-run '(:client-protocols (:tls-1.3)
+             :server-protocols (:tls-1.3)
+             :cipher-suite #x1303)
+           ;; Client body
+           (lambda (stream cctx)
+             (let ((suite (cl-ssl.handshake::handshake-state-cipher-suite
+                           (cl-ssl:tls-context-handshake-state cctx))))
+               (unless (= suite #x1303)
+                 (error "Expected ChaCha20 suite, got #x~4,'0X" suite))
+               (cl-ssl:tls-encrypt cctx (utf8 "chacha ping"))
+               (equalp (recv-records stream cctx 1) (utf8 "chacha pong"))))
+           ;; Server body
+           (lambda (stream sctx)
+             (let* ((r (cl-ssl.record::decode-record stream))
+                    (plain (cl-ssl:tls-decrypt sctx r)))
+               (unless (equalp plain (utf8 "chacha ping"))
+                 (error "bad ping"))
+               (cl-ssl:tls-encrypt sctx (utf8 "chacha pong"))))))
+
+(defun run-chacha-tests (check)
+  (funcall check "TLS 1.3 ChaCha20-Poly1305 handshake and data exchange"
+           (lambda () (e2e-tls13-chacha20))))

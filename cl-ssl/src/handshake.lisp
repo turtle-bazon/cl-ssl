@@ -250,7 +250,7 @@ are carried in the supported_versions extension along with key_share."
                            (handshake-state-cipher-suite state))
                           (tls13-p
                            ;; TLS 1.3 suites plus TLS 1.2 fallbacks
-                           #(#x13 #x01 #x13 #x02
+                           #(#x13 #x01 #x13 #x02 #x13 #x03
                              #xC0 #x2F #xC0 #x30
                              #x00 #x9C #x00 #x9D))
                           ((>= legacy-version #x0303)

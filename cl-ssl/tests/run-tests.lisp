@@ -110,6 +110,8 @@
     (run-nst-tests check)
     (format t "~%--- Resumption Tests ---~%")
     (run-resumption-tests check)
+    (format t "~%--- ChaCha20 Tests ---~%")
+    (run-chacha-tests check)
     (format t "~%--- Cross-version Tests ---~%")
     (run-cross-version-tests check)
     (multiple-value-bind (passed failed) (funcall get-results)

@@ -516,11 +516,14 @@ LABEL is e.g. \"c hs traffic\", \"s hs traffic\", \"c ap traffic\", \"s ap traff
 TRANSCRIPT-HASH is the transcript hash at the point of derivation."
   (tls13-expand-secret secret label transcript-hash hash-type))
 
-(defun tls13-derive-traffic-key (secret &optional (hash-type :sha256))
+(defun tls13-derive-traffic-key (secret &optional (hash-type :sha256) key-length)
   "TLS 1.3 traffic key from a traffic secret (RFC 8446 Section 7.3).
 HKDF-Expand-Label(secret, \"key\", \"\", key_length).
-Returns 16 bytes for :sha256 (AES-128), 32 bytes for :sha384 (AES-256)."
-  (let ((key-len (ecase hash-type (:sha256 16) (:sha384 32))))
+Defaults: 16 bytes for :sha256 (AES-128), 32 for :sha384 (AES-256).
+KEY-LENGTH overrides the default -- required for ChaCha20-Poly1305 which
+uses a 256-bit key even with SHA-256."
+  (let ((key-len (or key-length
+                     (ecase hash-type (:sha256 16) (:sha384 32)))))
     (tls13-expand-secret secret "key" #() hash-type key-len)))
 
 (defun tls13-derive-traffic-iv (secret &optional (hash-type :sha256))
@@ -544,30 +547,43 @@ RIGHTMOST 8 bytes of the 12-byte block)."
                     (ldb (byte 8 (* 8 (- 7 i))) seq-num))))
     nonce))
 
-(defun tls13-record-encrypt (key iv seq-num content-type data &optional (hash-type :sha256))
+(defun tls13-record-encrypt (key iv seq-num content-type data &optional aead)
   "TLS 1.3 record protection (RFC 8446 Section 5.2).
 Inner plaintext is DATA || CONTENT-TYPE (real type inside encryption).
 AAD is the TLSCiphertext header with outer type 23 and version 0x0303.
+AEAD selects the cipher: :aes-128-gcm (default), :aes-256-gcm, or
+:chacha20-poly1305. For compatibility the legacy hash-type arguments
+:sha256/:sha384 are accepted and map to AES-128/256-GCM.
 Returns encrypted_record bytes (ciphertext || tag) for use in an
 application_data record payload."
+  ;; Legacy callers pass the hash type; map it to the AEAD algorithm
+  (when (member aead '(:sha256 :sha384))
+    (setf aead (if (eq aead :sha384) :aes-256-gcm :aes-128-gcm)))
   (let* ((inner (concatenate '(vector (unsigned-byte 8)) data (vector content-type)))
          (nonce (tls13-build-nonce seq-num iv))
          ;; AAD: 23(1) || 0x0303(2) || length(inner)+tag(2)
          (additional-data (vector #x17 #x03 #x03
                                   (logand (ash (+ (length inner) 16) -8) #xFF)
-                                  (logand (+ (length inner) 16) #xFF)))
-         (aes-bits (ecase hash-type (:sha256 128) (:sha384 256))))
+                                  (logand (+ (length inner) 16) #xFF))))
     (multiple-value-bind (ciphertext tag)
-        (if (= aes-bits 256)
-            (aes-256-gcm-encrypt key nonce inner additional-data)
-            (aes-128-gcm-encrypt key nonce inner additional-data))
+        (ecase (or aead :aes-128-gcm)
+          (:aes-128-gcm
+           (aes-128-gcm-encrypt key nonce inner additional-data))
+          (:aes-256-gcm
+           (aes-256-gcm-encrypt key nonce inner additional-data))
+          (:chacha20-poly1305
+           (chacha20-poly1305-aead-encrypt key nonce additional-data inner)))
       (concatenate '(vector (unsigned-byte 8)) ciphertext tag))))
 
-(defun tls13-record-decrypt (key iv seq-num encrypted-record &optional (hash-type :sha256))
+(defun tls13-record-decrypt (key iv seq-num encrypted-record &optional aead)
   "TLS 1.3 record decryption (RFC 8446 Section 5.2).
-ENCRYPTED-RECORD is ciphertext || tag(16).
+ENCRYPTED-RECORD is ciphertext || tag(16). AEAD selects the cipher
+(:aes-128-gcm default, :aes-256-gcm, :chacha20-poly1305); legacy
+:sha256/:sha384 arguments map to AES-128/256-GCM.
 Returns (values content-type plaintext) or NIL on auth failure.
 Content type is extracted from the last byte of the decrypted inner plaintext."
+  (when (member aead '(:sha256 :sha384))
+    (setf aead (if (eq aead :sha384) :aes-256-gcm :aes-128-gcm)))
   (when (< (length encrypted-record) 17)
     (return-from tls13-record-decrypt nil))
   (let* ((nonce (tls13-build-nonce seq-num iv))
@@ -575,20 +591,16 @@ Content type is extracted from the last byte of the decrypted inner plaintext."
          (additional-data (vector #x17 #x03 #x03
                                   (logand (ash (length encrypted-record) -8) #xFF)
                                   (logand (length encrypted-record) #xFF)))
-         (aes-bits (ecase hash-type (:sha256 128) (:sha384 256))))
-    (let ((plaintext (if (= aes-bits 256)
-                         (aes-256-gcm-decrypt key nonce
-                                              (subseq encrypted-record
-                                                      0 (- (length encrypted-record) 16))
-                                              (subseq encrypted-record
-                                                      (- (length encrypted-record) 16))
-                                              additional-data)
-                         (aes-128-gcm-decrypt key nonce
-                                              (subseq encrypted-record
-                                                      0 (- (length encrypted-record) 16))
-                                              (subseq encrypted-record
-                                                      (- (length encrypted-record) 16))
-                                              additional-data))))
+         (ct (subseq encrypted-record 0 (- (length encrypted-record) 16)))
+         (tag (subseq encrypted-record (- (length encrypted-record) 16))))
+    (let ((plaintext (ecase (or aead :aes-128-gcm)
+                       (:aes-128-gcm
+                        (aes-128-gcm-decrypt key nonce ct tag additional-data))
+                       (:aes-256-gcm
+                        (aes-256-gcm-decrypt key nonce ct tag additional-data))
+                       (:chacha20-poly1305
+                        (chacha20-poly1305-aead-decrypt key nonce additional-data
+                                                        ct tag)))))
       (when (and plaintext (> (length plaintext) 0))
         ;; Last byte of inner plaintext is the real content type
         (values (aref plaintext (1- (length plaintext)))
@@ -611,6 +623,173 @@ TRANSCRIPT-HASH is Transcript-Hash of all handshake messages so far."
     (ecase hash-type
       (:sha256 (hmac-sha256 finished-key transcript-hash))
       (:sha384 (hmac-sha384 finished-key transcript-hash)))))
+
+;;; ChaCha20 stream cipher (RFC 8439 Section 2.3)
+
+(defparameter +chacha20-constants+ #(1634760805 857760878 2036477234 1797285236)
+  "expand 32-byte k as four little-endian words")
+
+(deftype u32 () '(unsigned-byte 32))
+
+(defun chacha20-quarter-round (state a b c d)
+  "The ChaCha20 quarter round on STATE (simple-vector of u32)."
+  (declare (type simple-vector state)
+           (type u32 a b c d)
+           (optimize (speed 3) (safety 0)))
+  (macrolet ((qr (x y z w)
+               `(progn
+                  (setf (svref state ,x)
+                        (logand (+ (svref state ,x) (svref state ,y)) #xFFFFFFFF))
+                  (setf (svref state ,w)
+                        (logxor (svref state ,w) (svref state ,x)))
+                  (setf (svref state ,w)
+                        (logand (logior (ash (svref state ,w) 16)
+                                        (ash (svref state ,w) -16))
+                                #xFFFFFFFF))
+                  (setf (svref state ,z)
+                        (logand (+ (svref state ,z) (svref state ,w)) #xFFFFFFFF))
+                  (setf (svref state ,y)
+                        (logxor (svref state ,y) (svref state ,z)))
+                  (setf (svref state ,y)
+                        (logand (logior (ash (svref state ,y) 12)
+                                        (ash (svref state ,y) -20))
+                                #xFFFFFFFF))
+                  (setf (svref state ,x)
+                        (logand (+ (svref state ,x) (svref state ,y)) #xFFFFFFFF))
+                  (setf (svref state ,w)
+                        (logxor (svref state ,w) (svref state ,x)))
+                  (setf (svref state ,w)
+                        (logand (logior (ash (svref state ,w) 8)
+                                        (ash (svref state ,w) -24))
+                                #xFFFFFFFF))
+                  (setf (svref state ,z)
+                        (logand (+ (svref state ,z) (svref state ,w)) #xFFFFFFFF))
+                  (setf (svref state ,y)
+                        (logxor (svref state ,y) (svref state ,z)))
+                  (setf (svref state ,y)
+                        (logand (logior (ash (svref state ,y) 7)
+                                        (ash (svref state ,y) -25))
+                                #xFFFFFFFF)))))
+    (qr a b c d)))
+
+(defun chacha20-block (key nonce counter)
+  "Compute the 64-byte ChaCha20 block (RFC 8439 Section 2.3).
+KEY is 32 bytes, NONCE is 12 bytes, COUNTER is a 32-bit integer."
+  (declare (type (simple-array (unsigned-byte 8) (*)) key nonce)
+           (type u32 counter))
+  (let* ((state (make-array 16 :initial-element 0))
+         (working (make-array 16 :initial-element 0)))
+    ;; constants
+    (dotimes (i 4)
+      (setf (svref state i) (aref +chacha20-constants+ i)))
+    ;; key words (little-endian)
+    (loop for i from 0 below 8
+          do (setf (svref state (+ 4 i))
+                   (logior (aref key (* i 4))
+                           (ash (aref key (+ (* i 4) 1)) 8)
+                           (ash (aref key (+ (* i 4) 2)) 16)
+                           (ash (aref key (+ (* i 4) 3)) 24))))
+    ;; counter + nonce
+    (setf (svref state 12) counter)
+    (loop for i from 0 below 3
+          do (setf (svref state (+ 13 i))
+                   (logior (aref nonce (* i 4))
+                           (ash (aref nonce (+ (* i 4) 1)) 8)
+                           (ash (aref nonce (+ (* i 4) 2)) 16)
+                           (ash (aref nonce (+ (* i 4) 3)) 24))))
+    ;; working copy
+    (dotimes (i 16) (setf (svref working i) (svref state i)))
+    ;; 20 rounds = 10 double rounds
+    (dotimes (i 10)
+      ;; column rounds
+      (chacha20-quarter-round working 0 4 8 12)
+      (chacha20-quarter-round working 1 5 9 13)
+      (chacha20-quarter-round working 2 6 10 14)
+      (chacha20-quarter-round working 3 7 11 15)
+      ;; diagonal rounds
+      (chacha20-quarter-round working 0 5 10 15)
+      (chacha20-quarter-round working 1 6 11 12)
+      (chacha20-quarter-round working 2 7 8 13)
+      (chacha20-quarter-round working 3 4 9 14))
+    ;; add original state, serialize little-endian
+    (let ((out (make-array 64 :element-type '(unsigned-byte 8))))
+      (dotimes (i 16)
+        (let ((v (logand (+ (svref state i) (svref working i)) #xFFFFFFFF)))
+          (setf (aref out (* i 4))       (ldb (byte 8 0) v)
+                (aref out (+ (* i 4) 1)) (ldb (byte 8 8) v)
+                (aref out (+ (* i 4) 2)) (ldb (byte 8 16) v)
+                (aref out (+ (* i 4) 3)) (ldb (byte 8 24) v))))
+      out)))
+
+(defun chacha20-encrypt (key nonce counter data)
+  "XOR DATA with the ChaCha20 keystream starting at block COUNTER."
+  (declare (type (simple-array (unsigned-byte 8) (*)) data))
+  (let* ((result (copy-seq data))
+         (len (length result))
+         (blocks (ceiling len 64)))
+    (dotimes (b blocks)
+      (let* ((ks (chacha20-block key nonce (+ b counter)))
+             (start (* b 64))
+             (end (min len (+ start 64))))
+        (loop for i from start below end
+              do (setf (aref result i)
+                       (logxor (aref result i) (aref ks (- i start)))))))
+    result))
+
+;;; AEAD_CHACHA20_POLY1305 (RFC 8439 Section 2.8)
+
+(defun chacha20-poly1305-aead-mac (key nonce aad ciphertext)
+  "Compute the Poly1305 tag for AEAD_CHACHA20_POLY1305 (RFC 8439 Section 2.8):
+poly_key = ChaCha20 block(counter=0)[0..32),
+tag = Poly1305(poly_key, pad16(aad) || pad16(ciphertext) || LE64(len(aad)) || LE64(len(ct)))."
+  (let* ((mac-key (subseq (chacha20-block key nonce 0) 0 32))
+         (aad-len (length (or aad #())))
+         (ct-len (length ciphertext))
+         (pad (lambda (n) (mod (- 0 n) 16)))
+         (pad16 (lambda (v n)
+                  (if (plusp n)
+                      (concatenate '(vector (unsigned-byte 8)) v
+                                   (make-array (funcall pad n)
+                                               :element-type '(unsigned-byte 8)
+                                               :initial-element 0))
+                      (make-array 0 :element-type '(unsigned-byte 8)))))
+         (lenblock (make-array 16 :element-type '(unsigned-byte 8))))
+    ;; lengths as little-endian uint64
+    (setf (aref lenblock 0)  (ldb (byte 8 0)  aad-len)
+          (aref lenblock 1)  (ldb (byte 8 8)  aad-len)
+          (aref lenblock 2)  (ldb (byte 8 16) aad-len)
+          (aref lenblock 3)  (ldb (byte 8 24) aad-len)
+          (aref lenblock 8)  (ldb (byte 8 0)  ct-len)
+          (aref lenblock 9)  (ldb (byte 8 8)  ct-len)
+          (aref lenblock 10) (ldb (byte 8 16) ct-len)
+          (aref lenblock 11) (ldb (byte 8 24) ct-len))
+    (let ((mac-input (concatenate '(vector (unsigned-byte 8))
+                                  (funcall pad16 aad aad-len)
+                                  (funcall pad16 ciphertext ct-len)
+                                  lenblock)))
+      (let ((mac (ironclad:make-poly1305 mac-key)))
+        (ironclad:update-poly1305 mac mac-input)
+        (ironclad:poly1305-digest mac)))))
+
+(defun chacha20-poly1305-aead-encrypt (key nonce aad plaintext)
+  "AEAD_CHACHA20_POLY1305 encrypt. Returns (values ciphertext tag).
+KEY 32 bytes, NONCE 12 bytes."
+  (let* ((ciphertext (chacha20-encrypt key nonce 1 plaintext))
+         (tag (chacha20-poly1305-aead-mac key nonce aad ciphertext)))
+    (values ciphertext tag)))
+
+(defun chacha20-poly1305-tag-and-ct (key nonce aad plaintext)
+  "Internal: returns (values tag ciphertext)."
+  (let* ((ciphertext (chacha20-encrypt key nonce 1 plaintext))
+         (tag (chacha20-poly1305-aead-mac key nonce aad ciphertext)))
+    (values tag ciphertext)))
+
+(defun chacha20-poly1305-aead-decrypt (key nonce aad ciphertext tag)
+  "AEAD_CHACHA20_POLY1305 decrypt. Returns plaintext or NIL on auth failure."
+  (let ((expected-tag (chacha20-poly1305-aead-mac key nonce aad ciphertext)))
+    (unless (equalp tag expected-tag)
+      (return-from chacha20-poly1305-aead-decrypt nil))
+    (chacha20-encrypt key nonce 1 ciphertext)))
 
 ;;; TLS 1.3 resumption PSK (RFC 8446 Sections 4.6.1, 7.1)
 ;;; resumption_master_secret = Derive-Secret(master, "res master",

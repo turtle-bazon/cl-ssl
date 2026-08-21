@@ -27,6 +27,7 @@
    :protocols '(:tls-1.0 :tls-1.1 :tls-1.2 :tls-1.3)
    :cipher-suites (list +tls13-aes-128-gcm-sha256+
                         +tls13-aes-256-gcm-sha384+
+                        +tls13-chacha20-poly1305-sha256+
                         +tls-ecdhe-rsa-with-aes-128-gcm-sha256+
                         +tls-ecdhe-rsa-with-aes-256-gcm-sha384+
                         +tls-rsa-with-aes-128-gcm-sha256+

@@ -638,6 +638,22 @@ record using the context write state (TLS 1.2 style: outer type stays 22)."
   (if (= suite cl-ssl.handshake::+tls13-aes-256-gcm-sha384+)
       :sha384 :sha256))
 
+(defun tls13-suite-aead (suite)
+  "AEAD algorithm for a TLS 1.3 cipher suite."
+  (cond
+    ((= suite cl-ssl.handshake::+tls13-chacha20-poly1305-sha256+)
+     :chacha20-poly1305)
+    ((= suite cl-ssl.handshake::+tls13-aes-256-gcm-sha384+)
+     :aes-256-gcm)
+    (t :aes-128-gcm)))
+
+(defun tls13-suite-key-length (suite &optional (hash-type :sha256))
+  "Traffic key length for a TLS 1.3 cipher suite.
+ChaCha20-Poly1305 always uses 32-byte keys regardless of hash."
+  (if (= suite cl-ssl.handshake::+tls13-chacha20-poly1305-sha256+)
+      32
+      (ecase hash-type (:sha256 16) (:sha384 32))))
+
 (defun tls13-recompute-transcript (hs-state)
   "Recompute transcript hash over all accumulated handshake messages."
   (let ((hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)))
@@ -673,6 +689,9 @@ When a resumption PSK was accepted (server) or offered-and-accepted
                             (cl-ssl.handshake::handshake-state-shared-secret hs-state)
                             hash-type))
          (transcript (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state))
+         (key-len (tls13-suite-key-length
+                   (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+                   hash-type))
          ;; c/s hs traffic secrets
          (c-hs-traffic (cl-ssl.crypto:tls13-derive-traffic-secret
                         handshake-secret "c hs traffic" transcript hash-type))
@@ -683,11 +702,11 @@ When a resumption PSK was accepted (server) or offered-and-accepted
     (setf (cl-ssl.handshake::handshake-state-tls13-c-hs-traffic-secret hs-state) c-hs-traffic)
     (setf (cl-ssl.handshake::handshake-state-tls13-s-hs-traffic-secret hs-state) s-hs-traffic)
     (setf (cl-ssl.handshake::handshake-state-tls13-client-handshake-key hs-state)
-          (cl-ssl.crypto:tls13-derive-traffic-key c-hs-traffic hash-type))
+          (cl-ssl.crypto:tls13-derive-traffic-key c-hs-traffic hash-type key-len))
     (setf (cl-ssl.handshake::handshake-state-tls13-client-handshake-iv hs-state)
           (cl-ssl.crypto:tls13-derive-traffic-iv c-hs-traffic hash-type))
     (setf (cl-ssl.handshake::handshake-state-tls13-server-handshake-key hs-state)
-          (cl-ssl.crypto:tls13-derive-traffic-key s-hs-traffic hash-type))
+          (cl-ssl.crypto:tls13-derive-traffic-key s-hs-traffic hash-type key-len))
     (setf (cl-ssl.handshake::handshake-state-tls13-server-handshake-iv hs-state)
           (cl-ssl.crypto:tls13-derive-traffic-iv s-hs-traffic hash-type))
     handshake-secret))
@@ -714,12 +733,15 @@ so TRANSCRIPT-HASH must be the hash captured right after the server Finished
     (setf (cl-ssl.handshake::handshake-state-tls13-master-secret hs-state) master-secret)
     (setf (cl-ssl.handshake::handshake-state-tls13-c-ap-traffic-secret hs-state) c-ap-traffic)
     (setf (cl-ssl.handshake::handshake-state-tls13-s-ap-traffic-secret hs-state) s-ap-traffic)
-    (setf (cl-ssl.handshake::handshake-state-tls13-client-app-key hs-state)
-          (cl-ssl.crypto:tls13-derive-traffic-key c-ap-traffic hash-type))
-    (setf (cl-ssl.handshake::handshake-state-tls13-client-app-iv hs-state)
-          (cl-ssl.crypto:tls13-derive-traffic-iv c-ap-traffic hash-type))
-    (setf (cl-ssl.handshake::handshake-state-tls13-server-app-key hs-state)
-          (cl-ssl.crypto:tls13-derive-traffic-key s-ap-traffic hash-type))
+    (let ((key-len (tls13-suite-key-length
+                    (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+                    hash-type)))
+      (setf (cl-ssl.handshake::handshake-state-tls13-client-app-key hs-state)
+            (cl-ssl.crypto:tls13-derive-traffic-key c-ap-traffic hash-type key-len))
+      (setf (cl-ssl.handshake::handshake-state-tls13-client-app-iv hs-state)
+            (cl-ssl.crypto:tls13-derive-traffic-iv c-ap-traffic hash-type))
+      (setf (cl-ssl.handshake::handshake-state-tls13-server-app-key hs-state)
+            (cl-ssl.crypto:tls13-derive-traffic-key s-ap-traffic hash-type key-len)))
     (setf (cl-ssl.handshake::handshake-state-tls13-server-app-iv hs-state)
           (cl-ssl.crypto:tls13-derive-traffic-iv s-ap-traffic hash-type))
     master-secret))
@@ -769,7 +791,8 @@ Outer record always uses content type application_data and version 0x0303."
                       (otherwise (cl-ssl.handshake::handshake-state-tls13-handshake-write-seq hs-state))))
            (encrypted (cl-ssl.crypto:tls13-record-encrypt
                        key iv seq-num content-type data
-                       (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))))
+                       (tls13-suite-aead
+                        (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))))
       ;; Increment sequence number
       (case seq-symbol
         (app-write (incf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state)))
@@ -795,7 +818,8 @@ Skips compatibility ChangeCipherSpec records. Returns (values content-type plain
                      (cl-ssl.crypto:tls13-record-decrypt
                       key iv seq-num
                       (cl-ssl.record::tls-record-payload record)
-                      (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
+                      (tls13-suite-aead
+                       (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
                    (unless ct (error "TLS 1.3 record decryption failed (bad auth tag)"))
                    (incf (cl-ssl.handshake::handshake-state-tls13-handshake-read-seq hs-state))
                    (return (values ct plaintext))))))))))
@@ -1232,7 +1256,8 @@ VERSION defaults to TLS 1.2 but should be overridden with negotiated version."
                                  key iv seq-num
                                  cl-ssl.record::+content-application-data+
                                  data
-                                 (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))))
+                                 (tls13-suite-aead
+                                  (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))))
                 (incf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state))
                 (send-record (tls-context-stream ctx) encrypted
                              :content-type cl-ssl.record::+content-application-data+
@@ -1267,7 +1292,8 @@ VERSION defaults to TLS 1.2 but should be overridden with negotiated version."
                     (cl-ssl.crypto:tls13-record-decrypt
                      key iv seq-num
                      (cl-ssl.record::tls-record-payload record)
-                     (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
+                     (tls13-suite-aead
+                      (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
                   (declare (ignore ct))
                   (when plaintext
                     (incf (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state))
@@ -1303,48 +1329,18 @@ VERSION defaults to TLS 1.2 but should be overridden with negotiated version."
                               key iv seq-num
                               cl-ssl.record::+content-alert+
                               alert
-                              (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))))
+                              (tls13-suite-aead
+                               (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))))
              (incf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state))
              (send-record (tls-context-stream ctx) encrypted
                           :content-type cl-ssl.record::+content-application-data+
-                          :version #x0303))))))
-    ;; Plaintext close for pre-TLS 1.3 or unencrypted state
-    (unless (and hs-state (= version #x0304)
-                 (cl-ssl.handshake::handshake-state-tls13-c-ap-traffic-secret hs-state))
-      (send-record (tls-context-stream ctx) alert
-                   :content-type cl-ssl.record::+content-alert+
-                   :version version))))
+                          :version #x0303)))))
+      ;; Plaintext close for pre-TLS 1.3 or unencrypted state
+      (t
+       (send-record (tls-context-stream ctx) alert
+                    :content-type cl-ssl.record::+content-alert+
+                    :version version)))))
 
 (defun tls-get-alpn (ctx)
   "Get negotiated ALPN protocol."
   (tls-context-negotiated-alpn ctx))
-
-
-;;; Stream-level application data API.
-;;; cl-ssl works on any binary stream; socket handling is out of scope.
-
-(defun tls-send-application-data (ctx data)
-  "Send application data over TLS connection."
-  (tls-encrypt ctx data))
-
-(defun tls-receive-application-data (ctx &optional (max-size 16384))
-  "Receive application data from TLS connection.
-Returns decrypted data vector or NIL on error/EOF."
-  (let ((record (cl-ssl.record::decode-record (tls-context-stream ctx))))
-    (unless record (return-from tls-receive-application-data nil))
-    (let ((content-type (cl-ssl.record::tls-record-content-type record)))
-      (case content-type
-        (#.cl-ssl.record::+content-application-data+
-         (tls-decrypt ctx record))
-        (#.cl-ssl.record::+content-alert+
-         (let ((payload (cl-ssl.record::tls-record-payload record)))
-           (when (and payload (>= (length payload) 2))
-             (let ((level (aref payload 0))
-                   (desc (aref payload 1)))
-               (declare (ignore level))
-               (format t "TLS alert: ~A~%" desc)))
-           nil))
-        (#.cl-ssl.record::+content-handshake+
-         ;; Handshake during data phase (e.g., NewSessionTicket)
-         nil)
-        (t nil)))))
