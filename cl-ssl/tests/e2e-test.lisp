@@ -1,6 +1,8 @@
 (in-package #:cl-ssl-tests)
 
-;;; End-to-end TLS loopback tests (client + server in-process)
+;;; End-to-end TLS tests over in-memory duplex stream pairs.
+;;; No sockets: cl-ssl operates on binary streams, and these tests
+;;; feed it two cross-connected in-memory streams.
 
 (defparameter *cert-dir* #p"/home/turtle/pesekey/cl-ssl/tests/certs/")
 
@@ -27,130 +29,199 @@
       (cl-ssl::tls-context-set-verify-mode ctx :peer))
     ctx))
 
-(defmacro with-tls-loopback ((&key client-protocols server-protocols)
-                             client-body server-body)
-  "Run TLS server in a thread and client in current thread over loopback TCP.
-CLIENT-BODY runs after client handshake with STREAM and CCTX bound.
-SERVER-BODY runs on the server thread after handshake with STREAM and SCTX bound.
-Returns client body result. Signals error if either side failed."
-  `(let ((listen-socket (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp))
-         (server-error nil)
-         (server-done (bordeaux-threads:make-semaphore)))
-     (unwind-protect
-          (progn
-            (sb-bsd-sockets:socket-bind listen-socket (sb-bsd-sockets:make-inet-address "127.0.0.1") 0)
-            (sb-bsd-sockets:socket-listen listen-socket 1)
-            (let ((port (nth-value 1 (sb-bsd-sockets:socket-name listen-socket))))
-              (bordeaux-threads:make-thread
-               (lambda ()
-                 (let ((conn nil) (stream nil))
-                   (unwind-protect
-                        (handler-case
-                            (progn
-                              (setf conn (sb-bsd-sockets:socket-accept listen-socket))
-                              (setf stream (sb-bsd-sockets:socket-make-stream
-                                            conn :input t :output t :buffering :none
-                                            :element-type '(unsigned-byte 8)))
-                              (let ((sctx (make-server-context)))
-                                ,@(when server-protocols
-                                    `((setf (cl-ssl:tls-context-protocols sctx) ',server-protocols)))
-                                (cl-ssl:tls-handshake sctx stream :server)
-                                ,server-body))
-                          (error (e)
-                            (setf server-error e)
-                            (format t "  [server error: ~A]~%" e)))
-                     ;; Close connection so a blocked client gets EOF instead of hanging
-                     (ignore-errors (when stream (close stream)))
-                     (ignore-errors (when conn (sb-bsd-sockets:socket-close conn)))
-                     (bordeaux-threads:signal-semaphore server-done)
-                     (ignore-errors (sb-bsd-sockets:socket-close listen-socket))))))
-              ;; Client side
-              (let* ((sock (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
-                (sb-bsd-sockets:socket-connect sock (sb-bsd-sockets:make-inet-address "127.0.0.1") port)
-                (let ((stream (sb-bsd-sockets:socket-make-stream
-                               sock :input t :output t :buffering :none
-                               :element-type '(unsigned-byte 8))))
-                  (let ((cctx (make-client-context :hostname "localhost")))
-                    ,@(when client-protocols
-                        `((setf (cl-ssl:tls-context-protocols cctx) ',client-protocols)))
-                    (handler-case
-                        (progn
-                          (cl-ssl:tls-handshake cctx stream :client)
-                          (let ((client-result ,client-body))
-                            (bordeaux-threads:wait-on-semaphore server-done)
-                            (when server-error
-                              (error "Server thread failed: ~A" server-error))
-                            client-result))
-                      (error (e)
-                        ;; Make sure server thread isn't left hanging
-                        (bordeaux-threads:wait-on-semaphore server-done)
-                        (error e))))))))
-       (ignore-errors (sb-bsd-sockets:socket-close listen-socket)))))
-
 (defun utf8 (string)
   (flexi-streams:string-to-octets string :external-format :utf-8))
 
-;;; Each e2e scenario is its own function for clarity
+;;; In-memory blocking duplex stream pair (SBCL gray streams)
 
+(defclass mem-input-stream (sb-gray:fundamental-binary-input-stream)
+  ((buffer :initform (make-array 256 :element-type '(unsigned-byte 8)
+                                 :adjustable t :fill-pointer 0))
+   (lock :initform (bordeaux-threads:make-lock "mem-in"))
+   (condvar :initform (bordeaux-threads:make-condition-variable))
+   (eofp :initform nil)))
+
+(defmethod sb-gray:stream-read-sequence ((s mem-input-stream) seq
+                                         &optional (start 0) end)
+  (let ((end-pos (or end (length seq))))
+    (with-slots (buffer lock condvar eofp) s
+      (bordeaux-threads:with-lock-held (lock)
+        ;; Block until the full request can be satisfied or EOF,
+        ;; matching fd-stream/TCP read-sequence semantics.
+        (loop while (and (< (fill-pointer buffer) (- end-pos start))
+                         (not eofp))
+              do (bordeaux-threads:condition-wait condvar lock))
+        (let ((n (min (- end-pos start) (fill-pointer buffer))))
+          (replace seq buffer :start1 start :end1 (+ start n))
+          (replace buffer buffer :start1 0 :start2 n)
+          (decf (fill-pointer buffer) n)
+          (+ start n))))))
+
+(defmethod sb-gray:stream-read-byte ((s mem-input-stream))
+  (with-slots (buffer lock condvar eofp) s
+    (bordeaux-threads:with-lock-held (lock)
+      (loop while (and (zerop (fill-pointer buffer)) (not eofp))
+            do (bordeaux-threads:condition-wait condvar lock))
+      (if (plusp (fill-pointer buffer))
+          (prog1 (aref buffer 0)
+            (replace buffer buffer :start1 0 :start2 1)
+            (decf (fill-pointer buffer)))
+          :eof))))
+
+(defmethod sb-gray:stream-listen ((s mem-input-stream))
+  (with-slots (buffer eofp) s
+    (or (plusp (fill-pointer buffer)) eofp)))
+
+(defclass mem-output-stream (sb-gray:fundamental-binary-output-stream)
+  ((peer :initarg :peer :accessor peer-of)))
+
+(defmethod stream-element-type ((s mem-input-stream))
+  '(unsigned-byte 8))
+
+(defmethod stream-element-type ((s mem-output-stream))
+  '(unsigned-byte 8))
+
+(defmethod open-stream-p ((s mem-input-stream))
+  (not (slot-value s 'eofp)))
+
+(defmethod sb-gray:stream-write-sequence ((s mem-output-stream) seq
+                                          &optional (start 0) end)
+  (let ((end-pos (or end (length seq)))
+        (peer (peer-of s)))
+    (with-slots (buffer lock condvar) peer
+      (bordeaux-threads:with-lock-held (lock)
+        (let ((n (- end-pos start)))
+          (when (plusp n)
+            (let* ((old-len (fill-pointer buffer))
+                   (new-len (+ old-len n)))
+              (when (> new-len (array-total-size buffer))
+                (adjust-array buffer (* 2 new-len)))
+              (setf (fill-pointer buffer) new-len)
+              (replace buffer seq :start1 old-len :start2 start :end2 end-pos)))
+          (bordeaux-threads:condition-notify condvar))))
+    end-pos))
+
+(defmethod sb-gray:stream-write-byte ((s mem-output-stream) byte)
+  (let ((peer (peer-of s)))
+    (with-slots (buffer lock condvar) peer
+      (bordeaux-threads:with-lock-held (lock)
+        (vector-push-extend byte buffer)
+        (bordeaux-threads:condition-notify condvar))))
+  byte)
+
+(defmethod sb-gray:stream-force-output ((s mem-output-stream))
+  (let ((peer (peer-of s)))
+    (with-slots (lock condvar) peer
+      (bordeaux-threads:with-lock-held (lock)
+        (bordeaux-threads:condition-notify condvar))))
+  nil)
+
+(defmethod close :before ((s mem-output-stream) &key &allow-other-keys)
+  ;; Signal EOF on the peer so blocked readers wake up
+  (let ((peer (peer-of s)))
+    (with-slots (lock condvar eofp) peer
+      (bordeaux-threads:with-lock-held (lock)
+        (setf eofp t)
+        (bordeaux-threads:condition-notify condvar)))))
+
+(defmethod close :before ((s mem-input-stream) &key &allow-other-keys)
+  (with-slots (lock condvar eofp) s
+    (bordeaux-threads:with-lock-held (lock)
+      (setf eofp t)
+      (bordeaux-threads:condition-notify condvar))))
+
+;;; Duplex gray stream combining an input and an output half.
+;;; (We cannot use two-way-stream: SBCL implements it as a structure,
+;;; so CLOSE would not propagate EOF to the peer.)
+
+(defclass mem-duplex-stream (sb-gray:fundamental-binary-input-stream
+                             sb-gray:fundamental-binary-output-stream)
+  ((in :initarg :in :reader duplex-in)
+   (out :initarg :out :reader duplex-out)))
+
+(defmethod stream-element-type ((s mem-duplex-stream))
+  '(unsigned-byte 8))
+
+(defmethod sb-gray:stream-read-sequence ((s mem-duplex-stream) seq
+                                         &optional (start 0) end)
+  (sb-gray:stream-read-sequence (duplex-in s) seq start end))
+
+(defmethod sb-gray:stream-read-byte ((s mem-duplex-stream))
+  (sb-gray:stream-read-byte (duplex-in s)))
+
+(defmethod sb-gray:stream-write-sequence ((s mem-duplex-stream) seq
+                                          &optional (start 0) end)
+  (sb-gray:stream-write-sequence (duplex-out s) seq start end))
+
+(defmethod sb-gray:stream-write-byte ((s mem-duplex-stream) byte)
+  (sb-gray:stream-write-byte (duplex-out s) byte))
+
+(defmethod sb-gray:stream-force-output ((s mem-duplex-stream))
+  (sb-gray:stream-force-output (duplex-out s)))
+
+(defmethod sb-gray:stream-listen ((s mem-duplex-stream))
+  (sb-gray:stream-listen (duplex-in s)))
+
+(defmethod open-stream-p ((s mem-duplex-stream))
+  (and (open-stream-p (duplex-in s))
+       (open-stream-p (duplex-out s))))
+
+(defmethod close :before ((s mem-duplex-stream) &key &allow-other-keys)
+  ;; Closing signals EOF to the peer
+  (ignore-errors (close (duplex-out s)))
+  (ignore-errors (close (duplex-in s))))
+
+(defun make-mem-stream-pair ()
+  "Return (values stream-a stream-b): writes to A are readable from B and
+vice versa. Closing either side signals EOF to the other."
+  (let* ((in-a (make-instance 'mem-input-stream))
+         (in-b (make-instance 'mem-input-stream))
+         (out-a (make-instance 'mem-output-stream :peer in-b))
+         (out-b (make-instance 'mem-output-stream :peer in-a)))
+    (values (make-instance 'mem-duplex-stream :in in-a :out out-a)
+            (make-instance 'mem-duplex-stream :in in-b :out out-b))))
 (defun e2e-run (client-setup client-body-fn server-body-fn)
-  "Run TLS loopback. CLIENT-SETUP is a plist of :client-protocols/:server-protocols.
+  "Run TLS handshake + exchange over an in-memory stream pair.
+CLIENT-SETUP is a plist of :client-protocols/:server-protocols.
 CLIENT-BODY-FN takes (stream cctx), SERVER-BODY-FN takes (stream sctx).
-Returns (values client-result server-error)."
-  (let ((listen-socket (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp))
-        (server-error nil)
-        (server-done (bordeaux-threads:make-semaphore)))
-    (unwind-protect
-         (progn
-           (sb-bsd-sockets:socket-bind listen-socket (sb-bsd-sockets:make-inet-address "127.0.0.1") 0)
-           (sb-bsd-sockets:socket-listen listen-socket 1)
-           (let ((port (nth-value 1 (sb-bsd-sockets:socket-name listen-socket))))
-             (bordeaux-threads:make-thread
-              (lambda ()
-                (let ((conn nil) (stream nil))
-                  (unwind-protect
-                       (handler-case
-                           (progn
-                             (setf conn (sb-bsd-sockets:socket-accept listen-socket))
-                             (setf stream (sb-bsd-sockets:socket-make-stream
-                                           conn :input t :output t :buffering :none
-                                           :element-type '(unsigned-byte 8)))
-                             (let ((sctx (make-server-context)))
-                               (when (getf client-setup :server-protocols)
-                                 (setf (cl-ssl:tls-context-protocols sctx)
-                                       (getf client-setup :server-protocols)))
-                               (cl-ssl:tls-handshake sctx stream :server)
-                               (funcall server-body-fn stream sctx)))
-                         (error (e)
-                           (setf server-error e)
-                           (format t "[SERVER-ERR] ~A~%" e)))
-                    (ignore-errors (when stream (close stream)))
-                    (ignore-errors (when conn (sb-bsd-sockets:socket-close conn)))
-                    (bordeaux-threads:signal-semaphore server-done)
-                    (ignore-errors (sb-bsd-sockets:socket-close listen-socket))))))
-             ;; Client side
-             (let* ((sock (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
-               (sb-bsd-sockets:socket-connect sock (sb-bsd-sockets:make-inet-address "127.0.0.1") port)
-               (let ((stream (sb-bsd-sockets:socket-make-stream
-                              sock :input t :output t :buffering :none
-                              :element-type '(unsigned-byte 8))))
-                 (let ((cctx (make-client-context :hostname "localhost")))
-                   (when (getf client-setup :client-protocols)
-                     (setf (cl-ssl:tls-context-protocols cctx)
-                           (getf client-setup :client-protocols)))
-                   (handler-case
-                       (progn
-                         (cl-ssl:tls-handshake cctx stream :client)
-                         (let ((result (funcall client-body-fn stream cctx)))
-                           (bordeaux-threads:wait-on-semaphore server-done)
-                           (when server-error
-                             (error "Server thread failed: ~A" server-error))
-                           result))
-                     (error (e)
-                       ;; Close the stream so a server blocked on read wakes up
-                       (ignore-errors (close stream))
-                       (bordeaux-threads:wait-on-semaphore server-done)
-                       (error e))))))))
-      (ignore-errors (sb-bsd-sockets:socket-close listen-socket)))))
+Returns the client body result; signals if either side failed."
+  (multiple-value-bind (client-stream server-stream)
+      (make-mem-stream-pair)
+    (let ((server-error nil)
+          (server-done (bordeaux-threads:make-semaphore)))
+      (bordeaux-threads:make-thread
+       (lambda ()
+         (unwind-protect
+              (handler-case
+                  (let ((sctx (make-server-context)))
+                    (when (getf client-setup :server-protocols)
+                      (setf (cl-ssl:tls-context-protocols sctx)
+                            (getf client-setup :server-protocols)))
+                    (cl-ssl:tls-handshake sctx server-stream :server)
+                    (funcall server-body-fn server-stream sctx))
+                (error (e)
+                  (setf server-error e)
+                  (format t "[SERVER-ERR] ~A~%" e)))
+           (ignore-errors (close server-stream))
+           (bordeaux-threads:signal-semaphore server-done))))
+      ;; Client side
+      (let ((cctx (make-client-context :hostname "localhost")))
+        (when (getf client-setup :client-protocols)
+          (setf (cl-ssl:tls-context-protocols cctx)
+                (getf client-setup :client-protocols)))
+        (handler-case
+            (progn
+              (cl-ssl:tls-handshake cctx client-stream :client)
+              (let ((result (funcall client-body-fn client-stream cctx)))
+                (bordeaux-threads:wait-on-semaphore server-done)
+                (when server-error
+                  (error "Server thread failed: ~A" server-error))
+                result))
+          (error (e)
+            ;; Close our side so a blocked server read gets EOF
+            (ignore-errors (close client-stream))
+            (bordeaux-threads:wait-on-semaphore server-done)
+            (error e)))))))
 
 (defun recv-records (stream ctx n)
   "Read and decrypt N application records. Returns concatenated plaintext."

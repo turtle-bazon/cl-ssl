@@ -1167,3 +1167,33 @@ VERSION defaults to TLS 1.2 but should be overridden with negotiated version."
 (defun tls-get-alpn (ctx)
   "Get negotiated ALPN protocol."
   (tls-context-negotiated-alpn ctx))
+
+
+;;; Stream-level application data API.
+;;; cl-ssl works on any binary stream; socket handling is out of scope.
+
+(defun tls-send-application-data (ctx data)
+  "Send application data over TLS connection."
+  (tls-encrypt ctx data))
+
+(defun tls-receive-application-data (ctx &optional (max-size 16384))
+  "Receive application data from TLS connection.
+Returns decrypted data vector or NIL on error/EOF."
+  (let ((record (cl-ssl.record::decode-record (tls-context-stream ctx))))
+    (unless record (return-from tls-receive-application-data nil))
+    (let ((content-type (cl-ssl.record::tls-record-content-type record)))
+      (case content-type
+        (#.cl-ssl.record::+content-application-data+
+         (tls-decrypt ctx record))
+        (#.cl-ssl.record::+content-alert+
+         (let ((payload (cl-ssl.record::tls-record-payload record)))
+           (when (and payload (>= (length payload) 2))
+             (let ((level (aref payload 0))
+                   (desc (aref payload 1)))
+               (declare (ignore level))
+               (format t "TLS alert: ~A~%" desc)))
+           nil))
+        (#.cl-ssl.record::+content-handshake+
+         ;; Handshake during data phase (e.g., NewSessionTicket)
+         nil)
+        (t nil)))))

@@ -137,10 +137,6 @@
            #:tls-context-stream
            #:tls-context-verify-mode
            #:tls-context-ca-certificates
-           #:make-tls-listen-socket
-           #:tls-accept-connection
-           #:tls-server-loop
-           #:tls-connect
            #:tls-send-application-data
            #:tls-receive-application-data))
 
