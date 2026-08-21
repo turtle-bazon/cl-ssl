@@ -127,6 +127,10 @@
   tls13-psk-age-add             ; ticket_age_add from the NST
   tls13-psk-issue-time          ; universal time when ticket was issued
   tls13-psk-accepted            ; T if server accepted our PSK offer
+  tls13-cert-request-context    ; client-auth CertificateRequest context
+  tls13-client-cert-received    ; T when peer's Certificate was processed
+  client-key-pub                ; peer client certificate public key
+  tls13-pending-message         ; cons (msg-type . payload) read ahead
   tls13-finished-received       ; T if Finished from peer received
   tls13-server-finished-verify  ; expected server Finished verify data
   tls13-client-finished-verify) ; expected client Finished verify data
@@ -692,6 +696,23 @@ Returns plist (:identities ((ticket . obfuscated-age)) :binders (bytes))."
                        (incf pos b-len)))
             (list :identities identities
                   :binders (nreverse binders))))))))
+
+(defun encode-certificate-request (&optional (context #()))
+  "Encode a minimal TLS 1.3 CertificateRequest (RFC 8446 Section 4.3.1):
+certificate_request_context<0..255> + empty extensions<2..2^16-1>."
+  (let ((payload (make-array (+ 1 (length context) 2)
+                             :element-type '(unsigned-byte 8))))
+    (setf (aref payload 0) (length context))
+    (replace payload context :start1 1)
+    ;; extensions length = 0
+    (setf (aref payload (+ 1 (length context))) #x00)
+    (setf (aref payload (+ 2 (length context))) #x00)
+    (encode-handshake +handshake-certificate-request+ payload)))
+
+(defun decode-certificate-request (payload)
+  "Decode CertificateRequest body. Returns the request_context bytes."
+  (let ((ctx-len (aref payload 0)))
+    (subseq payload 1 (+ 1 ctx-len))))
 
 (defun encode-new-session-ticket (ticket lifetime age-add nonce)
   "Encode NewSessionTicket message (RFC 8446 Section 4.6.1).

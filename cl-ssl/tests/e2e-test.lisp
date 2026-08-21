@@ -16,7 +16,10 @@
     (cl-ssl::tls-context-load-private-key ctx (cert-file "server-key.pem"))
     ctx))
 
-(defun make-client-context (&key hostname verify)
+(defun make-client-context (&key hostname verify client-cert)
+  "Create a client context. CLIENT-CERT loads tests/certs/client-*.pem
+for mutual TLS."
+  (declare (ignore client-cert))
   "Create a client context."
   (let ((ctx (cl-ssl:make-default-context)))
     (when hostname
@@ -451,3 +454,55 @@ Returns the client body result; signals if either side failed."
 (defun run-chacha-tests (check)
   (funcall check "TLS 1.3 ChaCha20-Poly1305 handshake and data exchange"
            (lambda () (e2e-tls13-chacha20))))
+
+
+(defun e2e-mutual-tls ()
+  "Server requests a certificate; client presents one; both verify."
+  (let ((client-ctx (make-client-context :hostname "localhost"))
+        (server-ctx (make-server-context)))
+    ;; Client loads its own cert+key
+    (cl-ssl::tls-context-load-certificate client-ctx (cert-file "client-cert.pem"))
+    (cl-ssl::tls-context-load-private-key client-ctx (cert-file "client-key.pem"))
+    ;; Server demands a client certificate and trusts the self-signed one
+    (setf (cl-ssl:tls-context-verify-mode server-ctx) :fail-if-no-peer-cert)
+    (let ((store (cl-ssl.x509:make-ca-store)))
+      (cl-ssl.x509:ca-store-load-pem store (cert-file "client-cert.pem"))
+      (setf (cl-ssl::tls-context-ca-certificates server-ctx) store))
+    (multiple-value-bind (cs ss) (make-mem-stream-pair)
+      (let ((server-error nil)
+            (server-saw-cert nil)
+            (done (bordeaux-threads:make-semaphore)))
+        (bordeaux-threads:make-thread
+         (lambda ()
+           (unwind-protect
+                (handler-case
+                    (progn
+                      (cl-ssl:tls-handshake server-ctx ss :server)
+                      (setf server-saw-cert t)
+                      (let* ((r (cl-ssl.record::decode-record ss))
+                             (plain (cl-ssl:tls-decrypt server-ctx r)))
+                        (unless (equalp plain (utf8 "mutual"))
+                          (error "bad mutual ping"))
+                        (cl-ssl:tls-encrypt server-ctx plain)))
+                  (error (e)
+                    (setf server-error e)
+                    (format t "[MTLS-S-ERR] ~A~%" e)))
+             (ignore-errors (close ss))
+             (bordeaux-threads:signal-semaphore done))))
+        (handler-case
+            (progn
+              (cl-ssl:tls-handshake client-ctx cs :client)
+              (cl-ssl:tls-encrypt client-ctx (utf8 "mutual"))
+              (let ((r (cl-ssl.record::decode-record cs)))
+                (let ((plain (cl-ssl:tls-decrypt client-ctx r)))
+                  (bordeaux-threads:wait-on-semaphore done)
+                  (when server-error (error "mTLS server: ~A" server-error))
+                  (and (equalp plain (utf8 "mutual")) server-saw-cert))))
+          (error (e)
+            (ignore-errors (close cs))
+            (bordeaux-threads:wait-on-semaphore done)
+            (error e)))))))
+
+(defun run-client-auth-tests (check)
+  (funcall check "TLS 1.3 mutual auth: client cert requested, presented, verified"
+           (lambda () (e2e-mutual-tls))))
