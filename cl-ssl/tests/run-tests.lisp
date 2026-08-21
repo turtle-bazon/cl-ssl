@@ -114,6 +114,8 @@
     (run-chacha-tests check)
     (format t "~%--- Client Auth Tests ---~%")
     (run-client-auth-tests check)
+    (format t "~%--- HRR Tests ---~%")
+    (run-hrr-tests check)
     (format t "~%--- Cross-version Tests ---~%")
     (run-cross-version-tests check)
     (multiple-value-bind (passed failed) (funcall get-results)

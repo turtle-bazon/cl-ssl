@@ -495,10 +495,14 @@ record using the context write state (TLS 1.2 style: outer type stays 22)."
 ;;; Client handshake
 
 (defun read-server-hello-for-client (stream hs-state ctx)
-  "Read ServerHello, store cipher suite, server random, ALPN, negotiated version."
-  (let* ((record (cl-ssl.record::decode-record stream))
+  "Read ServerHello, store cipher suite, server random, ALPN, negotiated version.
+Skips compatibility ChangeCipherSpec records (sent by OpenSSL around HRR)."
+  (let* ((record (loop for r = (cl-ssl.record::decode-record stream)
+                       unless r do (error "Failed to read ServerHello")
+                       when (/= (cl-ssl.record::tls-record-content-type r)
+                                cl-ssl.record::+content-change-cipher-spec+)
+                         return r))
          (payload (cl-ssl.record::tls-record-payload record)))
-    (unless record (error "Failed to read ServerHello"))
     (unless (= (aref payload 0) cl-ssl.handshake::+handshake-server-hello+)
       (error "Expected ServerHello"))
       (let ((sh-payload (subseq payload 4))
@@ -525,6 +529,20 @@ record using the context write state (TLS 1.2 style: outer type stays 22)."
             (setf (cl-ssl.handshake::handshake-state-tls13-psk hs-state) nil))
           (when (getf sh-data :pre-shared-key-selected)
             (setf (cl-ssl.handshake::handshake-state-tls13-psk-accepted hs-state) t))
+          ;; TLS 1.3 HelloRetryRequest detection: either an explicit HRR
+          ;; key_share (bare group, no key) or a full SH selecting a group
+          ;; we did NOT send a share for.
+          (when (or (getf sh-data :hrr-group)
+                    (and (getf sh-data :key-share)
+                         (not (assoc (car (getf sh-data :key-share))
+                                     (cl-ssl.handshake::handshake-state-tls13-key-share-private
+                                      hs-state)
+                                     :test #'=))))
+            (when (getf sh-data :hrr-group)
+              ;; HRR names the group to use
+              (setf (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
+                    (getf sh-data :hrr-group)))
+            (setf (cl-ssl.handshake::handshake-state-tls13-hrr hs-state) t))
           ;; TLS 1.3: store server key share
           (when (getf sh-data :key-share)
             (setf (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)
@@ -583,6 +601,36 @@ record using the context write state (TLS 1.2 style: outer type stays 22)."
     (send-handshake-record stream hs-state
                            (cl-ssl.handshake::encode-client-hello hs-state))
     (read-server-hello-for-client stream hs-state ctx)
+    ;; TLS 1.3 HelloRetryRequest: the server picked a group we did not
+    ;; offer a share for. Replace our key shares with one for that group,
+    ;; resend the ClientHello, and read the real ServerHello.
+    (when (and (= (cl-ssl.handshake::handshake-state-version hs-state) #x0304)
+               (cl-ssl.handshake::handshake-state-tls13-hrr hs-state))
+      (let* ((group (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state))
+             (curve (cond ((= group cl-ssl.handshake::+group-x25519+) :x25519)
+                          ((= group cl-ssl.handshake::+group-secp384r1+) :secp384r1)
+                          (t :secp256r1))))
+        (multiple-value-bind (priv pub)
+            (cl-ssl.crypto:ecdh-generate-key curve)
+          ;; replace ALL shares with just the requested group; also clear
+          ;; the negotiated suite so the resent CH offers the full list
+          ;; again (RFC 8446 requires CH#2 suites to include the shared one)
+          (setf (cl-ssl.handshake::handshake-state-tls13-key-share-private hs-state)
+                (list (cons group priv))
+                (cl-ssl.handshake::handshake-state-tls13-key-share-public hs-state)
+                (list (cons group pub))
+                (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
+                group
+                (cl-ssl.handshake::handshake-state-tls13-hrr hs-state)
+                t
+                (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+                nil)
+          ;; send CH#2 and read the real ServerHello
+          (send-handshake-record stream hs-state
+                                 (cl-ssl.handshake::encode-client-hello hs-state))
+          (read-server-hello-for-client stream hs-state ctx)
+          ;; CH#2 done; clear the HRR flag
+          (setf (cl-ssl.handshake::handshake-state-tls13-hrr hs-state) nil))))
     ;; TLS 1.3 has a completely different flow after ServerHello
     (if (= (cl-ssl.handshake::handshake-state-version hs-state) #x0304)
         (tls13-client-handshake ctx stream)
@@ -910,25 +958,93 @@ a message was already read ahead."
    (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state)
    (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)))
 
+(defun tls13-server-hello-is-hrr-p (hs-state)
+  "T if we are about to send a HelloRetryRequest: the selected group has
+no matching client share (server chose a group the client must now use)."
+  (not (assoc (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
+              (list (cl-ssl.handshake::handshake-state-tls13-peer-key-share
+                     hs-state))
+              :test #'=)))
+
+(defun tls13-send-hello-retry-request (stream hs-state)
+  "Send a HelloRetryRequest: a ServerHello whose key_share carries ONLY
+the selected group (RFC 8446 Section 4.1.4). Appends to transcript."
+  ;; The HRR key_share is the bare group with no key material
+  (let ((saved-pub (cl-ssl.handshake::handshake-state-tls13-key-share-public hs-state)))
+    (setf (cl-ssl.handshake::handshake-state-tls13-key-share-public hs-state)
+          (make-array 0 :element-type '(unsigned-byte 8)))
+    (let ((sh-msg (cl-ssl.handshake::encode-server-hello hs-state)))
+      (setf (cl-ssl.handshake::handshake-state-tls13-key-share-public hs-state)
+            saved-pub)
+      (send-record stream sh-msg
+                   :content-type cl-ssl.record::+content-handshake+
+                   :version #x0303)
+      (cl-ssl.handshake:append-handshake-message hs-state sh-msg)
+      (tls13-recompute-transcript hs-state))))
+
+(defun tls13-read-second-client-hello (stream hs-state ctx)
+  "After HRR, read the client's updated ClientHello (plaintext), update
+the transcript and the key-share state from it."
+  (loop
+    do (let ((record (cl-ssl.record::decode-record stream)))
+         (unless record (error "Connection closed waiting for post-HRR ClientHello"))
+         ;; skip compatibility CCS
+         (unless (= (cl-ssl.record::tls-record-content-type record)
+                    cl-ssl.record::+content-change-cipher-spec+)
+           (let ((payload (cl-ssl.record::tls-record-payload record)))
+             (unless (= (aref payload 0)
+                        cl-ssl.handshake::+handshake-client-hello+)
+               (error "Expected ClientHello after HelloRetryRequest"))
+             (cl-ssl.handshake:append-handshake-message hs-state payload)
+             (tls13-recompute-transcript hs-state)
+             (let* ((ch-body (subseq payload 4))
+                    (client-hello (cl-ssl.handshake::decode-client-hello ch-body))
+                    (ks (getf client-hello :key-shares)))
+
+               (unless ks
+                 (error "Post-HRR ClientHello lacks key_share"))
+               ;; take the share matching our selected group
+               (let ((entry (assoc (cl-ssl.handshake::handshake-state-tls13-selected-group
+                                    hs-state)
+                                   ks :test #'=)))
+                 (unless entry
+                   (error "Post-HRR ClientHello still lacks selected group"))
+                 (setf (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)
+                       (cdr entry))))
+             (return (values)))))))
+
 (defun tls13-server-handshake (ctx stream)
   "Perform server-side TLS 1.3 handshake (RFC 8446)."
   (let ((hs-state (tls-context-handshake-state ctx)))
     (setf (cl-ssl.handshake::handshake-state-tls13-is-server hs-state) t)
     ;; 1. ClientHello already read by caller; version is #x0304
+    ;; 1b. HelloRetryRequest: if the context declares a preferred group the
+    ;; client did not offer, ask for it before doing any key work.
+    (when (and (tls-context-preferred-group ctx)
+               (/= (tls-context-preferred-group ctx)
+                   (cl-ssl.handshake::handshake-state-tls13-selected-group
+                    hs-state)))
+      (setf (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
+            (tls-context-preferred-group ctx))
+      (tls13-send-hello-retry-request stream hs-state)
+      (tls13-read-second-client-hello stream hs-state ctx))
     ;; 2. Generate server ECDH key pair for the selected group,
     ;; compute shared secret with the client's share
     (let ((group (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)))
     (multiple-value-bind (priv pub)
         (cl-ssl.crypto:ecdh-generate-key
-         (if (= group cl-ssl.handshake::+group-x25519+) :x25519 :secp256r1))
+         (cond ((= group cl-ssl.handshake::+group-x25519+) :x25519)
+               ((= group cl-ssl.handshake::+group-secp384r1+) :secp384r1)
+               (t :secp256r1)))
       (setf (cl-ssl.handshake::handshake-state-tls13-key-share-private hs-state) priv)
       (setf (cl-ssl.handshake::handshake-state-tls13-key-share-public hs-state) pub)
       (setf (cl-ssl.handshake::handshake-state-shared-secret hs-state)
             (cl-ssl.crypto:ecdh-agree
              priv
              (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)
-             (if (= group cl-ssl.handshake::+group-x25519+)
-                 :x25519 :secp256r1)))))
+             (cond ((= group cl-ssl.handshake::+group-x25519+) :x25519)
+                   ((= group cl-ssl.handshake::+group-secp384r1+) :secp384r1)
+                   (t :secp256r1))))))
     ;; 3. Send ServerHello in plaintext, update transcript
     ;; (pre_shared_key extension included iff we accepted a PSK binder)
     (when (cl-ssl.handshake::handshake-state-tls13-psk hs-state)
@@ -1216,8 +1332,9 @@ ClientHello has already been sent by the caller."
     ;; 1. Compute shared secret using the private key for the group the
     ;; server selected in its key_share
     (let* ((selected (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state))
-           (curve (if (= selected cl-ssl.handshake::+group-x25519+)
-                      :x25519 :secp256r1))
+           (curve (cond ((= selected cl-ssl.handshake::+group-x25519+) :x25519)
+                        ((= selected cl-ssl.handshake::+group-secp384r1+) :secp384r1)
+                        (t :secp256r1)))
            (priv-entry (assoc selected
                               (cl-ssl.handshake::handshake-state-tls13-key-share-private
                                hs-state)

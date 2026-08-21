@@ -16,6 +16,7 @@
   hostname          ; server hostname for verification
   session-cache     ; session cache for resumption
   pending-psk       ; plist for next client handshake resumption offer
+  preferred-group   ; force this key exchange group (triggers HRR)
   handshake-state   ; current handshake state
   read-state        ; current read cipher state
   write-state       ; current write cipher state

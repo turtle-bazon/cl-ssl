@@ -114,6 +114,7 @@
            #:tls13-resumption-offered-p
            #:tls13-resumption-accepted-p
            #:tls-context-session-cache
+           #:tls-context-preferred-group
            #:tls-handshake
            #:tls-encrypt
            #:tls-decrypt

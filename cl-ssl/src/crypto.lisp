@@ -1107,12 +1107,15 @@ For TLS 1.0/1.1, Hash is MD5; for TLS 1.2, Hash depends on cipher suite."
 
 (defun ecdh-generate-key (curve)
   "Generate ECDH key pair. Returns (values private-key-scalar public-key-bytes).
-Supported curves: :secp256r1 (65-byte uncompressed point) and
-:x25519 (32-byte RFC 7748 public key)."
+Supported curves: :secp256r1 (65-byte uncompressed point), :secp384r1
+(97-byte uncompressed point), and :x25519 (32-byte RFC 7748 public key)."
   (ecase curve
-    (:secp256r1
-     (let* ((x (ironclad:random-data 32))
-            (pub (ironclad:secp256r1-public-key x)))
+    ((:secp256r1 :secp384r1)
+     (let* ((size (if (eq curve :secp384r1) 48 32))
+            (x (ironclad:random-data size))
+            (pub (if (eq curve :secp384r1)
+                     (ironclad:secp384r1-public-key x)
+                     (ironclad:secp256r1-public-key x))))
        (values x pub)))
     (:x25519
      ;; Generate a random scalar and clamp it per RFC 7748 Section 5:
@@ -1129,23 +1132,24 @@ Supported curves: :secp256r1 (65-byte uncompressed point) and
 
 (defun ecdh-agree (private-key-x peer-public-key-bytes &optional (curve :secp256r1))
   "Compute ECDH shared secret. PRIVATE-KEY-X is our raw private scalar.
-PEER-PUBLIC-KEY-BYTES is the peer's encoded public key (65-byte uncompressed
-point for :secp256r1, 32 bytes for :x25519).
-Returns the 32-byte shared secret used as TLS key material."
+PEER-PUBLIC-KEY-BYTES is the peer's encoded public key (uncompressed point
+for NIST curves, 32 bytes for :x25519).
+Returns the shared secret used as TLS key material (X coordinate for
+NIST curves, raw DH output for :x25519)."
   (ecase curve
-    (:secp256r1
+    ((:secp256r1 :secp384r1)
      (let* ((s (ironclad:ec-decode-scalar curve private-key-x))
             (p (ironclad:ec-decode-point curve peer-public-key-bytes))
             (shared (ironclad:ec-scalar-mult p s)))
        ;; Encode to affine uncompressed form (0x04 || X || Y) and return X.
        ;; ec-scalar-mult yields projective coordinates; encode-point normalizes.
-       (let ((enc (ironclad:ec-encode-point shared)))
-         (subseq enc 1 33))))
+       (let* ((enc (ironclad:ec-encode-point shared))
+              (coord-len (/ (1- (length enc)) 2)))
+         (subseq enc 1 (1+ coord-len)))))
     (:x25519
      (let* ((ka (ironclad:make-private-key :curve25519 :x private-key-x))
             (pb (ironclad:make-public-key :curve25519 :y peer-public-key-bytes)))
        (ironclad:diffie-hellman ka pb)))))
-
 ;;; ECDSA signing (for ServerKeyExchange, RFC 5246 Section 4.7)
 
 (defun sign-ecdsa (private-key-x data &optional (curve :secp256r1))

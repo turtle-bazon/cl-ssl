@@ -506,3 +506,69 @@ Returns the client body result; signals if either side failed."
 (defun run-client-auth-tests (check)
   (funcall check "TLS 1.3 mutual auth: client cert requested, presented, verified"
            (lambda () (e2e-mutual-tls))))
+
+
+(defun e2e-hrr-secp384r1 ()
+  "Server forces secp384r1 which the client did not offer a share for,
+triggering HelloRetryRequest; handshake then completes on P-384."
+  ;; e2e-run doesn't expose preferred-group, so drive it manually
+  (let ((listen-socket (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp))
+        (server-error nil)
+        (done (bordeaux-threads:make-semaphore)))
+    (unwind-protect
+         (progn
+           (sb-bsd-sockets:socket-bind listen-socket
+                                       (sb-bsd-sockets:make-inet-address "127.0.0.1") 0)
+           (sb-bsd-sockets:socket-listen listen-socket 1)
+           (let ((port (nth-value 1 (sb-bsd-sockets:socket-name listen-socket))))
+             (bordeaux-threads:make-thread
+              (lambda ()
+                (format t "[S-THREAD] started~%")
+                (force-output)
+                (unwind-protect
+                     (handler-case
+                         (let* ((conn (sb-bsd-sockets:socket-accept listen-socket))
+                                (stream (sb-bsd-sockets:socket-make-stream
+                                         conn :input t :output t :buffering :none
+                                         :element-type '(unsigned-byte 8)))
+                                (sctx (make-server-context)))
+                           (setf (cl-ssl:tls-context-protocols sctx) '(:tls-1.3))
+                           (setf (cl-ssl::tls-context-preferred-group sctx)
+                                 cl-ssl.handshake::+group-secp384r1+)
+                           (cl-ssl:tls-handshake sctx stream :server)
+                           (let* ((r (cl-ssl.record::decode-record stream))
+                                  (plain (cl-ssl:tls-decrypt sctx r)))
+                             (unless (equalp plain (utf8 "hrr ping"))
+                               (error "bad hrr ping"))
+                             (cl-ssl:tls-encrypt sctx (utf8 "hrr pong"))))
+                       (error (err)
+                         (setf server-error err)
+                         (format t "[HRR-S-ERR] ~A~%" err)
+                         (sb-debug:print-backtrace :count 6)
+                         (force-output)))
+                  (ignore-errors (sb-bsd-sockets:socket-close listen-socket))
+                  (bordeaux-threads:signal-semaphore done))))
+             (let* ((sock (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+               (sb-bsd-sockets:socket-connect sock
+                                              (sb-bsd-sockets:make-inet-address "127.0.0.1") port)
+               (let ((stream (sb-bsd-sockets:socket-make-stream
+                              sock :input t :output t :buffering :none
+                              :element-type '(unsigned-byte 8))))
+                 (let ((cctx (make-client-context :hostname "localhost")))
+                   (setf (cl-ssl:tls-context-protocols cctx) '(:tls-1.3))
+                   (cl-ssl:tls-handshake cctx stream :client)
+                   (let ((group (cl-ssl.handshake::handshake-state-tls13-selected-group
+                                 (cl-ssl:tls-context-handshake-state cctx))))
+                     (unless (= group cl-ssl.handshake::+group-secp384r1+)
+                       (error "Expected secp384r1 after HRR, got ~A" group))
+                     (cl-ssl:tls-encrypt cctx (utf8 "hrr ping"))
+                     (let ((r (cl-ssl.record::decode-record stream)))
+                       (equalp (cl-ssl:tls-decrypt cctx r) (utf8 "hrr pong"))))))))
+           (bordeaux-threads:wait-on-semaphore done)
+           (when server-error (error "HRR server: ~A" server-error))
+           t)
+      (ignore-errors (sb-bsd-sockets:socket-close listen-socket))))
+
+)(defun run-hrr-tests (check)
+  (funcall check "TLS 1.3 HelloRetryRequest to secp384r1 completes handshake"
+           (lambda () (e2e-hrr-secp384r1))))

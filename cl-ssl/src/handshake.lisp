@@ -131,6 +131,7 @@
   tls13-client-cert-received    ; T when peer's Certificate was processed
   client-key-pub                ; peer client certificate public key
   tls13-pending-message         ; cons (msg-type . payload) read ahead
+  tls13-hrr                     ; T when ServerHello was a HelloRetryRequest
   tls13-finished-received       ; T if Finished from peer received
   tls13-server-finished-verify  ; expected server Finished verify data
   tls13-client-finished-verify) ; expected client Finished verify data
@@ -268,9 +269,10 @@ are carried in the supported_versions extension along with key_share."
                              #xC0 #x13 #xC0 #x14))))
          (compression #(#x00))
          ;; TLS 1.3 compatibility mode requires a non-empty legacy_session_id
-         (session-id (if tls13-p
-                         (cl-ssl.crypto:generate-random-bytes 32)
-                         #()))
+         (session-id (or (handshake-state-session-id state)
+                         (if tls13-p
+                             (cl-ssl.crypto:generate-random-bytes 32)
+                             #())))
          (extensions nil)
          (ext-len 0))
     (setf (handshake-state-session-id state) session-id)
@@ -294,29 +296,36 @@ are carried in the supported_versions extension along with key_share."
       ;; key_share: offer shares for both supported groups.
       ;; The x25519 share is our preference; remember both private keys so we
       ;; can complete whichever group the server picks.
-      (let* ((x25519-priv nil) (x25519-pub nil)
-             (p256-priv nil) (p256-pub nil))
-        (multiple-value-bind (priv pub)
-            (cl-ssl.crypto:ecdh-generate-key :x25519)
-          (setf x25519-priv priv x25519-pub pub))
-        (multiple-value-bind (priv pub)
-            (cl-ssl.crypto:ecdh-generate-key :secp256r1)
-          (setf p256-priv priv p256-pub pub))
-        (setf (handshake-state-tls13-key-share-private state)
-              (list (cons +group-x25519+ x25519-priv)
-                    (cons +group-secp256r1+ p256-priv)))
-        (setf (handshake-state-tls13-key-share-public state)
-              (list (cons +group-x25519+ x25519-pub)
-                    (cons +group-secp256r1+ p256-pub)))
+      ;; key_share: offer shares for x25519 + secp256r1. After an HRR,
+      ;; reuse the single replacement share already stored (generating
+      ;; fresh keys here would drop the requested group).
+      (let ((hrr-pending (handshake-state-tls13-hrr state)))
+        (unless hrr-pending
+          (let* ((x25519-priv nil) (x25519-pub nil)
+                 (p256-priv nil) (p256-pub nil))
+            (multiple-value-bind (priv pub)
+                (cl-ssl.crypto:ecdh-generate-key :x25519)
+              (setf x25519-priv priv x25519-pub pub))
+            (multiple-value-bind (priv pub)
+                (cl-ssl.crypto:ecdh-generate-key :secp256r1)
+              (setf p256-priv priv p256-pub pub))
+            (setf (handshake-state-tls13-key-share-private state)
+                  (list (cons +group-x25519+ x25519-priv)
+                        (cons +group-secp256r1+ p256-priv)))
+            (setf (handshake-state-tls13-key-share-public state)
+                  (list (cons +group-x25519+ x25519-pub)
+                        (cons +group-secp256r1+ p256-pub)))))
+        ;; build the extension from the current public alist (post-HRR it
+        ;; holds just the requested group's share)
         (let ((ks-ext (encode-key-share-extension
-                       (list (cons +group-x25519+ x25519-pub)
-                             (cons +group-secp256r1+ p256-pub)))))
+                       (handshake-state-tls13-key-share-public state))))
           (push ks-ext extensions)
           (incf ext-len (length ks-ext))))
       ;; supported_groups (required when key_share present):
-      ;; prefer x25519, fall back to secp256r1
+      ;; prefer x25519, then secp256r1, then secp384r1. Shares are sent
+      ;; only for the first two; a server choosing secp384r1 triggers HRR.
       (let ((sg-ext (encode-supported-groups-extension
-                     (list +group-x25519+ +group-secp256r1+))))
+                     (list +group-x25519+ +group-secp256r1+ +group-secp384r1+))))
         (push sg-ext extensions)
         (incf ext-len (length sg-ext)))
       ;; signature_algorithms
@@ -328,9 +337,6 @@ are carried in the supported_versions extension along with key_share."
       ;; PSK resumption offer: psk_key_exchange_modes now, pre_shared_key
       ;; appended AFTER the payload is built (it must be the LAST extension
       ;; and its binders depend on the transcript of the partial CH).
-      (format t "[CH-DBG] tls13-p=~A psk=~A~%" tls13-p
-              (if (handshake-state-tls13-psk state) t nil))
-      (force-output)
       (when (handshake-state-tls13-psk state)
         (let ((modes-ext (encode-psk-key-exchange-modes-extension '(#x01))))
           (push modes-ext extensions)
@@ -935,28 +941,41 @@ HOSTNAME is a string like \"example.com\"."
                    ;; key_share: ServerHello carries one entry directly;
                    ;; ClientHello wraps entries in a u16-length vector
                    ((= ext-type +ext-key-share+)
-                    (let ((entries nil)
-                          (entry-end (+ pos ext-len)))
-                      ;; Detect ClientHello form: outer u16 length equals rest
-                      (when (= (+ pos 2 ext-len) (+ pos ext-len))
-                        nil) ; no-op, structure check below
-                      (let* ((maybe-outer-len (logior (ash (aref payload pos) 8)
-                                                      (aref payload (1+ pos))))
-                             (ch-style-p (= maybe-outer-len (- ext-len 2))))
-                        (when ch-style-p
+                    ;; ServerHello form: one entry directly; in an HRR it is
+                    ;; ONLY the 2-byte selected group (no key exchange).
+                    ;; ClientHello form: u16-length vector of entries.
+                    (if (= ext-len 2)
+                        (progn
+                          (setf (getf result :hrr-group)
+                                (logior (ash (aref payload pos) 8)
+                                        (aref payload (1+ pos))))
                           (incf pos 2))
-                        (loop while (< pos entry-end)
-                              do (let ((group (logior (ash (aref payload pos) 8)
-                                                      (aref payload (1+ pos))))
-                                       (ke-len (logior (ash (aref payload (+ pos 2)) 8)
-                                                       (aref payload (+ pos 3)))))
-                                   (incf pos 4)
-                                   (let ((key-exchange (make-array ke-len :element-type '(unsigned-byte 8))))
-                                     (replace key-exchange payload :start1 0 :start2 pos :end2 (+ pos ke-len))
-                                     (incf pos ke-len)
-                                     (push (cons group key-exchange) entries)))))
-                      (setf (getf result :key-share) (nreverse entries))))
-                   ;; signature_algorithms
+                        (let* ((ch-style-p
+                                (= (logior (ash (aref payload pos) 8)
+                                           (aref payload (1+ pos)))
+                                   (- ext-len 2)))
+                               (entries nil)
+                               ;; ClientHello form wraps entries in a u16
+                               ;; outer length; skip it before parsing.
+                               (entry-end (+ pos ext-len
+                                             (if ch-style-p -2 0))))
+                          (when ch-style-p
+                            (incf pos 2))
+                          (loop while (< pos entry-end)
+                                do (let ((group (logior (ash (aref payload pos) 8)
+                                                        (aref payload (1+ pos))))
+                                         (ke-len (logior (ash (aref payload (+ pos 2)) 8)
+                                                         (aref payload (+ pos 3)))))
+                                     (incf pos 4)
+                                     (let ((key-exchange
+                                            (make-array ke-len
+                                                        :element-type '(unsigned-byte 8))))
+                                       (replace key-exchange payload
+                                                :start1 0 :start2 pos :end2 (+ pos ke-len))
+                                       (incf pos ke-len)
+                                       (push (cons group key-exchange) entries))))
+                          (setf (getf result :key-share) (nreverse entries)))))
+                    ;; signature_algorithms
                    ((= ext-type +ext-signature-algorithms+)
                     (let ((list-len (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
                       (incf pos 2)
@@ -1056,6 +1075,7 @@ HOSTNAME is a string like \"example.com\"."
                     :supported-version (or (getf exts :supported-version)
                                            (first (getf exts :supported-versions)))
                     :key-share (first (getf exts :key-share))
+                    :hrr-group (getf exts :hrr-group)
                     :pre-shared-key-selected (getf exts :pre-shared-key-selected)))))))))
 
 (defun parse-client-hello-extensions (payload pos)
