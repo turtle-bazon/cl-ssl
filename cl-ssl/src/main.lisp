@@ -1833,7 +1833,10 @@ the plaintext. Returns NIL on clean close or alert."
       (cond
         ;; Application data: decrypt and return
         ((= ct cl-ssl.record::+content-application-data+)
-         (tls-decrypt ctx record))
+         (let ((plain (tls-decrypt ctx record)))
+           (unless plain
+             (error "TLS record decryption failed"))
+           plain))
         ;; Alert: report and return NIL
         ((= ct cl-ssl.record::+content-alert+)
          (let ((payload (cl-ssl.record::tls-record-payload record)))
