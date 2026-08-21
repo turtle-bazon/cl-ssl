@@ -269,18 +269,32 @@ are carried in the supported_versions extension along with key_share."
                      (list +tls-version-1-3+ +tls-version-1-2+))))
         (push sv-ext extensions)
         (incf ext-len (length sv-ext)))
-      ;; key_share: generate ECDH P-256 key pair
-      (multiple-value-bind (private-key-x public-key-bytes)
-          (cl-ssl.crypto:ecdh-generate-key :secp256r1)
-        (setf (handshake-state-tls13-key-share-private state) private-key-x)
-        (setf (handshake-state-tls13-key-share-public state) public-key-bytes)
+      ;; key_share: offer shares for both supported groups.
+      ;; The x25519 share is our preference; remember both private keys so we
+      ;; can complete whichever group the server picks.
+      (let* ((x25519-priv nil) (x25519-pub nil)
+             (p256-priv nil) (p256-pub nil))
+        (multiple-value-bind (priv pub)
+            (cl-ssl.crypto:ecdh-generate-key :x25519)
+          (setf x25519-priv priv x25519-pub pub))
+        (multiple-value-bind (priv pub)
+            (cl-ssl.crypto:ecdh-generate-key :secp256r1)
+          (setf p256-priv priv p256-pub pub))
+        (setf (handshake-state-tls13-key-share-private state)
+              (list (cons +group-x25519+ x25519-priv)
+                    (cons +group-secp256r1+ p256-priv)))
+        (setf (handshake-state-tls13-key-share-public state)
+              (list (cons +group-x25519+ x25519-pub)
+                    (cons +group-secp256r1+ p256-pub)))
         (let ((ks-ext (encode-key-share-extension
-                       (list (cons +group-secp256r1+ public-key-bytes)))))
+                       (list (cons +group-x25519+ x25519-pub)
+                             (cons +group-secp256r1+ p256-pub)))))
           (push ks-ext extensions)
           (incf ext-len (length ks-ext))))
-      ;; supported_groups (required when key_share present)
+      ;; supported_groups (required when key_share present):
+      ;; prefer x25519, fall back to secp256r1
       (let ((sg-ext (encode-supported-groups-extension
-                     (list +group-secp256r1+))))
+                     (list +group-x25519+ +group-secp256r1+))))
         (push sg-ext extensions)
         (incf ext-len (length sg-ext)))
       ;; signature_algorithms
@@ -309,7 +323,7 @@ extensions carry the negotiated version and server key exchange."
          (extensions-bytes (encode-server-hello-extensions
                             (handshake-state-negotiated-alpn state)
                             (when tls13-p
-                              ;; group stored on state along with our public key share
+                              ;; selected group + our public share for it
                               (cons (or (handshake-state-tls13-selected-group state)
                                         +group-secp256r1+)
                                     (handshake-state-tls13-key-share-public state)))))

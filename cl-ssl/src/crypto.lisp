@@ -909,22 +909,45 @@ For TLS 1.0/1.1, Hash is MD5; for TLS 1.2, Hash depends on cipher suite."
 ;;; ECDH operations
 
 (defun ecdh-generate-key (curve)
-  "Generate ECDH key pair. Returns (values private-key-x public-key-bytes)."
-  (let* ((x (ironclad:random-data 32))
-         (pub (ironclad:secp256r1-public-key x)))
-    (values x pub)))
+  "Generate ECDH key pair. Returns (values private-key-scalar public-key-bytes).
+Supported curves: :secp256r1 (65-byte uncompressed point) and
+:x25519 (32-byte RFC 7748 public key)."
+  (ecase curve
+    (:secp256r1
+     (let* ((x (ironclad:random-data 32))
+            (pub (ironclad:secp256r1-public-key x)))
+       (values x pub)))
+    (:x25519
+     ;; Generate a random scalar and clamp it per RFC 7748 Section 5:
+     ;; octet[0] &= 248, octet[31] &= 127, octet[31] |= 64.
+     ;; Clamping ourselves is required because ironclad's
+     ;; curve25519-public-key does not clamp, while its X25519
+     ;; Diffie-Hellman does -- publishing a public key derived from an
+     ;; unclamped scalar would yield a different shared secret on the peer.
+     (let* ((priv (ironclad:random-data 32)))
+       (setf (aref priv 0) (logand (aref priv 0) #xF8))
+       (setf (aref priv 31) (logior (logand (aref priv 31) #x7F) #x40))
+       (let ((pub (ironclad:curve25519-public-key priv)))
+         (values priv pub))))))
 
 (defun ecdh-agree (private-key-x peer-public-key-bytes &optional (curve :secp256r1))
-  "Compute ECDH shared secret. PRIVATE-KEY-X is raw scalar bytes.
-PEER-PUBLIC-KEY-BYTES is a 65-byte uncompressed point.
-Returns the 32-byte X coordinate of the shared point (the TLS shared secret)."
-  (let* ((s (ironclad:ec-decode-scalar curve private-key-x))
-         (p (ironclad:ec-decode-point curve peer-public-key-bytes))
-         (shared (ironclad:ec-scalar-mult p s)))
-    ;; Encode to affine uncompressed form (0x04 || X || Y) and return X.
-    ;; ec-scalar-mult yields projective coordinates; encode-point normalizes.
-    (let ((enc (ironclad:ec-encode-point shared)))
-      (subseq enc 1 33))))
+  "Compute ECDH shared secret. PRIVATE-KEY-X is our raw private scalar.
+PEER-PUBLIC-KEY-BYTES is the peer's encoded public key (65-byte uncompressed
+point for :secp256r1, 32 bytes for :x25519).
+Returns the 32-byte shared secret used as TLS key material."
+  (ecase curve
+    (:secp256r1
+     (let* ((s (ironclad:ec-decode-scalar curve private-key-x))
+            (p (ironclad:ec-decode-point curve peer-public-key-bytes))
+            (shared (ironclad:ec-scalar-mult p s)))
+       ;; Encode to affine uncompressed form (0x04 || X || Y) and return X.
+       ;; ec-scalar-mult yields projective coordinates; encode-point normalizes.
+       (let ((enc (ironclad:ec-encode-point shared)))
+         (subseq enc 1 33))))
+    (:x25519
+     (let* ((ka (ironclad:make-private-key :curve25519 :x private-key-x))
+            (pb (ironclad:make-public-key :curve25519 :y peer-public-key-bytes)))
+       (ironclad:diffie-hellman ka pb)))))
 
 ;;; ECDSA signing (for ServerKeyExchange, RFC 5246 Section 4.7)
 

@@ -368,12 +368,15 @@ record using the context write state (TLS 1.2 style: outer type stays 22)."
           ;; Echo client's legacy_session_id (RFC 8446 requires it)
           (setf (cl-ssl.handshake::handshake-state-session-id hs-state)
                 (getf client-hello :session-id))
-          ;; TLS 1.3: store client key share matching a group we support
+          ;; TLS 1.3: store client key share for the highest-preference
+          ;; group we have in common (x25519 preferred over secp256r1)
           (when (= negotiated-version #x0304)
             (let ((shares (or (getf client-hello :key-shares)
-                              (list (getf client-hello :key-share))))
-                  (our-group cl-ssl.handshake::+group-secp256r1+))
-              (let ((ks (assoc our-group shares :test #'=)))
+                              (list (getf client-hello :key-share)))))
+              (let ((ks (loop for group in (list cl-ssl.handshake::+group-x25519+
+                                                 cl-ssl.handshake::+group-secp256r1+)
+                              when (assoc group shares :test #'=)
+                                return it)))
                 (unless ks
                   (error "No mutually supported key exchange group"))
                 (setf (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)
@@ -757,16 +760,20 @@ Returns the message payload (without header)."
   (let ((hs-state (tls-context-handshake-state ctx)))
     (setf (cl-ssl.handshake::handshake-state-tls13-is-server hs-state) t)
     ;; 1. ClientHello already read by caller; version is #x0304
-    ;; 2. Generate server ECDH key pair, compute shared secret
+    ;; 2. Generate server ECDH key pair for the selected group,
+    ;; compute shared secret with the client's share
+    (let ((group (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)))
     (multiple-value-bind (priv pub)
-        (cl-ssl.crypto:ecdh-generate-key :secp256r1)
+        (cl-ssl.crypto:ecdh-generate-key
+         (if (= group cl-ssl.handshake::+group-x25519+) :x25519 :secp256r1))
       (setf (cl-ssl.handshake::handshake-state-tls13-key-share-private hs-state) priv)
       (setf (cl-ssl.handshake::handshake-state-tls13-key-share-public hs-state) pub)
       (setf (cl-ssl.handshake::handshake-state-shared-secret hs-state)
             (cl-ssl.crypto:ecdh-agree
              priv
              (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)
-             :secp256r1)))
+             (if (= group cl-ssl.handshake::+group-x25519+)
+                 :x25519 :secp256r1)))))
     ;; 3. Send ServerHello in plaintext, update transcript
     (let ((sh-msg (cl-ssl.handshake::encode-server-hello hs-state)))
       (send-record stream sh-msg :content-type cl-ssl.record::+content-handshake+
@@ -886,12 +893,22 @@ ClientHello has already been sent by the caller."
           (tls13-suite-hash-type (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
     ;; Transcript covers ClientHello..ServerHello (appended by earlier steps)
     (tls13-recompute-transcript hs-state)
-    ;; 1. Compute shared secret with server key share from ServerHello
-    (setf (cl-ssl.handshake::handshake-state-shared-secret hs-state)
-          (cl-ssl.crypto:ecdh-agree
-           (cl-ssl.handshake::handshake-state-tls13-key-share-private hs-state)
-           (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)
-           :secp256r1))
+    ;; 1. Compute shared secret using the private key for the group the
+    ;; server selected in its key_share
+    (let* ((selected (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state))
+           (curve (if (= selected cl-ssl.handshake::+group-x25519+)
+                      :x25519 :secp256r1))
+           (priv-entry (assoc selected
+                              (cl-ssl.handshake::handshake-state-tls13-key-share-private
+                               hs-state)
+                              :test #'=)))
+      (unless priv-entry
+        (error "Server selected group ~A for which we sent no share" selected))
+      (setf (cl-ssl.handshake::handshake-state-shared-secret hs-state)
+            (cl-ssl.crypto:ecdh-agree
+             (cdr priv-entry)
+             (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)
+             curve)))
     ;; 2. Derive handshake traffic keys (transcript is CH..SH)
     (tls13-derive-handshake-keys hs-state)
     ;; 3. EncryptedExtensions (may carry ALPN selection)
