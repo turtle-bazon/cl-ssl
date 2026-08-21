@@ -1811,3 +1811,37 @@ Returns :requested if we should also send our own KeyUpdate, or :not-sent."
 Returns plist with :master-secret, :cipher-suite, :version or NIL."
   (let ((cache (tls-context-session-cache ctx)))
     (when cache (gethash session-id-hex cache))))
+
+
+;;; Stream-level application data API.
+;;; These work on any binary stream; the TLS context provides encryption.
+
+(defun tls-send-application-data (ctx data)
+  "Encrypt and send DATA over the TLS connection in CTX."
+  (tls-encrypt ctx data))
+
+(defun tls-receive-application-data (ctx &optional (max-size 16384))
+  "Read one TLS record from the connection, decrypt it, and return
+the plaintext. Returns NIL on clean close or alert."
+  (let* ((hs-state (tls-context-handshake-state ctx))
+         (version (if hs-state
+                      (cl-ssl.handshake::handshake-state-version hs-state)
+                      #x0303))
+         (record (cl-ssl.record::decode-record (tls-context-stream ctx))))
+    (unless record (return-from tls-receive-application-data nil))
+    (let ((ct (cl-ssl.record::tls-record-content-type record)))
+      (cond
+        ;; Application data: decrypt and return
+        ((= ct cl-ssl.record::+content-application-data+)
+         (tls-decrypt ctx record))
+        ;; Alert: report and return NIL
+        ((= ct cl-ssl.record::+content-alert+)
+         (let ((payload (cl-ssl.record::tls-record-payload record)))
+           (when (and payload (>= (length payload) 2))
+             (error "TLS alert: level=~A description=~A"
+                    (aref payload 0) (aref payload 1)))))
+        ;; Handshake during data phase (e.g., KeyUpdate, NST): skip and recurse
+        ((= ct cl-ssl.record::+content-handshake+)
+         (tls-receive-application-data ctx max-size))
+        ;; Unknown: skip
+        (t nil)))))
