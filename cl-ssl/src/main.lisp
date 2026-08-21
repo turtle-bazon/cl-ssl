@@ -673,6 +673,10 @@ Skips compatibility ChangeCipherSpec records (sent by OpenSSL around HRR)."
 
 ;;; TLS 1.3 handshake (RFC 8446)
 
+(defparameter +tls13-debug-transcript-path+ nil
+  "When non-nil (a pathname string), the raw handshake transcript bytes
+are dumped to this path after each recompute. For debugging only.")
+
 (defun tls13-cipher-suite-p (suite)
   "Check if cipher suite is a TLS 1.3 suite."
   (member suite (list cl-ssl.handshake::+tls13-aes-128-gcm-sha256+
@@ -703,7 +707,16 @@ ChaCha20-Poly1305 always uses 32-byte keys regardless of hash."
       (ecase hash-type (:sha256 16) (:sha384 32))))
 
 (defun tls13-recompute-transcript (hs-state)
-  "Recompute transcript hash over all accumulated handshake messages."
+  "Recompute transcript hash over all accumulated handshake messages.
+When +tls13-debug-transcript-path+ is non-nil, dumps the raw transcript
+bytes to that path after each recompute (useful for Wireshark-style
+comparison with other implementations)."
+  (when (and (boundp '+tls13-debug-transcript-path+)
+             +tls13-debug-transcript-path+)
+    (with-open-file (f +tls13-debug-transcript-path+
+                       :element-type '(unsigned-byte 8)
+                       :direction :output :if-exists :supersede)
+      (write-sequence (cl-ssl.handshake::handshake-state-handshake-messages hs-state) f)))
   (let ((hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)))
     (setf (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state)
           (ecase hash-type
@@ -1313,15 +1326,25 @@ handshake message carrying a ticket."
 (defun bytes->hex-string (bytes)
   (format nil "~{~2,'0X~}" (coerce bytes 'list)))
 
+(defun tls13-session-entry-valid-p (entry &optional (now (get-universal-time)))
+  "T if a session cache ENTRY has not expired."
+  (and entry
+       (let ((lifetime (getf entry :lifetime)))
+         (or (null lifetime) (zerop lifetime)
+             (let ((issued (getf entry :issue-time)))
+               (or (null issued)
+                   (< (- now issued) lifetime)))))))
+
 (defun tls13-set-resumption-ticket (ctx ticket-hex)
   "Arrange for the next client handshake on CTX to offer TLS 1.3 PSK
 resumption using TICKET-HEX (a ticket previously received via
 tls13-recv-new-session-ticket and stored in CTX's session cache).
-Returns CTX. Signals an error if no such ticket is cached."
+Expired tickets are treated as absent.
+Returns CTX. Signals an error if no valid such ticket is cached."
   (let* ((cache (tls-context-session-cache ctx))
          (entry (and cache (gethash ticket-hex cache))))
-    (unless entry
-      (error "No cached session for ticket ~A" ticket-hex))
+    (unless (tls13-session-entry-valid-p entry)
+      (error "No valid cached session for ticket ~A" ticket-hex))
     (setf (tls-context-pending-psk ctx)
           (list :psk (getf entry :psk)
                 :ticket-hex ticket-hex

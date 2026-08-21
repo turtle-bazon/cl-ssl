@@ -176,21 +176,7 @@ binary DER input never trips the UTF-8 decoder."
         (list :algorithm algorithm
               :key-bytes public-key)))))
 
-(defun get-signature-bytes (certificate)
-  "Get signature bytes from certificate (after TBS, algorithm, before end)."
-  ;; Re-parse the raw DER to find signature
-  ;; The signature is the third element in the top-level SEQUENCE
-  (let* ((tbs-length (+ 2  ;; SEQUENCE tag + length
-                        (length (x509-certificate-raw-tbs certificate))))
-         (sig-alg-start tbs-length)
-         (sig-alg (cl-ssl.asn1:parse-asn1 
-                   (x509-certificate-raw-tbs certificate) 0))
-         ;; Actually need to re-parse from original DER
-         ;; For now, return the raw-tbs for verification
-         )
-    ;; The signature is in the original DER after TBS and algorithm
-    ;; We need to store the full DER in the certificate
-    nil))
+
 
 (defun algorithm-name (alg-oid)
   "Get algorithm name from OID."
@@ -716,7 +702,10 @@ Returns T on success, signals error on failure."
   "Verify hostname against certificate. Returns T if valid."
   (verify-hostname cert hostname))
 
-(defun x509-certificate-hostname-verified-p (cert)
-  "Check if certificate has any SAN or CN (placeholder for hostname check)."
-  (or (parse-subject-alt-names cert)
-      (extract-cn (x509-certificate-subject cert))))
+(defun x509-certificate-hostname-verified-p (cert &optional hostname)
+  "Verify HOSTNAME against certificate SANs and CN.
+Without HOSTNAME, returns T if the certificate has any identity (SAN or CN)."
+  (if hostname
+      (verify-hostname cert hostname)
+      (or (parse-subject-alt-names cert)
+          (extract-cn (x509-certificate-subject cert)))))

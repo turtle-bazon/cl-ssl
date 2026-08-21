@@ -111,6 +111,7 @@
            #:tls13-send-new-session-ticket
            #:tls13-recv-new-session-ticket
            #:tls13-set-resumption-ticket
+           #:tls13-session-entry-valid-p
            #:tls13-resumption-offered-p
            #:tls13-resumption-accepted-p
            #:tls-context-session-cache
