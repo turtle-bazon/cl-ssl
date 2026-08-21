@@ -108,6 +108,8 @@
     (run-e2e-tests check)
     (format t "~%--- Session Ticket Tests ---~%")
     (run-nst-tests check)
+    (format t "~%--- Resumption Tests ---~%")
+    (run-resumption-tests check)
     (format t "~%--- Cross-version Tests ---~%")
     (run-cross-version-tests check)
     (multiple-value-bind (passed failed) (funcall get-results)

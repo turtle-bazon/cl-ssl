@@ -612,6 +612,24 @@ TRANSCRIPT-HASH is Transcript-Hash of all handshake messages so far."
       (:sha256 (hmac-sha256 finished-key transcript-hash))
       (:sha384 (hmac-sha384 finished-key transcript-hash)))))
 
+;;; TLS 1.3 resumption PSK (RFC 8446 Sections 4.6.1, 7.1)
+;;; resumption_master_secret = Derive-Secret(master, "res master",
+;;;                                          ClientHello...server Finished)
+;;; PSK = HKDF-Expand-Label(resumption_master_secret, "resumption",
+;;;                         ticket_nonce, Hash.length)
+
+(defun tls13-resumption-master-secret (master-secret transcript-hash
+                                       &optional (hash-type :sha256))
+  "Derive-Secret(master_secret, \"res master\", transcript-hash)."
+  (tls13-derive-secret master-secret "res master" transcript-hash hash-type))
+
+(defun tls13-resumption-psk (resumption-master-secret ticket-nonce
+                             &optional (hash-type :sha256))
+  "HKDF-Expand-Label(rms, \"resumption\", ticket_nonce, Hash.length)."
+  (let ((hash-len (ecase hash-type (:sha256 32) (:sha384 48))))
+    (tls13-expand-secret resumption-master-secret "resumption"
+                         ticket-nonce hash-type hash-len)))
+
 ;;; TLS 1.3 CertificateVerify (RFC 8446 Section 4.4.3)
 ;;; Content to sign:
 ;;;   0x20 repeated 64 times || context_string || 0x00 || Transcript-Hash(context)

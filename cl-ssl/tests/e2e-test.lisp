@@ -32,6 +32,9 @@
 (defun utf8 (string)
   (flexi-streams:string-to-octets string :external-format :utf-8))
 
+(defun bytes->hex-string (bytes)
+  (format nil "~{~2,'0X~}" (coerce bytes 'list)))
+
 ;;; In-memory blocking duplex stream pair (SBCL gray streams)
 
 (defclass mem-input-stream (sb-gray:fundamental-binary-input-stream)
@@ -344,3 +347,75 @@ Returns the client body result; signals if either side failed."
 (defun run-nst-tests (check)
   (funcall check "TLS 1.3 NewSessionTicket exchange and storage"
            (lambda () (e2e-session-ticket-exchange))))
+
+
+(defun e2e-psk-resumption ()
+  "Full handshake + NST, then a second connection resuming via PSK."
+  (let ((client-ctx (make-client-context :hostname "localhost"))
+        (server-ctx (make-server-context))
+        (ticket-hex nil))
+    ;; --- Connection 1: full handshake, exchange NST ---
+    (multiple-value-bind (cs ss) (make-mem-stream-pair)
+      (let ((server-error nil)
+            (done (bordeaux-threads:make-semaphore)))
+        (bordeaux-threads:make-thread
+         (lambda ()
+           (unwind-protect
+                (handler-case
+                    (progn
+                      (cl-ssl:tls-handshake server-ctx ss :server)
+                      ;; read ping
+                      (let ((r (cl-ssl.record::decode-record ss)))
+                        (cl-ssl:tls-decrypt server-ctx r))
+                      ;; send session ticket under app keys
+                      (cl-ssl:tls13-send-new-session-ticket server-ctx))
+                  (error (e) (setf server-error e) (format t "[S1-ERR] ~A~%" e)))
+             (ignore-errors (close ss))
+             (bordeaux-threads:signal-semaphore done))))
+        (cl-ssl:tls-handshake client-ctx cs :client)
+        (cl-ssl:tls-encrypt client-ctx (utf8 "ping"))
+        (setf ticket-hex
+              (bytes->hex-string
+               (handler-case (cl-ssl:tls13-recv-new-session-ticket client-ctx)
+                 (error (e) (format t "[C1-NST-ERR] ~A~%" e) nil))))
+        (bordeaux-threads:wait-on-semaphore done)
+        (when server-error (error "Conn1 server: ~A" server-error))))
+    (unless ticket-hex
+      (error "No session ticket received"))
+    ;; --- Connection 2: resume with PSK ---
+    (multiple-value-bind (cs ss) (make-mem-stream-pair)
+      (let ((server-error nil)
+            (done (bordeaux-threads:make-semaphore)))
+        (bordeaux-threads:make-thread
+         (lambda ()
+           (unwind-protect
+                (handler-case
+                    (progn
+                      (cl-ssl:tls-handshake server-ctx ss :server)
+                      ;; read resumption ping
+                      (let* ((r (cl-ssl.record::decode-record ss))
+                             (plain (cl-ssl:tls-decrypt server-ctx r)))
+                        (unless (equalp plain (utf8 "resumed"))
+                          (error "bad resumed ping"))
+                        ;; echo back
+                        (cl-ssl:tls-encrypt server-ctx plain)))
+                  (error (e) (setf server-error e) (format t "[S2-ERR] ~A~%" e)))
+             (ignore-errors (close ss))
+             (bordeaux-threads:signal-semaphore done))))
+        ;; offer resumption on the second handshake
+        (cl-ssl:tls13-set-resumption-ticket client-ctx ticket-hex)
+        (cl-ssl:tls-handshake client-ctx cs :client)
+        (unless (cl-ssl:tls13-resumption-offered-p client-ctx)
+          (error "Client did not offer PSK"))
+        (unless (cl-ssl:tls13-resumption-accepted-p client-ctx)
+          (error "Server did not accept PSK resumption"))
+        (cl-ssl:tls-encrypt client-ctx (utf8 "resumed"))
+        (let ((r (cl-ssl.record::decode-record cs)))
+          (let ((plain (cl-ssl:tls-decrypt client-ctx r)))
+            (bordeaux-threads:wait-on-semaphore done)
+            (when server-error (error "Conn2 server: ~A" server-error))
+            (equalp plain (utf8 "resumed"))))))))
+
+(defun run-resumption-tests (check)
+  (funcall check "TLS 1.3 PSK session resumption across connections"
+           (lambda () (e2e-psk-resumption))))

@@ -110,6 +110,9 @@
            #:make-default-context
            #:tls13-send-new-session-ticket
            #:tls13-recv-new-session-ticket
+           #:tls13-set-resumption-ticket
+           #:tls13-resumption-offered-p
+           #:tls13-resumption-accepted-p
            #:tls-context-session-cache
            #:tls-handshake
            #:tls-encrypt
@@ -281,6 +284,8 @@
             #:tls13-record-decrypt
             #:aes-256-gcm-encrypt
             #:aes-256-gcm-decrypt
+            #:tls13-resumption-master-secret
+            #:tls13-resumption-psk
             #:tls13-compute-finished-key
             #:tls13-compute-finished-verify-data
             #:tls13-certificate-verify-content

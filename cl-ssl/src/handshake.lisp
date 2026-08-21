@@ -56,6 +56,7 @@
 (defconstant +ext-early-data+               #x002A)
 (defconstant +ext-supported-versions+       #x002B)
 (defconstant +ext-psk-key-exchange-modes+   #x002D)
+(defconstant +ext-pre-shared-key+           #x0029)
 (defconstant +ext-key-share+                #x0033)
 
 ;;; Named groups (RFC 8446 Section 4.2.7)
@@ -120,6 +121,12 @@
   tls13-selected-group          ; negotiated named group
   tls13-hash-type               ; hash algorithm for TLS 1.3 (:sha256 or :sha384)
   tls13-is-server               ; T if this is the server side
+  tls13-th-after-server-fin     ; transcript hash through server Finished
+  tls13-psk                     ; resumption PSK accepted/offered
+  tls13-psk-ticket              ; ticket bytes offered for resumption
+  tls13-psk-age-add             ; ticket_age_add from the NST
+  tls13-psk-issue-time          ; universal time when ticket was issued
+  tls13-psk-accepted            ; T if server accepted our PSK offer
   tls13-finished-received       ; T if Finished from peer received
   tls13-server-finished-verify  ; expected server Finished verify data
   tls13-client-finished-verify) ; expected client Finished verify data
@@ -175,6 +182,17 @@
         (replace current msg-bytes :start1 (- new-len len))))))
 
 ;;; Message encoding
+
+(defun encode-handshake-into (buffer msg-type payload)
+  "Write a handshake message (type + length + payload) into BUFFER at 0.
+BUFFER must be at least (+ 4 (length payload)) long."
+  (let ((len (length payload)))
+    (setf (aref buffer 0) msg-type
+          (aref buffer 1) (logand (ash len -16) #xFF)
+          (aref buffer 2) (logand (ash len -8) #xFF)
+          (aref buffer 3) (logand len #xFF))
+    (replace buffer payload :start1 4)
+    buffer))
 
 (defun encode-handshake (msg-type payload)
   "Encode handshake message."
@@ -302,15 +320,85 @@ are carried in the supported_versions extension along with key_share."
                      (list +sig-algo-ecdsa-secp256r1-sha256+
                            +sig-algo-rsa-pss-rsae-sha256+))))
         (push sa-ext extensions)
-        (incf ext-len (length sa-ext))))
+        (incf ext-len (length sa-ext)))
+      ;; PSK resumption offer: psk_key_exchange_modes now, pre_shared_key
+      ;; appended AFTER the payload is built (it must be the LAST extension
+      ;; and its binders depend on the transcript of the partial CH).
+      (format t "[CH-DBG] tls13-p=~A psk=~A~%" tls13-p
+              (if (handshake-state-tls13-psk state) t nil))
+      (force-output)
+      (when (handshake-state-tls13-psk state)
+        (let ((modes-ext (encode-psk-key-exchange-modes-extension '(#x01))))
+          (push modes-ext extensions)
+          (incf ext-len (length modes-ext)))))
     ;; Use legacy version in payload for TLS 1.3
-    (let ((payload (encode-client-hello-payload state cipher-suites compression
-                                                 (nreverse extensions) ext-len)))
-      (when tls13-p
-        ;; Patch legacy_version to 0x0303
-        (setf (aref payload 0) #x03)
-        (setf (aref payload 1) #x03))
-      (encode-handshake +handshake-client-hello+ payload))))
+    (if (and tls13-p (handshake-state-tls13-psk state))
+        ;; PSK resumption: build the CH in two stages so the binder can be
+        ;; computed over the partial message (everything up to the binder
+        ;; values, including the binders length field).
+        (let* ((psk (handshake-state-tls13-psk state))
+               (ticket (handshake-state-tls13-psk-ticket state))
+               (age-add (handshake-state-tls13-psk-age-add state))
+               (hash-type (handshake-state-tls13-hash-type state))
+               (hash-len (ecase hash-type (:sha256 32) (:sha384 48)))
+               (age-add-int (if (= (length age-add) 4)
+                                (logior (ash (aref age-add 0) 24)
+                                        (ash (aref age-add 1) 16)
+                                        (ash (aref age-add 2) 8)
+                                        (aref age-add 3))
+                                0))
+               (obf-age (ldb (byte 32 0)
+                             (+ (* (- (get-universal-time)
+                                      (or (handshake-state-tls13-psk-issue-time state)
+                                          (get-universal-time)))
+                                   1000)
+                                age-add-int)))
+               ;; PSK ext with placeholder binders so all length fields are
+               ;; final; it MUST be the last extension in the ClientHello
+               (psk-ext-placeholder
+                (encode-pre-shared-key-extension-client
+                 (list (list ticket obf-age))
+                 (list (make-array hash-len :element-type '(unsigned-byte 8)
+                                   :initial-element 0))))
+               (all-extensions (append (nreverse extensions)
+                                       (list psk-ext-placeholder)))
+               (total-ext-len (+ ext-len (length psk-ext-placeholder)))
+               ;; Payload with placeholder binders (correct length fields)
+               (payload (encode-client-hello-payload
+                         state cipher-suites compression
+                         all-extensions total-ext-len))
+               (full-msg-len (+ 4 (length payload)))
+               ;; Binder transcript prefix: full message minus binder VALUES
+               ;; (the binders length field stays in the prefix)
+               (prefix-len (- full-msg-len hash-len)))
+          (let ((full-msg (encode-handshake +handshake-client-hello+ payload)))
+            ;; Patch legacy version
+            (setf (aref full-msg 4) #x03 (aref full-msg 5) #x03)
+            ;; Compute binder over partial CH
+            (let* ((prefix (subseq full-msg 0 prefix-len))
+                   (early-secret (cl-ssl.crypto:tls13-extract-secret
+                                  (make-array hash-len :element-type '(unsigned-byte 8)
+                                              :initial-element 0)
+                                  psk hash-type))
+                   (finished-key (cl-ssl.crypto:tls13-compute-finished-key
+                                  early-secret hash-type))
+                   (th (ecase hash-type
+                         (:sha256 (cl-ssl.crypto:sha256 prefix))
+                         (:sha384 (cl-ssl.crypto:sha384 prefix))))
+                   (binder (ecase hash-type
+                             (:sha256 (cl-ssl.crypto:hmac-sha256 finished-key th))
+                             (:sha384 (cl-ssl.crypto:hmac-sha384 finished-key th)))))
+              ;; Overwrite placeholder binders with real ones
+              (replace full-msg binder :start1 (- full-msg-len hash-len))
+              full-msg)))
+        ;; Normal path (no PSK offer)
+        (let ((payload (encode-client-hello-payload state cipher-suites compression
+                                                    (nreverse extensions) ext-len)))
+          (when tls13-p
+            ;; Patch legacy_version to 0x0303
+            (setf (aref payload 0) #x03)
+            (setf (aref payload 1) #x03))
+          (encode-handshake +handshake-client-hello+ payload)))))
 
 (defun encode-server-hello (state)
   "Encode ServerHello message. Uses negotiated-alpn from state if set.
@@ -326,7 +414,10 @@ extensions carry the negotiated version and server key exchange."
                               ;; selected group + our public share for it
                               (cons (or (handshake-state-tls13-selected-group state)
                                         +group-secp256r1+)
-                                    (handshake-state-tls13-key-share-public state)))))
+                                    (handshake-state-tls13-key-share-public state)))
+                            (and tls13-p
+                                 (handshake-state-tls13-psk state)
+                                 (handshake-state-tls13-psk-accepted state))))
          (version (if tls13-p +tls-version-1-2+
                       (or (handshake-state-version state) #x0303))))
     (let ((payload (make-array (+ 2         ;; version
@@ -522,6 +613,85 @@ CONTEXT is the request_context (empty for now)."
       (dolist (entry (nreverse certs-data))
         (replace payload entry :start1 pos) (incf pos (length entry)))
       (encode-handshake +handshake-certificate+ payload))))
+
+(defun encode-psk-key-exchange-modes-extension (modes)
+  "Encode psk_key_exchange_modes extension. MODES is a list of 1-byte IDs
+(0x01 = psk_dhe_ke)."
+  (let ((data (make-array (+ 1 (length modes)) :element-type '(unsigned-byte 8))))
+    (setf (aref data 0) (length modes))
+    (loop for m in modes
+          for i from 1
+          do (setf (aref data i) m))
+    (encode-extension +ext-psk-key-exchange-modes+ data)))
+
+(defun encode-pre-shared-key-extension-client (identities binders)
+  "Encode pre_shared_key extension for ClientHello.
+IDENTITIES is a list of (ticket-bytes obfuscated-age-uint32).
+BINDERS is a list of binder byte vectors (same length as IDENTITIES)."
+  (let* ((ids-data (apply #'concatenate '(vector (unsigned-byte 8))
+                          (loop for (ticket age) in identities
+                                collect (concatenate
+                                         '(vector (unsigned-byte 8))
+                                         (vector (ldb (byte 8 8) (length ticket))
+                                                 (ldb (byte 8 0) (length ticket)))
+                                         ticket
+                                         (vector (ldb (byte 8 24) age)
+                                                 (ldb (byte 8 16) age)
+                                                 (ldb (byte 8 8) age)
+                                                 (ldb (byte 8 0) age))))))
+         (binders-data (apply #'concatenate '(vector (unsigned-byte 8))
+                              (loop for b in binders
+                                    collect (concatenate
+                                             '(vector (unsigned-byte 8))
+                                             (vector (length b)) b))))
+         (data (concatenate '(vector (unsigned-byte 8))
+                            (vector (ldb (byte 8 8) (length ids-data))
+                                    (ldb (byte 8 0) (length ids-data)))
+                            ids-data
+                            (vector (ldb (byte 8 8) (length binders-data))
+                                    (ldb (byte 8 0) (length binders-data)))
+                            binders-data)))
+    (encode-extension +ext-pre-shared-key+ data)))
+
+(defun encode-pre-shared-key-extension-server (selected-index)
+  "Encode pre_shared_key extension for ServerHello: selected_identity."
+  (encode-extension +ext-pre-shared-key+
+                    (vector (ldb (byte 8 8) selected-index)
+                            (ldb (byte 8 0) selected-index))))
+
+(defun parse-pre-shared-key-client (payload pos ext-len)
+  "Parse pre_shared_key extension data in a ClientHello.
+Returns plist (:identities ((ticket . obfuscated-age)) :binders (bytes))."
+  (let ((end (+ pos ext-len)))
+    (let ((ids-len (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
+      (incf pos 2)
+      (let ((ids-end (+ pos ids-len))
+            (identities nil))
+        (loop while (< pos ids-end)
+              do (let ((tick-len (logior (ash (aref payload pos) 8)
+                                         (aref payload (1+ pos)))))
+                   (incf pos 2)
+                   (let ((ticket (subseq payload pos (+ pos tick-len))))
+                     (incf pos tick-len)
+                     (let ((age (logior (ash (aref payload pos) 24)
+                                        (ash (aref payload (+ pos 1)) 16)
+                                        (ash (aref payload (+ pos 2)) 8)
+                                        (aref payload (+ pos 3)))))
+                       (incf pos 4)
+                       (push (cons ticket age) identities)))))
+        (setf identities (nreverse identities))
+        ;; binders
+        (let ((binders-len (logior (ash (aref payload pos) 8)
+                                   (aref payload (1+ pos)))))
+          (incf pos 2)
+          (let ((binders nil))
+            (loop while (< pos end)
+                  do (let ((b-len (aref payload pos)))
+                       (incf pos)
+                       (push (subseq payload pos (+ pos b-len)) binders)
+                       (incf pos b-len)))
+            (list :identities identities
+                  :binders (nreverse binders))))))))
 
 (defun encode-new-session-ticket (ticket lifetime age-add nonce)
   "Encode NewSessionTicket message (RFC 8446 Section 4.6.1).
@@ -774,6 +944,26 @@ HOSTNAME is a string like \"example.com\"."
                           (let ((a (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
                             (push a algos) (incf pos 2)))
                         (setf (getf result :signature-algorithms) (nreverse algos)))))
+                   ;; psk_key_exchange_modes
+                   ((= ext-type +ext-psk-key-exchange-modes+)
+                    (let ((modes-len (aref payload pos))
+                          (modes nil))
+                      (incf pos)
+                      (dotimes (i modes-len)
+                        (push (aref payload pos) modes)
+                        (incf pos))
+                      (setf (getf result :psk-modes) (nreverse modes))))
+                   ;; pre_shared_key: ServerHello carries a 2-byte
+                   ;; selected_identity; ClientHello the full offer
+                   ((= ext-type +ext-pre-shared-key+)
+                    (if (= ext-len 2)
+                        (progn
+                          (setf (getf result :pre-shared-key-selected)
+                                (logior (ash (aref payload pos) 8)
+                                        (aref payload (1+ pos))))
+                          (incf pos 2))
+                        (setf (getf result :pre-shared-key)
+                              (parse-pre-shared-key-client payload pos ext-len))))
                    ;; ALPN
                    ((= ext-type +ext-application-layer-protocol-negotiation+)
                     (let ((list-len (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
@@ -844,7 +1034,8 @@ HOSTNAME is a string like \"example.com\"."
                     :alpn (first (getf exts :alpn))
                     :supported-version (or (getf exts :supported-version)
                                            (first (getf exts :supported-versions)))
-                    :key-share (first (getf exts :key-share))))))))))
+                    :key-share (first (getf exts :key-share))
+                    :pre-shared-key-selected (getf exts :pre-shared-key-selected)))))))))
 
 (defun parse-client-hello-extensions (payload pos)
   "Parse ClientHello extensions. Returns (values alpn extensions)."
@@ -894,6 +1085,8 @@ HOSTNAME is a string like \"example.com\"."
                         :supported-versions (getf exts :supported-versions)
                         :key-shares (getf exts :key-share)
                         :signature-algorithms (getf exts :signature-algorithms)
+                        :pre-shared-key (getf exts :pre-shared-key)
+                        :psk-modes (getf exts :psk-modes)
                         :alpn (first (getf exts :alpn))))))))))))
 (defun decode-alpn-extension (payload offset length)
   "Decode ALPN extension from payload at offset. Returns list of protocol strings."
@@ -935,15 +1128,20 @@ HOSTNAME is a string like \"example.com\"."
 
 ;;; ServerHello extensions
 
-(defun encode-server-hello-extensions (alpn-protocol &optional tls13-key-share)
+(defun encode-server-hello-extensions (alpn-protocol &optional tls13-key-share psk-accepted)
   "Encode ServerHello extensions. Returns raw extension TLVs without length prefix.
-TLS13-KEY-SHARE is (group . key-exchange) for TLS 1.3."
+TLS13-KEY-SHARE is (group . key-exchange) for TLS 1.3.
+PSK-ACCEPTED adds the pre_shared_key extension selecting identity 0."
   (let ((extensions nil)
         (total-len 0))
     (when alpn-protocol
       (let ((alpn-ext (encode-alpn-extension-for-server-hello alpn-protocol)))
         (push alpn-ext extensions)
         (incf total-len (length alpn-ext))))
+    (when psk-accepted
+      (let ((psk-ext (encode-pre-shared-key-extension-server 0)))
+        (push psk-ext extensions)
+        (incf total-len (length psk-ext))))
     (when tls13-key-share
       ;; supported_versions confirming TLS 1.3
       (let ((sv-ext (encode-extension +ext-supported-versions+
