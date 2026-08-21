@@ -544,6 +544,21 @@ ServerHello form (SERVER-HELLO-P): single KeyShareEntry without outer length."
                                  all-entries)))
           (encode-extension +ext-key-share+ data)))))
 
+(defun encode-supported-groups-extension (groups)
+  "Encode supported_groups extension (RFC 8446 Section 4.2.7).
+GROUPS is a list of 2-byte named group IDs."
+  (let ((data (make-array (+ 2 (* 2 (length groups)))
+                          :element-type '(unsigned-byte 8))))
+    ;; list length
+    (setf (aref data 0) (ldb (byte 8 8) (* 2 (length groups))))
+    (setf (aref data 1) (ldb (byte 8 0) (* 2 (length groups))))
+    ;; group IDs
+    (loop for g in groups
+          for i from 2 by 2
+          do (setf (aref data i) (ldb (byte 8 8) g)
+                   (aref data (+ i 1)) (ldb (byte 8 0) g)))
+    (encode-extension +ext-supported-groups+ data)))
+
 (defun encode-signature-algorithms-extension (algos)
   "Encode signature_algorithms extension. ALGOS is a list of 2-byte algorithm IDs."
   (let ((data (make-array (+ 2 (* 2 (length algos))) :element-type '(unsigned-byte 8)))
@@ -557,18 +572,19 @@ ServerHello form (SERVER-HELLO-P): single KeyShareEntry without outer length."
       (setf (aref data pos) (logand algo #xFF)) (incf pos))
     (encode-extension +ext-signature-algorithms+ data)))
 
-(defun encode-supported-groups-extension (groups)
-  "Encode supported_groups extension. GROUPS is a list of 2-byte group IDs."
-  (let ((data (make-array (+ 2 (* 2 (length groups))) :element-type '(unsigned-byte 8)))
-        (pos 0))
-    ;; Group list length
-    (setf (aref data pos) (logand (ash (* 2 (length groups)) -8) #xFF)) (incf pos)
-    (setf (aref data pos) (logand (* 2 (length groups)) #xFF)) (incf pos)
-    ;; Groups
-    (dolist (g groups)
-      (setf (aref data pos) (logand (ash g -8) #xFF)) (incf pos)
-      (setf (aref data pos) (logand g #xFF)) (incf pos))
-    (encode-extension +ext-supported-groups+ data)))
+(defun encode-session-ticket-extension ()
+  "Encode session_ticket extension (RFC 5077). Empty data in ClientHello
+means we are requesting a ticket; non-empty data contains a ticket to resume."
+  (encode-extension +ext-session-ticket+ #()))
+
+(defun encode-session-ticket-extension-with-ticket (ticket)
+  "Encode session_ticket extension containing TICKET bytes for resumption."
+  (encode-extension +ext-session-ticket+ ticket))
+
+(defun decode-session-ticket-extension (payload pos ext-len)
+  "Decode session_ticket ext data. Returns ticket bytes or NIL if empty."
+  (when (> ext-len 0)
+    (subseq payload pos (+ pos ext-len))))
 
 ;;; TLS 1.3 message encoding
 

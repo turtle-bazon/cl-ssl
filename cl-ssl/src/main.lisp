@@ -1791,3 +1791,26 @@ Returns :requested if we should also send our own KeyUpdate, or :not-sent."
                           (cl-ssl.handshake::handshake-state-tls13-server-app-iv hs-state) new-iv))
                 (setf (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state) 0)
                 (cl-ssl.handshake::decode-key-update (subseq plaintext 4))))))))))
+
+
+;;; TLS 1.2 Session Resumption via Session IDs (RFC 5246 Section F.1.4)
+
+(defun tls12-store-session (ctx)
+  "After a successful TLS 1.2 handshake, store the session parameters
+(master secret, cipher suite) keyed by the negotiated session ID."
+  (let* ((hs-state (tls-context-handshake-state ctx))
+         (ms (cl-ssl.handshake::handshake-state-master-secret hs-state))
+         (suite (cl-ssl.handshake::handshake-state-cipher-suite hs-state))
+         (version (cl-ssl.handshake::handshake-state-version hs-state))
+         (cache (tls-context-session-cache ctx)))
+    (when (and ms cache)
+      (let ((sid (cl-ssl.handshake::handshake-state-session-id hs-state)))
+        (when (and sid (> (length sid) 0))
+          (setf (gethash (bytes->hex-string sid) cache)
+                (list :master-secret ms :cipher-suite suite :version version)))))))
+
+(defun tls12-lookup-session (ctx session-id-hex)
+  "Look up cached TLS 1.2 session parameters by hex-encoded session ID.
+Returns plist with :master-secret, :cipher-suite, :version or NIL."
+  (let ((cache (tls-context-session-cache ctx)))
+    (when cache (gethash session-id-hex cache))))
