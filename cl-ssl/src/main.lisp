@@ -966,16 +966,30 @@ no matching client share (server chose a group the client must now use)."
                      hs-state))
               :test #'=)))
 
+(defparameter +tls13-hrr-random+
+  #(#xCF #x21 #xAD #x74 #xE5 #x9A #x61 #x11 #xBE #x1D #x8C #x02 #x1E #x65 #xB8 #x91
+    #xC2 #xA2 #x11 #x16 #x7A #xBB #x8C #x5E #x07 #x9E #x09 #xE2 #xC8 #xA8 #x33 #x9C)
+  "The special HelloRetryRequest random value (RFC 8446 Section 4.1.3).")
+
 (defun tls13-send-hello-retry-request (stream hs-state)
-  "Send a HelloRetryRequest: a ServerHello whose key_share carries ONLY
-the selected group (RFC 8446 Section 4.1.4). Appends to transcript."
-  ;; The HRR key_share is the bare group with no key material
-  (let ((saved-pub (cl-ssl.handshake::handshake-state-tls13-key-share-public hs-state)))
+  "Send a HelloRetryRequest: a ServerHello whose random is the special HRR
+value and whose key_share carries ONLY the selected group (RFC 8446
+Sections 4.1.2/4.1.4). Appends to transcript."
+  ;; The HRR key_share is the bare group with no key material; the random
+  ;; MUST be the fixed HRR magic value so the client recognizes it.
+  (let ((saved-pub (cl-ssl.handshake::handshake-state-tls13-key-share-public hs-state))
+        (saved-random (cl-ssl.handshake::handshake-state-server-random hs-state)))
+    ;; Empty public key signals HRR: encode-server-hello-extensions emits
+    ;; a bare 2-byte group with no key exchange data (matching OpenSSL).
     (setf (cl-ssl.handshake::handshake-state-tls13-key-share-public hs-state)
-          (make-array 0 :element-type '(unsigned-byte 8)))
+          nil
+          (cl-ssl.handshake::handshake-state-server-random hs-state)
+          +tls13-hrr-random+)
     (let ((sh-msg (cl-ssl.handshake::encode-server-hello hs-state)))
       (setf (cl-ssl.handshake::handshake-state-tls13-key-share-public hs-state)
-            saved-pub)
+            saved-pub
+            (cl-ssl.handshake::handshake-state-server-random hs-state)
+            saved-random)
       (send-record stream sh-msg
                    :content-type cl-ssl.record::+content-handshake+
                    :version #x0303)
@@ -988,6 +1002,9 @@ the transcript and the key-share state from it."
   (loop
     do (let ((record (cl-ssl.record::decode-record stream)))
          (unless record (error "Connection closed waiting for post-HRR ClientHello"))
+         (format t "[S-CH2] got record type ~A~%"
+                 (cl-ssl.record::tls-record-content-type record))
+         (force-output)
          ;; skip compatibility CCS
          (unless (= (cl-ssl.record::tls-record-content-type record)
                     cl-ssl.record::+content-change-cipher-spec+)
@@ -1027,6 +1044,10 @@ the transcript and the key-share state from it."
       (setf (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
             (tls-context-preferred-group ctx))
       (tls13-send-hello-retry-request stream hs-state)
+      ;; middlebox compat: CCS after HRR
+      (send-record stream #(#x01)
+                   :content-type cl-ssl.record::+content-change-cipher-spec+
+                   :version #x0303)
       (tls13-read-second-client-hello stream hs-state ctx))
     ;; 2. Generate server ECDH key pair for the selected group,
     ;; compute shared secret with the client's share

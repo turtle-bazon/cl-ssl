@@ -1189,10 +1189,15 @@ PSK-ACCEPTED adds the pre_shared_key extension selecting identity 0."
                                       (vector #x03 #x04))))
         (push sv-ext extensions)
         (incf total-len (length sv-ext)))
-      ;; server key_share (ServerHello form: no outer vector length)
-      (let ((ks-ext (encode-key-share-extension
-                     (list (cons (car tls13-key-share) (cdr tls13-key-share)))
-                     t)))
+      ;; server key_share (ServerHello form). For HRR (empty key) emit
+      ;; just the 2-byte selected group like OpenSSL does.
+      (let ((ks-ext (if (zerop (length (cdr tls13-key-share)))
+                        (encode-extension +ext-key-share+
+                                          (vector (ldb (byte 8 8) (car tls13-key-share))
+                                                  (ldb (byte 8 0) (car tls13-key-share))))
+                        (encode-key-share-extension
+                         (list tls13-key-share)
+                         t))))
         (push ks-ext extensions)
         (incf total-len (length ks-ext))))
     (when extensions
