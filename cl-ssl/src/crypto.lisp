@@ -268,7 +268,7 @@ Ciphertext includes the 8-byte explicit nonce prepended."
   (let* ((h (compute-aes-ecb-block key (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
          (j0 (make-gcm-j0 iv))
          (expected-tag (gcm-compute-tag key h j0 aad ciphertext)))
-    (unless (equalp tag expected-tag)
+    (unless (constant-time-equalp tag expected-tag)
       (return-from aes-128-gcm-decrypt nil))
     (let* ((j0-inc (incf-counter (copy-seq j0)))
            (cipher (ironclad:make-cipher :aes :mode :ctr :key key :initialization-vector j0-inc))
@@ -294,7 +294,7 @@ Returns plaintext or NIL on auth failure."
   (let* ((h (compute-aes-ecb-block key (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
          (j0 (make-gcm-j0 iv))
          (expected-tag (gcm-compute-tag key h j0 aad ciphertext)))
-    (unless (equalp tag expected-tag)
+    (unless (constant-time-equalp tag expected-tag)
       (return-from aes-256-gcm-decrypt nil))
     (let* ((j0-inc (incf-counter (copy-seq j0)))
            (cipher (ironclad:make-cipher :aes :mode :ctr :key key :initialization-vector j0-inc))
@@ -624,6 +624,22 @@ TRANSCRIPT-HASH is Transcript-Hash of all handshake messages so far."
       (:sha256 (hmac-sha256 finished-key transcript-hash))
       (:sha384 (hmac-sha384 finished-key transcript-hash)))))
 
+;;; Constant-time comparison for MAC/tag verification.
+;;; Prevents timing side-channel attacks where an attacker measures how
+;;; quickly tag comparison fails to determine how many leading bytes match.
+
+(defun constant-time-equalp (a b)
+  "Compare two byte arrays in constant time. Returns T if equal.
+Processes every byte regardless of early differences. Returns NIL
+immediately if lengths differ (length is public knowledge)."
+  (if (/= (length a) (length b))
+      nil
+      (let ((diff 0))
+        (declare (type (unsigned-byte 32) diff))
+        (loop for i of-type fixnum from 0 below (length a)
+              do (setf diff (logxor diff (logxor (aref a i) (aref b i)))))
+        (zerop diff))))
+
 ;;; ChaCha20 stream cipher (RFC 8439 Section 2.3)
 
 (defparameter +chacha20-constants+ #(1634760805 857760878 2036477234 1797285236)
@@ -787,7 +803,7 @@ KEY 32 bytes, NONCE 12 bytes."
 (defun chacha20-poly1305-aead-decrypt (key nonce aad ciphertext tag)
   "AEAD_CHACHA20_POLY1305 decrypt. Returns plaintext or NIL on auth failure."
   (let ((expected-tag (chacha20-poly1305-aead-mac key nonce aad ciphertext)))
-    (unless (equalp tag expected-tag)
+    (unless (constant-time-equalp tag expected-tag)
       (return-from chacha20-poly1305-aead-decrypt nil))
     (chacha20-encrypt key nonce 1 ciphertext)))
 
@@ -1020,7 +1036,7 @@ RFC 5288: nonce = implicit_nonce (4 bytes from IV) || explicit_nonce (8 bytes fr
                (plain (subseq unpadded 0 data-len))
                (received-mac (subseq unpadded data-len)))
           (let ((expected-mac (compute-record-mac mac-key seq-num content-type version plain mac-hash-type)))
-            (when (equalp received-mac expected-mac)
+            (when (constant-time-equalp received-mac expected-mac)
               plain)))))))
 
 (defun record-decrypt (cipher-suite read-state content-type data
