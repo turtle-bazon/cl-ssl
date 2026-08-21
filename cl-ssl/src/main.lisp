@@ -1015,9 +1015,6 @@ the transcript and the key-share state from it."
   (loop
     do (let ((record (cl-ssl.record::decode-record stream)))
          (unless record (error "Connection closed waiting for post-HRR ClientHello"))
-         (format t "[S-CH2] got record type ~A~%"
-                 (cl-ssl.record::tls-record-content-type record))
-         (force-output)
          ;; skip compatibility CCS
          (unless (= (cl-ssl.record::tls-record-content-type record)
                     cl-ssl.record::+content-change-cipher-spec+)
