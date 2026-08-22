@@ -2,7 +2,7 @@
 
 ;;; TLS context management
 
-(defstruct tls-context
+(defstruct (tls-context (:constructor %make-tls-context))
   certificate       ; X.509 certificate (DER bytes)
   private-key       ; ironclad RSA/ECC private key object
   private-key-plist ; parsed key plist (:type :n :e :d :p :q ...)
@@ -24,7 +24,7 @@
 
 (defun make-default-context ()
   "Create TLS context with default settings."
-  (make-tls-context
+  (%make-tls-context
    :protocols '(:tls-1.0 :tls-1.1 :tls-1.2 :tls-1.3)
    :cipher-suites (list +tls13-aes-128-gcm-sha256+
                         +tls13-aes-256-gcm-sha384+
@@ -40,6 +40,35 @@
    :verify-mode :none
    :ca-certificates (cl-ssl.x509:make-default-ca-store)
    :session-cache (make-hash-table :test 'equal)))
+
+(defun make-tls-context (&key certificate private-key
+                              (protocols '(:tls-1.2 :tls-1.3))
+                              cipher-suites alpn-protocols hostname
+                              verify-mode ca-certificates session-cache)
+  "Create a TLS context with optional PEM certificate/key paths,
+allowed protocol versions, cipher suites, ALPN protocols, and hostname."
+  (let ((ctx (make-default-context)))
+    (setf (tls-context-certificate ctx) nil)
+    (setf (tls-context-private-key ctx) nil)
+    (when protocols
+      (setf (tls-context-protocols ctx) (copy-list protocols)))
+    (when cipher-suites
+      (setf (tls-context-cipher-suites ctx) (copy-list cipher-suites)))
+    (when alpn-protocols
+      (tls-context-set-alpn ctx alpn-protocols))
+    (when hostname
+      (tls-context-set-hostname ctx hostname))
+    (when certificate
+      (tls-context-load-certificate ctx certificate))
+    (when private-key
+      (tls-context-load-private-key ctx private-key))
+    (when ca-certificates
+      (tls-context-load-ca-certificates ctx ca-certificates))
+    (when verify-mode
+      (tls-context-set-verify-mode ctx verify-mode))
+    (when session-cache
+      (setf (tls-context-session-cache ctx) session-cache))
+    ctx))
 
 (defun tls-context-add-protocol (ctx protocol)
   "Add protocol to context."
