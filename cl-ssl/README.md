@@ -1,0 +1,106 @@
+# cl-ssl
+
+A pure Common Lisp TLS 1.0–1.3 implementation over binary streams.
+
+## Features
+
+- **TLS 1.0, 1.1, 1.2, and 1.3** client and server handshakes
+- **TLS 1.3**: full RFC 8446 key schedule, PSK session resumption,
+  HelloRetryRequest, KeyUpdate post-handshake key rotation
+- **Cipher suites**: AES-128/256-GCM, AES-128/256-CBC (with HMAC),
+  ChaCha20-Poly1305
+- **Key exchange**: ECDHE with X25519, secp256r1 (P-256), secp384r1 (P-384)
+- **Mutual TLS**: client certificate authentication
+- **ALPN** protocol negotiation
+- **Session resumption** for both TLS 1.2 (session ID) and TLS 1.3 (tickets)
+- Pure Common Lisp — no FFI or external TLS library required
+- Operates over any binary input/output stream pair
+
+## Dependencies
+
+- [ironclad](https://github.com/sharplispers/ironclad)
+- [flexi-streams](https://github.com/edicl/flexi-streams)
+- [bordeaux-threads](https://github.com/sionescu/bordeaux-threads)
+- [cl-base64](https://github.com/gwkkwg/cl-base64)
+
+## Quick start
+
+```common-lisp
+(asdf:load-system :cl-ssl)
+
+;; --- Client ---
+(defparameter *ctx* (cl-ssl:make-tls-context))
+(setf (cl-ssl:tls-context-hostname *ctx*) "example.com")
+(cl-ssl:tls-handshake *ctx* my-binary-stream :client)
+
+;; Send data
+(cl-ssl:tls-send-application-data *ctx*
+                                  (flexi-streams:string-to-octets "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+
+;; Receive data
+(let ((response (cl-ssl:tls-receive-application-data *ctx*)))
+  (flexi-streams:octets-to-string response))
+
+;; Close
+(cl-ssl:tls-close *ctx*)
+```
+
+```common-lisp
+;; --- Server ---
+(defparameter *sctx*
+  (cl-ssl:make-tls-context :certificate "server-cert.pem"
+                           :private-key "server-key.pem"))
+(cl-ssl:tls-handshake *sctx* client-stream :server)
+
+;; Read request, write response...
+```
+
+## Context configuration
+
+```common-lisp
+(cl-ssl:make-tls-context
+  :certificate "/path/to/cert.pem"     ; server certificate chain (PEM)
+  :private-key "/path/to/key.pem"      ; private key (PEM)
+  :protocols '(:tls-1.2 :tls-1.3)      ; allowed versions
+  :cipher-suites ...                    ; restrict cipher suites
+  :alpn-protocols '("h2" "http/1.1")   ; ALPN offer
+  :hostname "example.com"              ; SNI + hostname verification
+  )
+```
+
+## API overview
+
+| Function | Description |
+|----------|-------------|
+| `make-tls-context` | Create a TLS context |
+| `tls-handshake` | Perform handshake (client or server role) |
+| `tls-send-application-data` | Encrypt and send application data |
+| `tls-receive-application-data` | Read and decrypt one record |
+| `tls-close` | Send close_notify and shut down |
+| `tls-negotiated-version` | Post-handshake version (`:tls-1.3`, etc.) |
+| `tls-negotiated-cipher-suite` | Post-handshake cipher suite value |
+| `tls-get-alpn` | Get negotiated ALPN protocol |
+| `tls13-set-resumption-ticket` | Store a ticket for session resumption |
+| `tls13-send-key-update` | Initiate post-handshake key rotation |
+
+See `src/packages.lisp` for the complete exported symbol list.
+
+## Testing
+
+The test suite runs entirely in-process using paired in-memory streams:
+
+```bash
+sbcl --noinform --non-interactive \
+  --eval '(require :asdf)' \
+  --eval '(push #p"cl-ssl/" asdf:*central-registry*)' \
+  --eval '(asdf:test-system :cl-ssl)'
+```
+
+Interop against real OpenSSL has been verified for both client and server
+roles across all supported versions.
+
+## Known limitations
+
+- CBC-mode suites lack Lucky13 timing mitigation
+- No OCSP stapling
+- No DHE (finite-field) key exchange; ECDHE only
