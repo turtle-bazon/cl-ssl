@@ -1210,11 +1210,12 @@ TLS13-KEY-SHARE is (group . key-exchange) for TLS 1.3.
 PSK-ACCEPTED adds the pre_shared_key extension selecting identity 0."
   (let ((extensions nil)
         (total-len 0))
-    ;; RFC 5746 secure renegotiation: server-hello form carries a
-    ;; single zero byte (empty renegotiated_connection)
-    (let ((ri-ext (encode-extension #xff01 (vector 0))))
-      (push ri-ext extensions)
-      (incf total-len (length ri-ext)))
+    ;; RFC 5746 secure renegotiation (server hello form, one zero byte).
+    ;; Only for TLS <= 1.2; not permitted in a TLS 1.3 ServerHello.
+    (unless tls13-key-share
+      (let ((ri-ext (encode-extension #xff01 (vector 0))))
+        (push ri-ext extensions)
+        (incf total-len (length ri-ext))))
     (when alpn-protocol
       (let ((alpn-ext (encode-alpn-extension-for-server-hello alpn-protocol)))
         (push alpn-ext extensions)
