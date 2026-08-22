@@ -125,6 +125,8 @@
            #:tls-decrypt
            #:tls-close
            #:tls-get-alpn
+           #:tls-negotiated-version
+           #:tls-negotiated-cipher-suite
            #:tls-context-protocols
            #:tls-context-certificate
            #:tls-context-private-key
@@ -144,8 +146,6 @@
            #:tls-context-read-state
            #:tls-context-handshake-state
            #:tls-context-stream
-           #:tls-context-verify-mode
-           #:tls-context-ca-certificates
            #:tls-send-application-data
            #:tls-receive-application-data))
 

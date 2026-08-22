@@ -1825,6 +1825,22 @@ Returns plist with :master-secret, :cipher-suite, :version or NIL."
 ;;; Stream-level application data API.
 ;;; These work on any binary stream; the TLS context provides encryption.
 
+(defun tls-negotiated-version (ctx)
+  "Return the negotiated TLS version as a keyword, or NIL if not yet established."
+  (let ((v (cl-ssl.handshake::handshake-state-version
+            (tls-context-handshake-state ctx))))
+    (case v
+      (#x0304 :tls-1.3)
+      (#x0303 :tls-1.2)
+      (#x0302 :tls-1.1)
+      (#x0301 :tls-1.0)
+      (otherwise nil))))
+
+(defun tls-negotiated-cipher-suite (ctx)
+  "Return the negotiated cipher suite value, or NIL."
+  (cl-ssl.handshake::handshake-state-cipher-suite
+   (tls-context-handshake-state ctx)))
+
 (defun tls-send-application-data (ctx data)
   "Encrypt and send DATA over the TLS connection in CTX."
   (tls-encrypt ctx data))
