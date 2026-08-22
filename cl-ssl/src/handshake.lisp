@@ -89,6 +89,7 @@
   server-key-pub                 ; server public key (plist for RSA, bytes for ECDHE/ECDSA)
   private-key                    ; client private key or server private key for RSA decrypt
   shared-secret                  ; ECDH shared secret or RSA encrypted PMS
+  server-curve                   ; named curve of server ECDHE key (TLS 1.2)
   pending-write-state            ; pending encryption state
   pending-read-state             ; pending decryption state
   write-state                    ; active write state
@@ -277,6 +278,10 @@ are carried in the supported_versions extension along with key_share."
          (extensions nil)
          (ext-len 0))
     (setf (handshake-state-session-id state) session-id)
+    ;; RFC 5746 secure renegotiation: empty renegotiation_info in CH
+    (let ((ri-ext (encode-extension #xff01 (vector))))
+      (push ri-ext extensions)
+      (incf ext-len (length ri-ext)))
     ;; Add SNI extension if hostname is set
     (when (handshake-state-hostname state)
       (let ((sni-ext (encode-sni (handshake-state-hostname state))))
@@ -1205,6 +1210,11 @@ TLS13-KEY-SHARE is (group . key-exchange) for TLS 1.3.
 PSK-ACCEPTED adds the pre_shared_key extension selecting identity 0."
   (let ((extensions nil)
         (total-len 0))
+    ;; RFC 5746 secure renegotiation: server-hello form carries a
+    ;; single zero byte (empty renegotiated_connection)
+    (let ((ri-ext (encode-extension #xff01 (vector 0))))
+      (push ri-ext extensions)
+      (incf total-len (length ri-ext)))
     (when alpn-protocol
       (let ((alpn-ext (encode-alpn-extension-for-server-hello alpn-protocol)))
         (push alpn-ext extensions)

@@ -941,16 +941,17 @@ For CBC suites, returns the HMAC hash type."
         (:sha384 48)
         (otherwise 20))))
 
-(defun build-gcm-aad (content-type data version)
-  "Build AAD for TLS 1.2 GCM: content-type || version || length."
-  (let ((aad (make-array 5 :element-type '(unsigned-byte 8)))
-        (len-bytes (make-array 2 :element-type '(unsigned-byte 8))))
-    (setf (aref aad 0) content-type)
-    (setf (aref aad 1) (logand (ash version -8) #xFF))
-    (setf (aref aad 2) (logand version #xFF))
-    (setf (aref len-bytes 0) (logand (ash (length data) -8) #xFF))
-    (setf (aref len-bytes 1) (logand (length data) #xFF))
-    (replace aad len-bytes :start1 3)
+(defun build-gcm-aad (seq-num content-type data version)
+  "Build 13-byte AAD for TLS 1.2 GCM (RFC 5288 Section 5.3):
+seq_num(8) || content_type(1) || version(2) || length(2)."
+  (let ((aad (make-array 13 :element-type '(unsigned-byte 8))))
+    (dotimes (i 8)
+      (setf (aref aad i) (ldb (byte 8 (* (- 7 i) 8)) seq-num)))
+    (setf (aref aad 8) content-type)
+    (setf (aref aad 9) (logand (ash version -8) #xFF))
+    (setf (aref aad 10) (logand version #xFF))
+    (setf (aref aad 11) (ldb (byte 8 8) (length data)))
+    (setf (aref aad 12) (ldb (byte 8 0) (length data)))
     aad))
 
 (defun build-gcm-nonce (seq-num iv)
@@ -970,10 +971,10 @@ RFC 5288: nonce = implicit_nonce (4 bytes from IV) || explicit_nonce (8 bytes fr
 (defun record-encrypt-gcm (enc-key iv seq-num content-type data version aes-bits)
   "Encrypt using AES-GCM."
   (let ((nonce (build-gcm-nonce seq-num iv))
-        (aad (build-gcm-aad content-type data version)))
+        (aad (build-gcm-aad seq-num content-type data version)))
     (multiple-value-bind (ciphertext tag)
         (if (= aes-bits 256)
-            (error "AES-256-GCM not yet implemented")
+            (aes-256-gcm-encrypt enc-key nonce data aad)
             (aes-128-gcm-encrypt enc-key nonce data aad))
       (let ((result (make-array (+ 8 (length ciphertext) 16)
                                 :element-type '(unsigned-byte 8))))
@@ -1012,13 +1013,16 @@ RFC 5288: nonce = implicit_nonce (4 bytes from IV) || explicit_nonce (8 bytes fr
       result)))
 
 (defun record-decrypt-gcm (enc-key iv seq-num content-type data version aes-bits)
-  "Decrypt using AES-GCM."
-  (let ((nonce (build-gcm-nonce seq-num iv))
+  "Decrypt using AES-GCM. DATA = explicit_nonce(8) || ct || tag(16).
+The explicit nonce is taken from the record itself (RFC 5288 Section 3);
+it need not equal the receiver's sequence counter."
+  (let ((nonce (concatenate '(vector (unsigned-byte 8))
+                            (subseq iv 0 4) (subseq data 0 8)))
         (ciphertext (subseq data 8 (- (length data) 16)))
         (tag (subseq data (- (length data) 16))))
-    (let ((aad (build-gcm-aad content-type ciphertext version)))
+    (let ((aad (build-gcm-aad seq-num content-type ciphertext version)))
       (if (= aes-bits 256)
-          (error "AES-256-GCM not yet implemented")
+          (aes-256-gcm-decrypt enc-key nonce ciphertext tag aad)
           (aes-128-gcm-decrypt enc-key nonce ciphertext tag aad)))))
 
 (defun record-decrypt-cbc (enc-key iv mac-key seq-num content-type data
@@ -1257,27 +1261,44 @@ Payload: params + hash(1)=SHA256 + sig_algo(1)=rsa|ecdsa + sig_len(2) + sig."
         result))))
 
 (defun verify-server-key-exchange-signature (server-pub-key client-random server-random ske-payload)
-  "Verify ServerKeyExchange signature over client_random + server_random + params.
+  "Verify ServerKeyExchange signature over client_random+server_random+params.
 SERVER-PUB-KEY is a plist (:n :e) for RSA or raw EC point bytes for ECDSA.
+Supports TLS 1.2 legacy [hash sig] algorithm pairs and modern 2-byte
+signature schemes such as rsa_pss_rsae_sha256 (#x0804).
 Returns T if valid, NIL otherwise."
   (handler-case
       (let ((pos 0))
-        ;; Parse ECDH params: curve_type(1) + named_curve(2) + key_len(1) + key
-        (incf pos)                          ; curve_type
-        (incf pos 2)                        ; named_curve
+        ;; ECDH params: curve_type(1) + named_curve(2) + key_len(1) + key
+        (incf pos)
+        (incf pos 2)
         (let ((key-len (aref ske-payload pos)))
           (incf pos)
           (let ((ecdh-params (subseq ske-payload 0 (+ 1 2 1 key-len))))
             (incf pos key-len)
-            ;; Hash algorithm
-            (incf pos)
-            ;; Signature algorithm (rsa=1, ecdsa=3); absent in legacy payloads
-            (let ((sig-algo (if (< pos (length ske-payload))
-                                (aref ske-payload pos)
-                                #x03)))
-              (when (member sig-algo '(#x01 #x03))
-                (incf pos))
-              ;; Signature
+            ;; SignatureAndHashAlgorithm or signature scheme
+            (let* ((first-byte (aref ske-payload pos))
+                   (scheme
+                     (if (= first-byte #x08)
+                         (let ((code (logior (ash first-byte 8)
+                                             (aref ske-payload (1+ pos)))))
+                           (incf pos 2)
+                           (case code
+                             (#x0804 :pss-sha256)
+                             (#x0805 :pss-sha384)
+                             (#x0806 :pss-sha512)
+                             (otherwise :unknown-modern)))
+                         (progn
+                           (incf pos)
+                           (let ((sig-alg (aref ske-payload pos)))
+                             (incf pos)
+                             (if (= sig-alg #x01)
+                                 (case first-byte
+                                   (#x02 :pkcs1-sha1)
+                                   (#x04 :pkcs1-sha256)
+                                   (#x05 :pkcs1-sha384)
+                                   (#x06 :pkcs1-sha512)
+                                   (otherwise #x01))
+                                 sig-alg))))))
               (let ((sig-len (logior (ash (aref ske-payload pos) 8)
                                      (aref ske-payload (1+ pos)))))
                 (incf pos 2)
@@ -1285,21 +1306,28 @@ Returns T if valid, NIL otherwise."
                       (data-to-verify (concatenate '(vector (unsigned-byte 8))
                                                    client-random server-random ecdh-params)))
                   (cond
-                    ((= sig-algo #x01)
-                     ;; RSA PKCS#1 v1.5 SHA-256
-                     (let ((key (if (and (listp server-pub-key) (getf server-pub-key :n))
-                                    (make-rsa-public-key (getf server-pub-key :n)
-                                                         (getf server-pub-key :e))
+                    ((member scheme '(:pss-sha256 :pss-sha384 :pss-sha512))
+                     (let ((key (or (and (listp server-pub-key)
+                                         (getf server-pub-key :n)
+                                         (make-rsa-public-key (getf server-pub-key :n)
+                                                              (getf server-pub-key :e)))
                                     server-pub-key)))
-                       (rsa-verify key data-to-verify sig-bytes)))
+                       (rsa-verify key data-to-verify sig-bytes scheme)))
+                    ((eq scheme :unknown-modern) nil)
+                    ((member scheme '(#x01 :pkcs1-sha1 :pkcs1-sha256
+                                      :pkcs1-sha384 :pkcs1-sha512))
+                     (let* ((key (if (and (listp server-pub-key)
+                                          (getf server-pub-key :n))
+                                     (make-rsa-public-key (getf server-pub-key :n)
+                                                          (getf server-pub-key :e))
+                                     server-pub-key))
+                            (sch (if (eq scheme #x01) :pkcs1-sha256 scheme)))
+                       (rsa-verify key data-to-verify sig-bytes sch)))
                     (t
-                     ;; ECDSA
                      (multiple-value-bind (r s)
                          (decode-ecdsa-signature sig-bytes)
                        (verify-ecdsa server-pub-key data-to-verify r s))))))))))
     (error () nil)))
-
-;;; RSA PreMasterSecret for TLS 1.2 RSA key exchange (RFC 5246 Section 7.4.7.1)
 
 (defun generate-pre-master-secret (&optional (version #x0303))
   "Generate 48-byte PreMasterSecret: version(2) + random(46).
@@ -1370,18 +1398,67 @@ Returns plaintext octet vector."
 Returns ciphertext octet vector."
   (ironclad:encrypt-message public-key plaintext :n-bits n-bits))
 
-(defun rsa-verify (public-key message signature)
-  "Verify RSA signature (PKCS#1 v1.5 with SHA-256).
-MESSAGE is the raw data that was signed. SIGNATURE is the signature bytes.
-Returns T if valid."
-  (let ((digest (ironclad:digest-sequence :sha256 message)))
-    (ironclad:verify-signature public-key digest signature)))
+(defun digest-info-prefix (digest-name)
+  "DER DigestInfo header (without digest octets) for EMSA-PKCS1-v1_5."
+  (case digest-name
+    (:sha1   #(#x30 #x21 #x30 #x09 #x06 #x05 #x2b #x0e #x03 #x02 #x1a
+               #x05 #x00 #x04 #x14))
+    (:sha256 #(#x30 #x31 #x30 #x0d #x06 #x09 #x60 #x86 #x48 #x01 #x65
+               #x03 #x04 #x02 #x01 #x05 #x00 #x04 #x20))
+    (:sha384 #(#x30 #x41 #x30 #x0d #x06 #x09 #x60 #x86 #x48 #x01 #x65
+               #x03 #x04 #x02 #x02 #x05 #x00 #x04 #x30))
+    (:sha512 #(#x30 #x51 #x30 #x0d #x06 #x09 #x60 #x86 #x48 #x01 #x65
+               #x03 #x04 #x02 #x03 #x05 #x00 #x04 #x40))
+    (otherwise (error "Unsupported digest for PKCS#1 v1.5: ~A" digest-name))))
+
+(defun pkcs1-v15-encode (digest-name message k)
+  "EMSA-PKCS1-v1_5 encoding (RFC 8017 Section 9.2). K is modulus length in bytes."
+  (let* ((digest (ironclad:digest-sequence digest-name message))
+         (prefix (digest-info-prefix digest-name))
+         (t-len (+ (length prefix) (length digest)))
+         (ps-len (- k t-len 3))
+         (em (make-array k :element-type '(unsigned-byte 8))))
+    (setf (aref em 0) #x00)
+    (setf (aref em 1) #x01)
+    (loop for i from 2 below (+ 2 ps-len)
+          do (setf (aref em i) #xFF))
+    (setf (aref em (+ 2 ps-len)) #x00)
+    (replace em prefix :start1 (+ 3 ps-len))
+    (replace em digest :start1 (+ 3 ps-len (length prefix)))
+    em))
+
+(defun rsa-sign-pkcs1-v15 (private-key digest-name message)
+  "Sign MESSAGE with RSA PKCS#1 v1.5 over DIGEST-NAME.
+ironclad without :pss treats its input as the raw encoded integer."
+  (let* ((nbits (integer-length (ironclad:rsa-key-modulus private-key)))
+         (k (ceiling nbits 8))
+         (em (pkcs1-v15-encode digest-name message k)))
+    (ironclad:sign-message private-key em)))
+
+(defun rsa-verify-pkcs1-v15 (public-key digest-name message signature)
+  "Verify RSA PKCS#1 v1.5 signature over MESSAGE using DIGEST-NAME."
+  (let* ((nbits (integer-length (ironclad:rsa-key-modulus public-key)))
+         (k (ceiling nbits 8))
+         (em (pkcs1-v15-encode digest-name message k)))
+    (and (= k (length signature))
+         (ironclad:verify-signature public-key em signature))))
 
 (defun rsa-sign (private-key message)
-  "Sign message with RSA private key (PKCS#1 v1.5 with SHA-256).
-Returns signature bytes."
-  (let ((digest (ironclad:digest-sequence :sha256 message)))
-    (ironclad:sign-message private-key digest)))
+  "Sign MESSAGE with RSA PKCS#1 v1.5 SHA-256. Returns signature bytes."
+  (rsa-sign-pkcs1-v15 private-key :sha256 message))
+
+(defun rsa-verify (public-key message signature &optional scheme)
+  "Verify RSA signature over MESSAGE. SCHEME selects the mode:
+NIL or :pkcs1-sha256 = PKCS#1 v1.5 SHA-256; :pkcs1-sha1/384/512 likewise;
+:pss-sha256/:pss-sha384/:pss-sha512 = RSA-PSS with that digest."
+  (case scheme
+    (:pss-sha256 (ironclad:verify-signature public-key message signature :pss :sha256))
+    (:pss-sha384 (ironclad:verify-signature public-key message signature :pss :sha384))
+    (:pss-sha512 (ironclad:verify-signature public-key message signature :pss :sha512))
+    (:pkcs1-sha1   (rsa-verify-pkcs1-v15 public-key :sha1   message signature))
+    (:pkcs1-sha384 (rsa-verify-pkcs1-v15 public-key :sha384 message signature))
+    (:pkcs1-sha512 (rsa-verify-pkcs1-v15 public-key :sha512 message signature))
+    (otherwise     (rsa-verify-pkcs1-v15 public-key :sha256 message signature))))
 
 (defun rsa-key-bits (key)
   "Get RSA key size in bits. KEY can be an ironclad public or private key."

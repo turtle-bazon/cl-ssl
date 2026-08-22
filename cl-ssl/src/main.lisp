@@ -114,9 +114,23 @@ successful check the Finished is appended so the responder's own Finished
 
 (defun read-client-key-exchange (stream hs-state)
   "Read ClientKeyExchange and return client public key bytes (ECDHE) or encrypted PMS (RSA).
-For ECDHE: returns 65-byte uncompressed point. For RSA: returns encrypted PreMasterSecret."
-  (let* ((record (cl-ssl.record::decode-record stream))
-         (payload (cl-ssl.record::tls-record-payload record)))
+For ECDHE: returns 65-byte uncompressed point. For RSA: returns encrypted PreMasterSecret.
+Skips an empty Certificate message that some clients send unprompted."
+  (let ((record (cl-ssl.record::decode-record stream))
+        (payload nil))
+    (loop
+      do (setq payload (and record (cl-ssl.record::tls-record-payload record)))
+         (cond
+           ((null payload) (error "Expected ClientKeyExchange"))
+           ((and (= (aref payload 0) cl-ssl.handshake::+handshake-certificate+)
+                 (>= (length payload) 4)
+                 ;; Empty certificate chain: 3-byte list length of zero
+                 (and (= (aref payload 4) 0) (= (aref payload 5) 0) (= (aref payload 6) 0))
+                 (= (length payload) 7))
+            ;; Append to transcript and keep looking for CKE
+            (cl-ssl.handshake:append-handshake-message hs-state payload)
+            (setq record (cl-ssl.record::decode-record stream)))
+           (t (return))))
     (unless (and payload (= (aref payload 0) cl-ssl.handshake::+handshake-client-key-exchange+))
       (error "Expected ClientKeyExchange"))
     (cl-ssl.handshake:append-handshake-message hs-state payload)
@@ -221,18 +235,26 @@ If verify-mode is :peer, verifies certificate chain against CA store."
                           (cl-ssl.x509:parse-rsa-public-key key-bytes)
                           key-bytes))))))))))
 
+(defun curve-id-to-group (id)
+  "Convert a TLS NamedCurve registry id to our group keyword."
+  (case id
+    (#x001d :x25519)
+    (#x0018 :secp384r1)
+    (#x0017 :secp256r1)
+    (otherwise :secp256r1)))
+
 (defun parse-ecdhe-ske (ske-body)
-  "Parse ECDH params from ServerKeyExchange body. Returns server ECDH public key."
+  "Parse ECDH params from ServerKeyExchange body.
+Returns (values server-ecdh-public-key named-curve-id)."
   (let ((pos 0))
     (incf pos)   ; curve_type
-    (incf pos 2) ; named_curve
-    (let ((key-len (aref ske-body pos)))
-      (incf pos)
-      (let ((server-ecdh-pub (subseq ske-body pos (+ pos key-len))))
-        (incf pos key-len)
-        (incf pos)   ; hash_algorithm
-        (incf pos 2) ; signature_len
-        server-ecdh-pub))))
+    (let ((curve-id (logior (ash (aref ske-body pos) 8)
+                            (aref ske-body (1+ pos)))))
+      (incf pos 2)
+      (let ((key-len (aref ske-body pos)))
+        (incf pos)
+        (let ((server-ecdh-pub (subseq ske-body pos (+ pos key-len))))
+          (values server-ecdh-pub curve-id))))))
 
 (defun process-server-key-exchange (stream hs-state)
   "Read ServerKeyExchange, parse ECDH params, verify signature."
@@ -242,8 +264,10 @@ If verify-mode is :peer, verifies certificate chain against CA store."
     (when (and payload (= (aref payload 0) cl-ssl.handshake::+handshake-server-key-exchange+))
       (let ((ske-body (subseq payload 4)))
         (cl-ssl.handshake:append-handshake-message hs-state payload)
-        (setf (cl-ssl.handshake::handshake-state-shared-secret hs-state)
-              (parse-ecdhe-ske ske-body))
+        (multiple-value-bind (srv-pub curve-id)
+            (parse-ecdhe-ske ske-body)
+          (setf (cl-ssl.handshake::handshake-state-shared-secret hs-state) srv-pub
+                (cl-ssl.handshake::handshake-state-server-curve hs-state) curve-id))
         (let ((server-pub-key (cl-ssl.handshake::handshake-state-server-key-pub hs-state)))
           (unless server-pub-key
             (error "No server public key available for SKE verification"))
@@ -656,18 +680,21 @@ Skips compatibility ChangeCipherSpec records (sent by OpenSSL around HRR)."
                  (read-server-changespec-and-finished stream hs-state ctx master-secret version)))
               ((ecdhe-cipher-suite-p negotiated-suite)
                ;; ECDHE key exchange: generate ECDH key pair and perform key agreement
+               (let ((group (curve-id-to-group
+                             (or (cl-ssl.handshake::handshake-state-server-curve hs-state)
+                                 #x0017))))
                (multiple-value-bind (private-key-x public-key-bytes)
-                   (cl-ssl.crypto:ecdh-generate-key :secp256r1)
+                   (cl-ssl.crypto:ecdh-generate-key group)
                  (setf (cl-ssl.handshake::handshake-state-private-key hs-state) private-key-x)
                  (let* ((pre-master-secret (cl-ssl.crypto:ecdh-agree
                                             private-key-x
                                             (cl-ssl.handshake::handshake-state-shared-secret hs-state)
-                                            :secp256r1))
+                                            group))
                         (master-secret (derive-keys
                                          hs-state negotiated-suite pre-master-secret ctx version)))
                    (send-client-key-exchange stream hs-state public-key-bytes)
                    (send-client-finished stream hs-state ctx master-secret version)
-                   (read-server-changespec-and-finished stream hs-state ctx master-secret version))))
+                   (read-server-changespec-and-finished stream hs-state ctx master-secret version)))))
               (t (error "Unsupported cipher suite: ~A" negotiated-suite))))))
     ctx))
 
