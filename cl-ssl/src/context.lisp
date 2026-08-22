@@ -32,6 +32,8 @@
                         +tls13-chacha20-poly1305-sha256+
                         +tls-ecdhe-rsa-with-aes-128-gcm-sha256+
                         +tls-ecdhe-rsa-with-aes-256-gcm-sha384+
+                        +tls-ecdhe-rsa-with-aes-128-cbc-sha256+
+                        +tls-ecdhe-rsa-with-aes-256-cbc-sha384+
                         +tls-rsa-with-aes-128-gcm-sha256+
                         +tls-rsa-with-aes-256-gcm-sha384+
                         +tls-ecdhe-rsa-with-aes-128-cbc-sha+

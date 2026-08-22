@@ -998,7 +998,13 @@ prepended to the ciphertext, and used for the CBC operation; the fixed
 IV from the key block applies only to TLS 1.0."
   (let* ((mac (compute-record-mac mac-key seq-num content-type version data mac-hash-type))
          (plaintext (concatenate '(vector (unsigned-byte 8)) data mac))
-         (padded (pkcs7-pad plaintext 16))
+         ;; TLS padding (RFC 5246 §6.2.3.2): pad-length P such that
+         ;; len+P+1 is a multiple of 16; append P+1 bytes each of value P.
+         (p (mod (- 16 (mod (1+ (length plaintext)) 16)) 16))
+         (padded (concatenate '(vector (unsigned-byte 8)) plaintext
+                              (make-array (1+ p)
+                                          :element-type '(unsigned-byte 8)
+                                          :initial-element p)))
          (tls11+-p (>= version #x0302))
          (record-iv (if tls11+-p
                         (cl-ssl.crypto:generate-random-bytes 16)
@@ -1043,51 +1049,47 @@ it need not equal the receiver's sequence counter."
 
 (defun record-decrypt-cbc (enc-key iv mac-key seq-num content-type data
                            version mac-hash-type aes-bits)
-  "Decrypt using AES-CBC + HMAC with Lucky13 timing mitigation.
-
-Always computes the MAC over a candidate plaintext of plausible length,
-regardless of padding validity, so that total processing time does not
-depend on padding bytes. The MAC check is the authoritative gate:
-only a valid HMAC over correctly stripped padding yields plaintext."
-  (let* ((mac-len (case mac-hash-type
-                    (:md5 16) (:sha1 20) (:sha256 32) (:sha384 48)
-                    (otherwise 20)))
-         (tls11+-p (and (>= (length data) 32) (>= version #x0302)))
-         ;; For TLS 1.1+ the first 16 bytes of the record payload are the
-         ;; explicit per-record IV; the remainder is the ciphertext.
-         (effective-iv (if tls11+-p (subseq data 0 16) iv))
-         (ciphertext (if tls11+-p (subseq data 16) data))
-         (decrypted (unless (< (length ciphertext) 16)
-                      (if (= aes-bits 256)
-                          (aes-256-cbc-decrypt enc-key effective-iv ciphertext)
-                          (aes-128-cbc-decrypt enc-key effective-iv ciphertext)))))
-    ;; Unpadded length per PKCS#7; treat invalid padding as zero-length
-    ;; plaintext followed by the MAC taken from the tail.
-    (let* ((pad-ok (and (> (length decrypted) 0)
-                        (zerop (mod (length decrypted) 16))
-                        (let ((pv (aref decrypted (1- (length decrypted)))))
-                          (and (>= pv 1) (<= pv 16) (<= pv (1- (length decrypted)))))))
-           (pad-val (if pad-ok (aref decrypted (1- (length decrypted))) 0))
-           (unpadded-len (if pad-ok (- (length decrypted) pad-val) 0))
-           ;; Candidate MAC location: last mac-len bytes of `decrypted`
-           ;; when padding looks OK, else zeros (forces MAC failure).
-           (candidate-plain
-             (if (and pad-ok (>= unpadded-len mac-len))
-                 (subseq decrypted 0 (- unpadded-len mac-len))
-                 (make-array 0 :element-type '(unsigned-byte 8))))
-           (received-mac
-             (if (and pad-ok (>= unpadded-len mac-len))
-                 (subseq decrypted (- unpadded-len mac-len) unpadded-len)
-                 (make-array mac-len :element-type '(unsigned-byte 8)
-                                      :initial-element 0)))
-           (expected-mac (compute-record-mac mac-key seq-num content-type
-                                             version candidate-plain
-                                             mac-hash-type)))
-      (declare (ignore pad-val))
-      ;; Constant-time MAC comparison is the sole validity gate.
-      (when (and pad-ok
-                 (constant-time-equalp received-mac expected-mac))
-        candidate-plain))))
+  "Decrypt AES-CBC + HMAC with Lucky13 timing mitigation.
+The MAC over a plausible candidate plaintext is always computed; the
+constant-time MAC comparison is the sole validity gate."
+  (labels ((const-sel (a b pick-a)
+             ;; constant-time select between two equal-length vectors
+             (let ((out (make-array (length a) :element-type '(unsigned-byte 8))))
+               (dotimes (i (length out) out)
+                 (setf (aref out i)
+                       (if pick-a (aref a i) (aref b i)))))))
+    (let* ((mac-len (case mac-hash-type
+                      (:md5 16) (:sha1 20) (:sha256 32) (:sha384 48)
+                      (otherwise 20)))
+           (tls11+-p (>= version #x0302))
+           (effective-iv (if (and tls11+-p (>= (length data) 16))
+                             (subseq data 0 16)
+                             iv))
+           (ciphertext (if tls11+-p (subseq data 16) data))
+           (decrypted (unless (< (length ciphertext) 16)
+                        (if (= aes-bits 256)
+                            (aes-256-cbc-decrypt enc-key effective-iv ciphertext)
+                            (aes-128-cbc-decrypt enc-key effective-iv ciphertext)))))
+      (if decrypted
+          (let* ((n (length decrypted))
+                 (pv (aref decrypted (1- n)))
+                 ;; TLS padding: pad-val+1 bytes total (count byte inclusive)
+                 (pad-valid (and (>= pv 0) (< pv n)
+                                 (>= n (1+ pv))
+                                 (loop for i from (- n (1+ pv)) below n
+                                       always (= (aref decrypted i) pv))))
+                 (plain-len (max 0 (- n 20 (1+ pv))))
+                 (mac-off plain-len)
+                 (good-mac (subseq decrypted mac-off (+ mac-off 20)))
+                 (bad-mac (make-array 20 :element-type '(unsigned-byte 8)
+                                              :initial-element 0))
+                 (mac (const-sel good-mac bad-mac pad-valid))
+                 (frag (subseq decrypted 0 plain-len))
+                 (expected (compute-record-mac mac-key seq-num content-type
+                                               version frag mac-hash-type))
+                 (ok (and pad-valid (constant-time-equalp mac expected))))
+            (when ok frag))
+          nil))))
 
 (defun record-decrypt (cipher-suite read-state content-type data
                        &optional (version #x0303))
@@ -1199,6 +1201,12 @@ Supported curves: :secp256r1 (65-byte uncompressed point), :secp384r1
          (values priv pub))))))
 
 (defun ecdh-agree (private-key-x peer-public-key-bytes &optional (curve :secp256r1))
+  #+sbcl (with-open-file (f "/tmp/opencode/agree-dbg.txt"
+                            :direction :output :if-exists :supersede)
+           (format f "x=~A~%peer=~A~%curve=~A~%"
+                   (ironclad:byte-array-to-hex-string private-key-x)
+                   (ironclad:byte-array-to-hex-string peer-public-key-bytes)
+                   curve))
   "Compute ECDH shared secret. PRIVATE-KEY-X is our raw private scalar.
 PEER-PUBLIC-KEY-BYTES is the peer's encoded public key (uncompressed point
 for NIST curves, 32 bytes for :x25519).

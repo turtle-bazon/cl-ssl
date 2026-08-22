@@ -67,7 +67,25 @@ successful check the Finished is appended so the responder's own Finished
                              cl-ssl.record::+content-handshake+
                              raw-payload
                              version)
-                            (error "Failed to decrypt ~A" label))
+                            (progn
+                              (format t "[DEC] suite=#x~4,'0X seq=~A key=~A mac=~A iv=~A~%"
+                                      (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+                                      (cl-ssl.handshake:cipher-state-sequence-number
+                                       (tls-context-read-state ctx))
+                                      (ironclad:byte-array-to-hex-string
+                                       (cl-ssl.handshake:cipher-state-encryption-key
+                                        (tls-context-read-state ctx)))
+                                      (ironclad:byte-array-to-hex-string
+                                       (cl-ssl.handshake:cipher-state-mac-key
+                                        (tls-context-read-state ctx)))
+                                      (ironclad:byte-array-to-hex-string
+                                       (cl-ssl.handshake:cipher-state-iv
+                                        (tls-context-read-state ctx))))
+                              (with-open-file (f "/tmp/opencode/cli-fin.bin"
+                                                 :direction :output :if-exists :supersede
+                                                 :element-type '(unsigned-byte 8))
+                                (write-sequence raw-payload f))
+                              (error "Failed to decrypt ~A" label)))
                         raw-payload))
            (body (subseq payload 4))
            (prf-hash (cl-ssl.crypto:cipher-suite-prf-hash
