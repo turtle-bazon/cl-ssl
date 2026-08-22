@@ -858,8 +858,10 @@ Outer record always uses content type application_data and version 0x0303."
       (case seq-symbol
         (app-write (incf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state)))
         (otherwise (incf (cl-ssl.handshake::handshake-state-tls13-handshake-write-seq hs-state))))
+      ;; RFC 8446 Section 5.2: ALL protected records have outer type 23;
+      ;; the real content type rides inside the encryption.
       (send-record stream encrypted
-                   :content-type content-type
+                   :content-type cl-ssl.record::+content-application-data+
                    :version #x0303))))
 
 (defun tls13-recv-record (stream hs-state &optional (phase :handshake))
