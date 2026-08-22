@@ -1270,13 +1270,15 @@ a later ClientHello offering this ticket can resume the session."
     ;; Server-side session storage for later resumption
     (let ((cache (tls-context-session-cache ctx)))
       (when cache
-        (setf (gethash (bytes->hex-string ticket) cache)
+        (bordeaux-threads:with-lock-held
+            ((tls-context-session-cache-lock ctx))
+          (setf (gethash (bytes->hex-string ticket) cache)
               (list :lifetime lifetime
                     :age-add age-add
                     :nonce nonce
                     :psk psk
                     :cipher-suite
-                    (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))))
+                    (cl-ssl.handshake::handshake-state-cipher-suite hs-state))))))
     ticket))
 
 (defun tls13-recv-new-session-ticket (ctx)
@@ -1310,14 +1312,16 @@ handshake message carrying a ticket."
                            rms (getf nst :nonce) hash-type))
                      (cache (tls-context-session-cache ctx)))
                 (when cache
-                  (setf (gethash (bytes->hex-string (getf nst :ticket)) cache)
-                        (list :lifetime (getf nst :lifetime)
+                  (bordeaux-threads:with-lock-held
+                      ((tls-context-session-cache-lock ctx))
+                    (setf (gethash (bytes->hex-string (getf nst :ticket)) cache)
+                          (list :lifetime (getf nst :lifetime)
                               :age-add (getf nst :age-add)
                               :nonce (getf nst :nonce)
                               :psk psk
                               :issue-time (get-universal-time)
                               :cipher-suite
-                              (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))))
+                              (cl-ssl.handshake::handshake-state-cipher-suite hs-state))))))
               (getf nst :ticket))))))))
 
 (defun bytes->hex-string (bytes)
@@ -1812,8 +1816,10 @@ Returns :requested if we should also send our own KeyUpdate, or :not-sent."
     (when (and ms cache)
       (let ((sid (cl-ssl.handshake::handshake-state-session-id hs-state)))
         (when (and sid (> (length sid) 0))
-          (setf (gethash (bytes->hex-string sid) cache)
-                (list :master-secret ms :cipher-suite suite :version version)))))))
+          (bordeaux-threads:with-lock-held
+              ((tls-context-session-cache-lock ctx))
+            (setf (gethash (bytes->hex-string sid) cache)
+                  (list :master-secret ms :cipher-suite suite :version version))))))))
 
 (defun tls12-lookup-session (ctx session-id-hex)
   "Look up cached TLS 1.2 session parameters by hex-encoded session ID.

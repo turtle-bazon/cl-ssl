@@ -15,6 +15,7 @@
   ca-cert-paths     ; list of PEM file paths to load
   hostname          ; server hostname for verification
   session-cache     ; session cache for resumption
+  (session-cache-lock (bordeaux-threads:make-lock "session-cache"))
   pending-psk       ; plist for next client handshake resumption offer
   preferred-group   ; force this key exchange group (triggers HRR)
   handshake-state   ; current handshake state
