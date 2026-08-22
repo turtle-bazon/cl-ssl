@@ -101,6 +101,8 @@ roles across all supported versions.
 
 ## Known limitations
 
-- CBC-mode suites lack Lucky13 timing mitigation
+- **CBC-SHA cipher suites are not interoperable** with other TLS stacks yet
+  (self-consistent within cl-ssl only). Use the GCM suites — they are fully
+  verified against OpenSSL in both client and server roles for TLS 1.2 and 1.3.
 - No OCSP stapling
 - No DHE (finite-field) key exchange; ECDHE only

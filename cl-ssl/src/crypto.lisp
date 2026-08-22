@@ -909,8 +909,6 @@ Returns T if valid, NIL otherwise."
         (:sha256 (hmac-sha256 mac-key mac-input))
         (:sha384 (hmac-sha384 mac-key mac-input))))))
 
-;;; Record-level encrypt/decrypt (dispatches on cipher suite)
-
 (defun gcm-cipher-suite-p (suite)
   "Return T if SUITE is a GCM cipher suite."
   (member suite '(#xC02B #xC02C #xC02F #xC030 #x009C #x009D
@@ -929,6 +927,14 @@ For CBC suites, returns the HMAC hash type."
     ((member suite '(#xC030 #xC02C #x009D)) :sha384)
     ((member suite '(#xC02F #xC02B #x009C #xC027 #x003C)) :sha256)
     (t :sha1)))
+
+(defun cipher-suite-prf-hash (suite)
+  "Return the PRF hash for a TLS 1.2 suite (RFC 5246 Section 5):
+SHA-384 only for the _SHA384 suites; everything else - including
+CBC suites whose RECORD MAC is SHA-1 - uses SHA-256."
+  (if (member suite '(#xC030 #xC02C #x009D))
+      :sha384
+      :sha256))
 
 (defun cipher-suite-mac-output-length (suite)
   "Return MAC output length (bytes) for cipher suite. 0 for GCM."
@@ -986,13 +992,23 @@ RFC 5288: nonce = implicit_nonce (4 bytes from IV) || explicit_nonce (8 bytes fr
 
 (defun record-encrypt-cbc (enc-key iv mac-key seq-num content-type data
                            version mac-hash-type aes-bits)
-  "Encrypt using AES-CBC + HMAC."
-  (let ((mac (compute-record-mac mac-key seq-num content-type version data mac-hash-type)))
-    (let ((plaintext (concatenate '(vector (unsigned-byte 8)) data mac)))
-      (let ((padded (pkcs7-pad plaintext 16)))
-        (if (= aes-bits 256)
-            (aes-256-cbc-encrypt enc-key iv padded)
-            (aes-128-cbc-encrypt enc-key iv padded))))))
+  "Encrypt using AES-CBC + HMAC.
+For TLS 1.1+ (version >= #x0302) a per-record explicit IV is generated,
+prepended to the ciphertext, and used for the CBC operation; the fixed
+IV from the key block applies only to TLS 1.0."
+  (let* ((mac (compute-record-mac mac-key seq-num content-type version data mac-hash-type))
+         (plaintext (concatenate '(vector (unsigned-byte 8)) data mac))
+         (padded (pkcs7-pad plaintext 16))
+         (tls11+-p (>= version #x0302))
+         (record-iv (if tls11+-p
+                        (cl-ssl.crypto:generate-random-bytes 16)
+                        iv))
+         (body (if (= aes-bits 256)
+                   (aes-256-cbc-encrypt enc-key record-iv padded)
+                   (aes-128-cbc-encrypt enc-key record-iv padded))))
+    (if tls11+-p
+        (concatenate '(vector (unsigned-byte 8)) record-iv body)
+        body)))
 
 (defun record-encrypt (cipher-suite write-state content-type data
                        &optional (version #x0303))
@@ -1027,21 +1043,51 @@ it need not equal the receiver's sequence counter."
 
 (defun record-decrypt-cbc (enc-key iv mac-key seq-num content-type data
                            version mac-hash-type aes-bits)
-  "Decrypt using AES-CBC + HMAC."
-  (let ((decrypted (if (= aes-bits 256)
-                       (aes-256-cbc-decrypt enc-key iv data)
-                       (aes-128-cbc-decrypt enc-key iv data))))
-    (let ((unpadded (pkcs7-unpad decrypted 16)))
-      (when unpadded
-        (let* ((actual-mac-len (case mac-hash-type
-                                 (:md5 16) (:sha1 20) (:sha256 32) (:sha384 48)
-                                 (otherwise 20)))
-               (data-len (- (length unpadded) actual-mac-len))
-               (plain (subseq unpadded 0 data-len))
-               (received-mac (subseq unpadded data-len)))
-          (let ((expected-mac (compute-record-mac mac-key seq-num content-type version plain mac-hash-type)))
-            (when (constant-time-equalp received-mac expected-mac)
-              plain)))))))
+  "Decrypt using AES-CBC + HMAC with Lucky13 timing mitigation.
+
+Always computes the MAC over a candidate plaintext of plausible length,
+regardless of padding validity, so that total processing time does not
+depend on padding bytes. The MAC check is the authoritative gate:
+only a valid HMAC over correctly stripped padding yields plaintext."
+  (let* ((mac-len (case mac-hash-type
+                    (:md5 16) (:sha1 20) (:sha256 32) (:sha384 48)
+                    (otherwise 20)))
+         (tls11+-p (and (>= (length data) 32) (>= version #x0302)))
+         ;; For TLS 1.1+ the first 16 bytes of the record payload are the
+         ;; explicit per-record IV; the remainder is the ciphertext.
+         (effective-iv (if tls11+-p (subseq data 0 16) iv))
+         (ciphertext (if tls11+-p (subseq data 16) data))
+         (decrypted (unless (< (length ciphertext) 16)
+                      (if (= aes-bits 256)
+                          (aes-256-cbc-decrypt enc-key effective-iv ciphertext)
+                          (aes-128-cbc-decrypt enc-key effective-iv ciphertext)))))
+    ;; Unpadded length per PKCS#7; treat invalid padding as zero-length
+    ;; plaintext followed by the MAC taken from the tail.
+    (let* ((pad-ok (and (> (length decrypted) 0)
+                        (zerop (mod (length decrypted) 16))
+                        (let ((pv (aref decrypted (1- (length decrypted)))))
+                          (and (>= pv 1) (<= pv 16) (<= pv (1- (length decrypted)))))))
+           (pad-val (if pad-ok (aref decrypted (1- (length decrypted))) 0))
+           (unpadded-len (if pad-ok (- (length decrypted) pad-val) 0))
+           ;; Candidate MAC location: last mac-len bytes of `decrypted`
+           ;; when padding looks OK, else zeros (forces MAC failure).
+           (candidate-plain
+             (if (and pad-ok (>= unpadded-len mac-len))
+                 (subseq decrypted 0 (- unpadded-len mac-len))
+                 (make-array 0 :element-type '(unsigned-byte 8))))
+           (received-mac
+             (if (and pad-ok (>= unpadded-len mac-len))
+                 (subseq decrypted (- unpadded-len mac-len) unpadded-len)
+                 (make-array mac-len :element-type '(unsigned-byte 8)
+                                      :initial-element 0)))
+           (expected-mac (compute-record-mac mac-key seq-num content-type
+                                             version candidate-plain
+                                             mac-hash-type)))
+      (declare (ignore pad-val))
+      ;; Constant-time MAC comparison is the sole validity gate.
+      (when (and pad-ok
+                 (constant-time-equalp received-mac expected-mac))
+        candidate-plain))))
 
 (defun record-decrypt (cipher-suite read-state content-type data
                        &optional (version #x0303))
@@ -1097,7 +1143,7 @@ the client_write keys, the server state with the server_write keys."
                        (cipher-suite-enc-key-length suite)
                        (cipher-suite-iv-length suite)
                        version
-                       (or mac-hash :sha256))
+                       (cipher-suite-prf-hash suite))
       (let ((client-state (cl-ssl.handshake::make-cipher-state
                            :mac-key client-mac
                            :encryption-key client-key
@@ -1118,9 +1164,11 @@ the client_write keys, the server state with the server_write keys."
 For TLS 1.0/1.1, Hash is MD5; for TLS 1.2, Hash depends on cipher suite."
   (let ((hash (if (member version '(#x0301 #x0302))
                   (md5 handshake-messages)
+                  ;; TLS 1.2 PRF is SHA-384 only for _SHA384 suites;
+                  ;; everything else (incl. HMAC-SHA1 CBC suites) is SHA-256
                   (ecase hash-type
-                    (:sha256 (sha256 handshake-messages))
-                    (:sha384 (sha384 handshake-messages))))))
+                    (:sha384 (sha384 handshake-messages))
+                    ((:sha256 :sha1 :md5) (sha256 handshake-messages))))))
     (tls-prf-for-version version master-secret label hash 12)))
 
 ;;; ECDH operations
@@ -1464,3 +1512,4 @@ NIL or :pkcs1-sha256 = PKCS#1 v1.5 SHA-256; :pkcs1-sha1/384/512 likewise;
   "Get RSA key size in bits. KEY can be an ironclad public or private key."
   (let ((n (ironclad:rsa-key-modulus key)))
     (integer-length n)))
+

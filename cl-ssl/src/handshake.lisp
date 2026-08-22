@@ -278,10 +278,35 @@ are carried in the supported_versions extension along with key_share."
          (extensions nil)
          (ext-len 0))
     (setf (handshake-state-session-id state) session-id)
-    ;; RFC 5746 secure renegotiation: empty renegotiation_info in CH
-    (let ((ri-ext (encode-extension #xff01 (vector))))
+    ;; RFC 5746 secure renegotiation in ClientHello: extension_data is
+    ;; a zero-length renegotiated_connection vector => 2-byte 0x0000
+    (let ((ri-ext (encode-extension #xff01 (vector 0 0))))
       (push ri-ext extensions)
       (incf ext-len (length ri-ext)))
+    ;; supported_groups (RFC 8422): x25519, secp256r1, secp384r1
+    (let ((sg-ext (encode-extension #x000a
+                                    (vector #x00 #x06   ; list length
+                                            #x00 #x1d   ; x25519
+                                            #x00 #x17   ; secp256r1
+                                            #x00 #x18   ; secp384r1
+                                            ))))
+      (push sg-ext extensions)
+      (incf ext-len (length sg-ext)))
+    ;; ec_point_formats: uncompressed only
+    (let ((pf-ext (encode-extension #x000b
+                                    (vector #x01 #x00))))
+      (push pf-ext extensions)
+      (incf ext-len (length pf-ext)))
+    ;; signature_algorithms (RFC 5246): advertise RSA & ECDSA over
+    ;; sha256/sha384/sha1 so servers can pick CBC/SHA1 suites too
+    (let ((sa-ext (encode-extension #x000d
+                                    (vector #x00 #x06   ; list length
+                                            #x04 #x01   ; sha256+rsa
+                                            #x05 #x01   ; sha384+rsa
+                                            #x02 #x01   ; sha1+rsa
+                                            ))))
+      (push sa-ext extensions)
+      (incf ext-len (length sa-ext)))
     ;; Add SNI extension if hostname is set
     (when (handshake-state-hostname state)
       (let ((sni-ext (encode-sni (handshake-state-hostname state))))

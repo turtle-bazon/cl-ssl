@@ -256,6 +256,7 @@
             #:cipher-suite-iv-length
             #:cipher-suite-mac-output-length
             #:cipher-suite-mac-hash-type
+            #:cipher-suite-prf-hash
             #:cipher-suite-aes-bits
             #:tls-version-prf-hash
             #:derive-cipher-states

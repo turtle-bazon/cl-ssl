@@ -34,7 +34,7 @@ the client writes with client_write keys; the server with server_write keys."
                          (cl-ssl.handshake::handshake-state-client-random hs-state)
                          (cl-ssl.handshake::handshake-state-server-random hs-state)
                          version
-                         (or mac-hash :sha256))))
+                         (cl-ssl.crypto:cipher-suite-prf-hash cipher-suite))))
     (setf (cl-ssl.handshake::handshake-state-master-secret hs-state) master-secret)
     (when ctx
       (multiple-value-bind (client-state server-state)
@@ -70,13 +70,13 @@ successful check the Finished is appended so the responder's own Finished
                             (error "Failed to decrypt ~A" label))
                         raw-payload))
            (body (subseq payload 4))
-           (mac-hash (cl-ssl.crypto:cipher-suite-mac-hash-type
+           (prf-hash (cl-ssl.crypto:cipher-suite-prf-hash
                       (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
            (expected (cl-ssl.crypto:compute-verify-data
                       master-secret label
                       (cl-ssl.handshake::handshake-state-handshake-messages hs-state)
                       version
-                      (or mac-hash :sha256))))
+                      prf-hash)))
       (unless (equalp body expected)
         (error "~A verification failed" label))
       ;; Include peer's Finished in transcript for our own Finished computation
@@ -168,14 +168,14 @@ For ECDHE: cke-payload is the ECDH public key bytes."
   "Send server ChangeCipherSpec then encrypted Finished (RFC 5246 Section 7.4.9)."
   (send-record stream (cl-ssl.handshake::encode-change-cipher-spec)
                :content-type 20 :version version)
-  (let* ((mac-hash (cl-ssl.crypto:cipher-suite-mac-hash-type
+  (let* ((prf-hash (cl-ssl.crypto:cipher-suite-prf-hash
                     (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
          (verify-data (cl-ssl.crypto:compute-verify-data
                        (cl-ssl.handshake::handshake-state-master-secret hs-state)
                        "server finished"
                        (cl-ssl.handshake::handshake-state-handshake-messages hs-state)
                        version
-                       (or mac-hash :sha256)))
+                       prf-hash))
          (finished-msg (cl-ssl.handshake::encode-finished verify-data)))
     (append-handshake-and-send-encrypted stream hs-state ctx finished-msg version)))
 
@@ -304,7 +304,8 @@ Returns (values server-ecdh-public-key named-curve-id)."
                        master-secret "client finished"
                        (cl-ssl.handshake::handshake-state-handshake-messages hs-state)
                        version
-                       (or mac-hash :sha256)))
+                       (cl-ssl.crypto:cipher-suite-prf-hash
+                        (cl-ssl.handshake::handshake-state-cipher-suite hs-state))))
          (finished-msg (cl-ssl.handshake::encode-finished verify-data)))
     (append-handshake-and-send-encrypted stream hs-state ctx finished-msg version)))
 
