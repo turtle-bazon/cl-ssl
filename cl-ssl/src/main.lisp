@@ -859,7 +859,7 @@ Outer record always uses content type application_data and version 0x0303."
         (app-write (incf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state)))
         (otherwise (incf (cl-ssl.handshake::handshake-state-tls13-handshake-write-seq hs-state))))
       (send-record stream encrypted
-                   :content-type cl-ssl.record::+content-application-data+
+                   :content-type content-type
                    :version #x0303))))
 
 (defun tls13-recv-record (stream hs-state &optional (phase :handshake))
@@ -1603,8 +1603,17 @@ VERSION defaults to TLS 1.2 but should be overridden with negotiated version."
       (values (cl-ssl.handshake::handshake-state-tls13-server-app-key hs-state)
               (cl-ssl.handshake::handshake-state-tls13-server-app-iv hs-state))))
 
+(defconstant +tls-max-record-payload+ 16384)
+
 (defun tls-encrypt (ctx data)
-  "Encrypt data for sending."
+  "Encrypt data for sending, splitting into multiple records if needed."
+  (let ((chunks (loop for i from 0 below (length data) by +tls-max-record-payload+
+                      collect (subseq data i (min (+ i +tls-max-record-payload+)
+                                                  (length data))))))
+    (dolist (chunk chunks)
+      (%tls-send-record ctx cl-ssl.record::+content-application-data+ chunk))))
+
+(defun %tls-send-record (ctx content-type data)
   (let ((hs-state (tls-context-handshake-state ctx)))
     (if (= (or (cl-ssl.handshake::handshake-state-version hs-state) #x0303) #x0304)
         ;; TLS 1.3 path
@@ -1615,7 +1624,7 @@ VERSION defaults to TLS 1.2 but should be overridden with negotiated version."
               (let* ((seq-num (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state))
                      (encrypted (cl-ssl.crypto:tls13-record-encrypt
                                  key iv seq-num
-                                 cl-ssl.record::+content-application-data+
+                                 content-type
                                  data
                                  (tls13-suite-aead
                                   (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))))
@@ -1630,7 +1639,7 @@ VERSION defaults to TLS 1.2 but should be overridden with negotiated version."
                      (encrypted (cl-ssl.crypto:record-encrypt
                                  (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
                                  write-state
-                                 cl-ssl.record::+content-application-data+
+                                 content-type
                                  data
                                  version)))
                 (send-record (tls-context-stream ctx) encrypted
