@@ -863,8 +863,17 @@ Algorithm is ecdsa_secp256r1_sha256 (#x0403) or rsa_pss_rsae_sha256 (#x0804)."
                  (ironclad:sign-message key content :pss :sha256))))
       ((:ecdsa :ec)
        ;; ECDSA with SHA-256
+       #+sbcl (with-open-file (f "/tmp/opencode/cv-dbg.txt"
+                                 :direction :output :if-exists :supersede)
+                (format f "content=~A~%"
+                        (ironclad:byte-array-to-hex-string content)))
        (multiple-value-bind (r s)
            (sign-ecdsa (getf private-key-plist :private-key-x) content)
+         #+sbcl (with-open-file (f "/tmp/opencode/cv-dbg.txt"
+                                   :direction :output :if-exists :append)
+                  (format f "r=~A~%s=~A~%"
+                          (ironclad:byte-array-to-hex-string r)
+                          (ironclad:byte-array-to-hex-string s)))
          (values +tls13-sig-algo-ecdsa-secp256r1-sha256+
                  (encode-ecdsa-signature r s))))
       (t (error "Unsupported key type for CertificateVerify: ~A" key-type)))))
@@ -1171,6 +1180,92 @@ For TLS 1.0/1.1, Hash is MD5; for TLS 1.2, Hash depends on cipher suite."
                     ((:sha256 :sha1 :md5) (sha256 handshake-messages))))))
     (tls-prf-for-version version master-secret label hash 12)))
 
+
+;;; Manual ECDSA (P-256) sign/verify built on ironclad's EC point
+;;; primitives. Used instead of ironclad's high-level ECDSA whose
+;;; sign/verify conventions do not interoperate with other stacks.
+
+(defun %ecdsa-mod-n (x)
+  (mod x #xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551))
+
+(defun %ecdsa-int (bytes)
+  (ironclad:octets-to-integer bytes))
+
+(defun %mod-exp (base exp modulus)
+  "Modular exponentiation by square-and-multiply."
+  (let ((result 1)
+        (b (mod base modulus))
+        (e exp))
+    (loop while (> e 0)
+          do (when (oddp e)
+               (setf result (mod (* result b) modulus)))
+          (setf b (mod (* b b) modulus)
+                e (ash e -1)))
+    result))
+
+(defun %ecdsa-bytes (int len)
+  (let ((out (make-array len :element-type '(unsigned-byte 8))))
+    (dotimes (i len out)
+      (setf (aref out i)
+            (ldb (byte 8 (* 8 (- len 1 i))) int)))))
+
+(defconstant +p256-gx+
+  #x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296)
+(defconstant +p256-gy+
+  #x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5)
+(defconstant +p256-n+
+  #xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551)
+
+(defun %p256-generator ()
+  (ironclad:ec-make-point :secp256r1 :x +p256-gx+ :y +p256-gy+))
+
+(defun ecdsa-sign-manual (scalar-x digest)
+  "ECDSA-P256 sign of DIGEST (32 bytes) with private scalar SCALAR-X
+(byte vector). Returns (values r s) as 32-byte big-endian vectors."
+  (let* ((d (%ecdsa-int scalar-x))
+         (z (%ecdsa-int digest))
+         (n   +p256-n+))
+    (loop
+      (let* ((k (ironclad:octets-to-integer
+                 (generate-random-bytes 32)))
+             (Rp (ignore-errors
+                  (ironclad:ec-scalar-mult (%p256-generator) k)))
+             )
+        (when Rp
+          (let* ((R (ironclad:ec-destructure-point Rp))
+                 (r (mod (getf R :x) n)))
+            (unless (zerop r)
+              (let* ((k-inv (%mod-exp k (- n 2) n))
+                     (s (mod (* k-inv (+ z (* r d))) n)))
+                (unless (zerop s)
+                  ;; normalize low-S per RFC 8446 requirement
+                  (let ((s-final (if (> s (/ n 2)) (- n s) s)))
+                    (return (values
+                             (%ecdsa-bytes r 32)
+                             (%ecdsa-bytes s-final 32)))))))))))))
+
+(defun ecdsa-verify-manual (pub-point-bytes digest r-bytes s-bytes)
+  "Verify ECDSA-P256. PUB-POINT-BYTES is the uncompressed public key."
+  (handler-case
+      (let* ((n +p256-n+)
+             (r (%ecdsa-int r-bytes))
+             (s (%ecdsa-int s-bytes))
+             (z (%ecdsa-int digest)))
+        (unless (and (plusp r) (< r n) (plusp s) (< s n))
+          (return-from ecdsa-verify-manual nil))
+        (let* ((w (%mod-exp s (- n 2) n))
+               (u1 (mod (* z w) n))
+               (u2 (mod (* r w) n))
+               (G (%p256-generator))
+               (Q (ironclad:ec-decode-point :secp256r1 pub-point-bytes))
+               (p1 (ironclad:ec-scalar-mult G u1))
+               (p2 (ironclad:ec-scalar-mult Q u2))
+               (sum (ironclad:ec-add p1 p2))
+               (dec (ironclad:ec-destructure-point sum))
+               (v (mod (getf dec :x) n)))
+          (= v r)))
+    (error () nil)))
+
 ;;; ECDH operations
 
 (defun ecdh-generate-key (curve)
@@ -1221,27 +1316,25 @@ NIST curves, raw DH output for :x25519)."
 ;;; ECDSA signing (for ServerKeyExchange, RFC 5246 Section 4.7)
 
 (defun sign-ecdsa (private-key-x data &optional (curve :secp256r1))
-  "Sign DATA with ECDSA using private key. Returns (values r s) as byte vectors."
-  (let* ((hash (sha256 data))
-         (key (ironclad:make-private-key curve :x private-key-x))
-         (sig (ironclad:sign-message key hash)))
-    (let ((destructured (ironclad:destructure-signature curve sig)))
-      (values (getf destructured :r)
-              (getf destructured :s)))))
+  "Sign DATA with ECDSA-P256 using private scalar. Returns (values r s)."
+  (declare (ignore curve))
+  ;; SHA-256 digest of DATA, then deterministic-free ECDSA sign (manual,
+  ;; interops with other TLS stacks)
+  (let ((digest (sha256 data)))
+    (ecdsa-sign-manual private-key-x digest)))
 
 (defun verify-ecdsa (public-key-bytes data r s &optional (curve :secp256r1))
-  "Verify ECDSA signature on DATA using public key."
-  (let* ((hash (sha256 data))
-         (pub (ironclad:make-public-key curve :y public-key-bytes))
-         (sig (ironclad:make-signature curve :r r :s s)))
-    (ironclad:verify-signature pub hash sig)))
+  "Verify ECDSA signature on DATA using public key bytes."
+  (declare (ignore curve))
+  (let ((digest (sha256 data)))
+    (ecdsa-verify-manual public-key-bytes digest r s)))
 
 (defun der-encode-integer (v)
   "DER-encode an unsigned big-endian integer V (byte vector): strip leading
 zeros, prepend 0x00 when the high bit is set, wrap as a DER INTEGER."
   (let* ((first-nonzero (position-if #'plusp v))
          (trimmed (if first-nonzero (subseq v first-nonzero) #(0)))
-         (needs-pad (plusp (aref trimmed 0)))
+         (needs-pad (>= (aref trimmed 0) #x80))
          (body (if needs-pad
                    (concatenate '(vector (unsigned-byte 8)) #(0) trimmed)
                    trimmed))
