@@ -108,16 +108,11 @@
 ;;; Two separate arrays for hi/lo 64-bit halves — no cons cells.
 
 (defun build-ghash-tables (h0 h1)
-  "Build per-position GHASH tables: for each of the 16 byte positions i,
-entry [i*256 + b] holds the 64-bit halves of b * (H >> 8i) in GF(2^128).
-Flat arrays of 16*256 = 4096 u64 entries each."
+  "Build two flat 256-entry tables for GHASH multiplication by H."
   (declare (optimize (speed 3) (safety 1)))
-  (let ((hi-t (make-array (* 16 256) :element-type '(unsigned-byte 64)
-                          :initial-element 0))
-        (lo-t (make-array (* 16 256) :element-type '(unsigned-byte 64)
-                          :initial-element 0)))
-    ;; position 0: value * H for all 256 byte values
-    (dotimes (b 256)
+  (let ((hi-t (make-array 256 :element-type '(unsigned-byte 64) :initial-element 0))
+        (lo-t (make-array 256 :element-type '(unsigned-byte 64) :initial-element 0)))
+    (dotimes (b 256 (values hi-t lo-t))
       (let ((z0 0) (z1 0)
             (v0 h0) (v1 h1))
         (dotimes (bit 8)
@@ -129,33 +124,7 @@ Flat arrays of 16*256 = 4096 u64 entries each."
             (when (= carry 1)
               (setf v0 (logxor v0 #xE100000000000000)))))
         (setf (aref hi-t b) z0
-              (aref lo-t b) z1)))
-    ;; position i (1..15): contribution is b * (H >> 8i). Build by
-    ;; right-shifting H by (8*i) bits once, then tabulating all bytes.
-    (dotimes (pos 15)
-      (let ((shift (+ 8 (* pos 8)))
-            (base (* (1+ pos) 256))
-            (v0 h0) (v1 h1))
-        (dotimes (_ shift)
-          (let ((carry (logand v1 1)))
-            (setf v1 (logior (ash v1 -1) (ash (logand v0 1) 63))
-                  v0 (ash v0 -1))
-            (when (= carry 1)
-              (setf v0 (logxor v0 #xE100000000000000)))))
-        (dotimes (b 256)
-          (let ((z0 0) (z1 0)
-                (sv0 v0) (sv1 v1))
-            (dotimes (bit 8)
-              (when (logbitp (- 7 bit) b)
-                (setf z0 (logxor z0 sv0) z1 (logxor z1 sv1)))
-              (let ((carry (logand sv1 1)))
-                (setf sv1 (logior (ash sv1 -1) (ash (logand sv0 1) 63))
-                      sv0 (ash sv0 -1))
-                (when (= carry 1)
-                  (setf sv0 (logxor sv0 #xE100000000000000)))))
-            (setf (aref hi-t (+ base b)) z0
-                  (aref lo-t (+ base b)) z1)))))
-    (values hi-t lo-t)))
+              (aref lo-t b) z1)))))
 
 (defvar *ghash-hi-table* nil)
 (defvar *ghash-lo-table* nil)
@@ -172,35 +141,38 @@ Returns (values hi-table lo-table)."
       (setf *ghash-cached-h0* h0 *ghash-cached-h1* h1))
     (values *ghash-hi-table* *ghash-lo-table*)))
 
-(defun ghash-multiply-by-h (x hi-table lo-table)
-  "Multiply 128-bit value X by H in GF(2^128) using precomputed per-byte
-tables (Shoup\'s method): 16 table lookups instead of 128 bit steps.
-X is a 16-byte big-endian array; HI-TABLE/LO-TABLE map each of the 16
-byte positions to the partial product H shifted by that position.
+(defun ghash-multiply-by-h (x h0 h1)
+  "Multiply 128-bit value X by H in GF(2^128) (NIST SP 800-38D).
+X is a 16-byte big-endian array; H0/H1 are the 64-bit halves of H.
 Returns (values z0 z1), the 64-bit halves of the product."
   (declare (optimize (speed 3) (safety 0))
            (type (simple-array (unsigned-byte 8) (*)) x)
-           (type (simple-array (unsigned-byte 64) (*)) hi-table lo-table))
+           (type (unsigned-byte 64) h0 h1))
   (let ((z0 (the (unsigned-byte 64) 0))
-        (z1 (the (unsigned-byte 64) 0)))
-    (declare (type (unsigned-byte 64) z0 z1))
-    ;; Process bytes LSB-first: each byte b at position i contributes
-    ;; b * (H >> 8i). The tables store, for each byte VALUE and POSITION,
-    ;; the 64-bit halves of that contribution.
-    (dotimes (i 16)
-      (let* ((b (aref x (- 15 i)))
-             (idx (+ (* i 256) b))
-             (t-hi (aref hi-table idx))
-             (t-lo (aref lo-table idx)))
-        (declare (type (unsigned-byte 64) t-hi t-lo))
-        (setf z0 (logxor z0 t-hi)
-              z1 (logxor z1 t-lo))))
+        (z1 (the (unsigned-byte 64) 0))
+        (x0 (the (unsigned-byte 64) (read-u64be x 0)))
+        (x1 (the (unsigned-byte 64) (read-u64be x 8)))
+        (v0 (the (unsigned-byte 64) h0))
+        (v1 (the (unsigned-byte 64) h1)))
+    (declare (type (unsigned-byte 64) z0 z1 x0 x1 v0 v1))
+    (dotimes (i 128)
+      ;; Process X bits MSB-first; V accumulates H * 2^i
+      (when (if (< i 64)
+                (logbitp (- 63 i) (the (unsigned-byte 64) x0))
+                (logbitp (- 127 i) (the (unsigned-byte 64) x1)))
+        (setf z0 (logxor z0 (the (unsigned-byte 64) v0))
+              z1 (logxor z1 (the (unsigned-byte 64) v1))))
+      ;; V >>= 1 with reduction polynomial R = 0xE1000000...00
+      (let ((carry (logand v1 1)))
+        (setf v1 (logior (ash v1 -1) (ash (logand v0 1) 63))
+              v0 (ash v0 -1))
+        (when (= carry 1)
+          (setf v0 (logxor v0 #xE100000000000000)))))
     (values z0 z1)))
 
 (defun ghash (h data)
   "Compute GHASH(H, X) over data split into 16-byte blocks."
-  (multiple-value-bind (hi-table lo-table)
-      (ghash-init h)
+  (let ((h0 (read-u64be h 0)) (h1 (read-u64be h 8)))
     (let* ((y0 0) (y1 0)
            (len (length data))
            (blocks (ceiling len 16))
@@ -220,7 +192,7 @@ Returns (values z0 z1), the 64-bit halves of the product."
             (when (< (+ start j) len)
               (setf (aref xor-buf j) (logxor (aref xor-buf j) (aref data (+ start j)))))))
         (multiple-value-bind (new-z0 new-z1)
-            (ghash-multiply-by-h xor-buf hi-table lo-table)
+            (ghash-multiply-by-h xor-buf h0 h1)
           (setf y0 new-z0 y1 new-z1)))
       (write-u64-be xor-buf 0 y0)
       (write-u64-be xor-buf 8 y1)
