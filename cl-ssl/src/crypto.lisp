@@ -400,6 +400,13 @@ where S1 = first half, S2 = second half of secret."
   "Derive 48-byte master secret from pre-master secret and randoms.
 VERSION is the TLS version integer. HASH-TYPE is used for TLS 1.2 suites with SHA-384."
   (let ((seed (concatenate '(vector (unsigned-byte 8)) client-random server-random)))
+    #+sbcl (with-open-file (f "/tmp/opencode/ms-dbg.txt"
+                              :direction :output :if-exists :supersede)
+             (format f "pms=~A~%cr=~A~%sr=~A~%hash=~A~%"
+                     (ironclad:byte-array-to-hex-string pre-master-secret)
+                     (ironclad:byte-array-to-hex-string client-random)
+                     (ironclad:byte-array-to-hex-string server-random)
+                     hash-type))
     (if (member version '(#x0301 #x0302))
         (tls-prf-pre12 pre-master-secret "master secret" seed 48)
         (tls-prf pre-master-secret "master secret" seed 48 hash-type))))
@@ -422,6 +429,9 @@ Returns (values client-mac-key server-mac-key client-key server-key client-iv se
                (replace result material :start1 0 :start2 pos :end2 (+ pos len))
                (incf pos len)
                result)))
+      (format t "[KX] cmac=~A~%"
+              (ironclad:byte-array-to-hex-string
+               (subseq material 0 mac-key-len)))
       (values (extract mac-key-len)   ; client MAC key
               (extract mac-key-len)   ; server MAC key
               (extract enc-key-len)   ; client encryption key
@@ -1070,27 +1080,25 @@ constant-time MAC comparison is the sole validity gate."
                         (if (= aes-bits 256)
                             (aes-256-cbc-decrypt enc-key effective-iv ciphertext)
                             (aes-128-cbc-decrypt enc-key effective-iv ciphertext)))))
-      (if decrypted
-          (let* ((n (length decrypted))
-                 (pv (aref decrypted (1- n)))
-                 ;; TLS padding: pad-val+1 bytes total (count byte inclusive)
-                 (pad-valid (and (>= pv 0) (< pv n)
-                                 (>= n (1+ pv))
-                                 (loop for i from (- n (1+ pv)) below n
-                                       always (= (aref decrypted i) pv))))
-                 (plain-len (max 0 (- n 20 (1+ pv))))
-                 (mac-off plain-len)
-                 (good-mac (subseq decrypted mac-off (+ mac-off 20)))
-                 (bad-mac (make-array 20 :element-type '(unsigned-byte 8)
-                                              :initial-element 0))
-                 (mac (const-sel good-mac bad-mac pad-valid))
-                 (frag (subseq decrypted 0 plain-len))
-                 (expected (compute-record-mac mac-key seq-num content-type
-                                               version frag mac-hash-type))
-                 (ok (and pad-valid (constant-time-equalp mac expected))))
-            (when ok frag))
-          nil))))
-
+      (when decrypted
+        (let* ((n (length decrypted))
+               (pv (aref decrypted (1- n)))
+               ;; TLS padding: pad-val+1 bytes total (count byte inclusive)
+               (pad-valid (and (>= pv 0) (< pv n)
+                               (>= n (1+ pv))
+                               (loop for i from (- n (1+ pv)) below n
+                                     always (= (aref decrypted i) pv))))
+               (plain-len (max 0 (- n mac-len (1+ pv))))
+               (mac-off plain-len)
+               (good-mac (subseq decrypted mac-off (+ mac-off mac-len)))
+               (bad-mac (make-array mac-len :element-type '(unsigned-byte 8)
+                                             :initial-element 0))
+               (mac (const-sel good-mac bad-mac pad-valid))
+               (frag (subseq decrypted 0 plain-len))
+               (expected (compute-record-mac mac-key seq-num content-type
+                                             version frag mac-hash-type))
+               (ok (and pad-valid (constant-time-equalp mac expected))))
+          (when ok frag))))))
 (defun record-decrypt (cipher-suite read-state content-type data
                        &optional (version #x0303))
   "Decrypt TLS record payload. Returns decrypted data or NIL on error."

@@ -101,9 +101,5 @@ roles across all supported versions.
 
 ## Known limitations
 
-- **CBC cipher suites**: fully verified as the TLS *client* against
-  OpenSSL (CBC-SHA1/CBC-SHA256). As the TLS *server* they work
-  self-consistently within cl-ssl but are not yet interoperable with other
-  stacks. GCM suites are verified in both roles and are recommended.
 - No OCSP stapling
 - No DHE (finite-field) key exchange; ECDHE only
