@@ -99,7 +99,14 @@ sbcl --noinform --non-interactive \
 Interop against real OpenSSL has been verified for both client and server
 roles across all supported versions.
 
+## OCSP stapling
+
+Set `tls-context-ocsp-response` (DER bytes) on a server context and the
+response is stapled automatically whenever the client sends
+`status_request`. On the client side, read
+`tls-context-peer-ocsp-response` after the handshake to inspect the
+server's stapled response (TLS 1.3).
+
 ## Known limitations
 
-- No OCSP stapling
 - No DHE (finite-field) key exchange; ECDHE only
