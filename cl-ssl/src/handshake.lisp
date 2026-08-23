@@ -134,6 +134,8 @@
   client-key-pub                ; peer client certificate public key
   tls13-pending-message         ; cons (msg-type . payload) read ahead
   tls13-hrr                     ; T when ServerHello was a HelloRetryRequest
+  tls13-client-status-request   ; T when ClientHello carried status_request
+  tls13-stapled-ocsp            ; OCSP response we will staple (server) or received (client)
   tls13-finished-received       ; T if Finished from peer received
   tls13-server-finished-verify  ; expected server Finished verify data
   tls13-client-finished-verify) ; expected client Finished verify data
@@ -403,6 +405,12 @@ are carried in the supported_versions extension along with key_share."
                            ))))
         (push sa-ext extensions)
         (incf ext-len (length sa-ext)))
+      ;; status_request (RFC 8446 §4.3.2): CertificateStatusList which is
+      ;; an empty vector here — encoded as two zero bytes.
+      (let ((sr-ext (encode-extension +ext-status-request+
+                                      (vector #x00 #x00))))
+        (push sr-ext extensions)
+        (incf ext-len (length sr-ext)))
       ;; PSK resumption offer: psk_key_exchange_modes now, pre_shared_key
       ;; appended AFTER the payload is built (it must be the LAST extension
       ;; and its binders depend on the transcript of the partial CH).
@@ -672,12 +680,33 @@ CERT-LIST is a list of DER-encoded certificates.
 CONTEXT is the request_context (empty for now)."
   (let ((certs-data nil)
         (total-len 0))
-    ;; Build certificate entries
+    ;; Build certificate entries. An entry may be a bare DER vector or a
+    ;; plist (:der bytes :ocsp ocsp-response); the latter staples the OCSP
+    ;; response as a status_request per-certificate extension
+    ;; (RFC 8446 Section 4.4.2.1).
     (dolist (cert cert-list)
       (let* ((cert-bytes (if (and (consp cert) (getf cert :der))
                              (getf cert :der)
                              cert))
-             (entry-len (+ 3 (length cert-bytes) 2)))  ;; cert_len(3) + cert + extensions_len(2)
+             (ocsp (when (and (consp cert) (listp cert)) (getf cert :ocsp)))
+             (status-ext
+               (when ocsp
+                 (let* ((status (concatenate '(vector (unsigned-byte 8))
+                                             (vector 1)
+                                             (vector (ldb (byte 8 16) (length ocsp))
+                                                     (ldb (byte 8 8) (length ocsp))
+                                                     (ldb (byte 8 0) (length ocsp)))
+                                             ocsp))
+                        ;; per-cert ext carries CertificateStatus directly
+                        (data status))
+                   (encode-extension +ext-status-request+ data))))
+             (exts (if status-ext
+                       (concatenate '(vector (unsigned-byte 8))
+                                    (vector (ldb (byte 8 8) (length status-ext))
+                                            (ldb (byte 8 0) (length status-ext)))
+                                    status-ext)
+                       (make-array 2 :element-type '(unsigned-byte 8))))
+             (entry-len (+ 3 (length cert-bytes) (length exts))))
         (let ((entry (make-array entry-len :element-type '(unsigned-byte 8)))
               (pos 0))
           ;; Certificate length (3 bytes)
@@ -686,9 +715,8 @@ CONTEXT is the request_context (empty for now)."
           (setf (aref entry pos) (logand (length cert-bytes) #xFF)) (incf pos)
           ;; Certificate
           (replace entry cert-bytes :start1 pos) (incf pos (length cert-bytes))
-          ;; Extensions length (0 for now)
-          (setf (aref entry pos) #x00) (incf pos)
-          (setf (aref entry pos) #x00) (incf pos)
+          ;; Per-certificate extensions (may carry stapled OCSP)
+          (replace entry exts :start1 pos) (incf pos (length exts))
           (push entry certs-data)
           (incf total-len entry-len))))
     ;; Build payload: request_context_len(1) + context + certs_len(3) + entries
@@ -1019,6 +1047,13 @@ HOSTNAME is a string like \"example.com\"."
                      (ext-len (logior (ash (aref payload (+ pos 2)) 8) (aref payload (+ pos 3)))))
                  (incf pos 4)
                  (cond
+                   ;; status_request (RFC 8446 Section 4.4.2.1): in the
+                   ;; ClientHello it has empty extension_data; in EE the
+                   ;; server echoes it empty too; in a Certificate entry it
+                   ;; carries a CertificateStatus struct.
+                   ((= ext-type +ext-status-request+)
+                    (setf (getf result :status-request) t)
+                    (incf pos ext-len))
                    ;; supported_versions: ServerHello carries a single 2-byte
                    ;; version; ClientHello carries u8-length + version list
                    ((= ext-type +ext-supported-versions+)

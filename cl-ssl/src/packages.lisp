@@ -119,6 +119,8 @@
            #:tls12-store-session
            #:tls12-lookup-session
            #:tls-context-session-cache
+           #:tls-context-ocsp-response
+           #:tls-context-peer-ocsp-response
            #:tls-context-preferred-group
            #:tls-handshake
            #:tls-encrypt

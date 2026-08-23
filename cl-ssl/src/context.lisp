@@ -17,6 +17,8 @@
   session-cache     ; session cache for resumption
   (session-cache-lock (bordeaux-threads:make-lock "session-cache"))
   pending-psk       ; plist for next client handshake resumption offer
+  ocsp-response     ; DER-encoded OCSP response for stapling (or NIL)
+  peer-ocsp-response ; OCSP response stapled by the peer (client side, or NIL)
   preferred-group   ; force this key exchange group (triggers HRR)
   handshake-state   ; current handshake state
   read-state        ; current read cipher state

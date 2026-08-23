@@ -226,6 +226,9 @@ If verify-mode is :peer, verifies certificate chain against CA store."
           (when certs
             (let ((leaf (first certs)))
               (setf (cl-ssl.handshake::handshake-state-server-certificate hs-state) leaf)
+            (when (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state)
+              (setf (tls-context-peer-ocsp-response ctx)
+                    (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state)))
               ;; Verify hostname if set
               (when (cl-ssl.handshake:handshake-state-hostname hs-state)
                 (unless (cl-ssl.x509:verify-hostname
@@ -380,6 +383,12 @@ record using the context write state (TLS 1.2 style: outer type stays 22)."
       (let ((client-hello (cl-ssl.handshake::decode-client-hello ch-payload)))
         (setf (cl-ssl.handshake::handshake-state-client-random hs-state)
               (getf client-hello :client-random))
+        ;; Track status_request so we can staple an OCSP response
+        (let ((exts (getf client-hello :extensions)))
+          (when exts
+            (setf (cl-ssl.handshake::handshake-state-tls13-client-status-request
+                   hs-state)
+                  (and (getf exts :status-request) t))))
         ;; Negotiate version: prefer supported_versions extension (TLS 1.3+),
         ;; fall back to legacy_version field
         (let* ((client-version (getf client-hello :version))
@@ -1157,13 +1166,26 @@ the transcript and the key-share state from it."
       (tls13-recompute-transcript hs-state))
     ;; 4. Derive handshake traffic keys
     (tls13-derive-handshake-keys hs-state)
-    ;; 5. EncryptedExtensions (ALPN selection if negotiated)
-    (let ((ee-exts (if (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state)
-                       (cl-ssl.handshake::encode-alpn-extension-for-server-hello
-                        (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state))
-                       (make-array 0 :element-type '(unsigned-byte 8)))))
+    ;; 5. EncryptedExtensions (ALPN selection if negotiated). When we hold
+    ;; an OCSP response and the client requested status, echo status_request.
+    (let* ((client-wants-status
+             (cl-ssl.handshake::handshake-state-tls13-client-status-request hs-state))
+           (ocsp (tls-context-ocsp-response ctx))
+           (ee-parts nil))
+      ;; NOTE: we deliberately do NOT emit status_request in EE — some
+      ;; widely deployed stacks reject it there. The staple itself rides
+      ;; in the leaf certificate entry of the Certificate message.
+      (when (and client-wants-status ocsp)
+        (setf (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state) ocsp))
+      (when (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state)
+        (push (encode-alpn-extension-for-server-hello
+               (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state))
+              ee-parts))
       (tls13-send-handshake-message stream hs-state
-                                    (cl-ssl.handshake::encode-encrypted-extensions ee-exts)))
+                                    (cl-ssl.handshake::encode-encrypted-extensions
+                                     (apply #'concatenate
+                                            '(vector (unsigned-byte 8))
+                                            ee-parts))))
     ;; 5b. Client authentication: request a certificate when configured.
     ;; The request context is echoed by the client in its Certificate.
     (let ((want-client-cert (member (tls-context-verify-mode ctx)
@@ -1179,9 +1201,14 @@ the transcript and the key-share state from it."
     ;; 6. Certificate
     (unless (tls-context-certificate ctx)
       (error "TLS 1.3 server requires a certificate"))
-    (tls13-send-handshake-message stream hs-state
-                                  (cl-ssl.handshake::encode-tls13-certificate
-                                   (list (tls-context-certificate ctx))))
+    (let ((leaf (tls-context-certificate ctx))
+          (ocsp (and (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state)
+                     (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state))))
+      (tls13-send-handshake-message stream hs-state
+                                    (cl-ssl.handshake::encode-tls13-certificate
+                                     (list (if ocsp
+                                               (list :der leaf :ocsp ocsp)
+                                               leaf)))))
     ;; 7. CertificateVerify (sign transcript through Certificate)
     (let ((private-key-plist (or (tls-context-private-key-plist ctx)
                                  (error "TLS 1.3 server requires a private key"))))
@@ -1585,13 +1612,36 @@ Format: request_context_len(1) + context + certs_len(3) + entries."
                         (der (subseq cert-payload (+ pos 3) (+ pos 3 cert-len))))
                    (incf pos 3)
                    (incf pos cert-len)
-                   ;; Skip certificate extensions (2-byte length)
-                   (incf pos 2)
+                   ;; Per-certificate extensions: may carry a stapled OCSP
+                   ;; response as a status_request extension
+                   (let* ((exts-len (logior (ash (aref cert-payload pos) 8)
+                                            (aref cert-payload (+ pos 1))))
+                          (exts-end (+ pos 2 exts-len))
+                          (scan (+ pos 2)))
+                     (incf pos 2)
+                     (loop while (< scan exts-end)
+                           do (let* ((et (logior (ash (aref cert-payload scan) 8)
+                                                 (aref cert-payload (+ scan 1))))
+                                     (el (logior (ash (aref cert-payload (+ scan 2)) 8)
+                                                 (aref cert-payload (+ scan 3)))))
+                                ;; status_request: type(1)=ocsp + len(3) + resp
+                                (when (= et cl-ssl.handshake::+ext-status-request+
+                                          )
+                                  (when (>= el 4)
+                                    (setf (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp
+                                           hs-state)
+                                          (subseq cert-payload (+ scan 7)
+                                                  (+ scan 4 el)))))
+                                (incf scan (+ 4 el))))
+                     (setf pos exts-end))
                    (push (cl-ssl.x509:parse-certificate der) certs)))
         (setf certs (nreverse certs))
         (when certs
           (let ((leaf (first certs)))
             (setf (cl-ssl.handshake::handshake-state-server-certificate hs-state) leaf)
+            (when (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state)
+              (setf (tls-context-peer-ocsp-response ctx)
+                    (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state)))
             ;; Hostname verification
             (when (cl-ssl.handshake::handshake-state-hostname hs-state)
               (unless (cl-ssl.x509:verify-hostname
