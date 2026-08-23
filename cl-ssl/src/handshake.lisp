@@ -188,6 +188,37 @@
         (setf (fill-pointer current) new-len)
         (replace current msg-bytes :start1 (- new-len len))))))
 
+(defun tls13-apply-hrr-transcript (state hrr-payload &optional (hash-type :sha256))
+  "Apply the RFC 8446 Section 4.4.1 HelloRetryRequest transcript rewrite.
+
+After a HelloRetryRequest, the ClientHello that preceded it is REPLACED in
+the transcript by the synthetic message_hash entry:
+
+  FE 00 00 <Hash.length> || Hash(messages-before-HRR)
+
+followed by the HelloRetryRequest itself. STATE\'s handshake-messages must
+already contain CH1 || HRR-PAYLOAD; they are rewritten in place."
+  (let* ((digest-name (ecase hash-type (:sha256 :sha256) (:sha384 :sha384)))
+         (hash-len (ecase hash-type (:sha256 32) (:sha384 48)))
+         (msgs (handshake-state-handshake-messages state))
+         (total (fill-pointer msgs))
+         (hrr-len (length hrr-payload))
+         (ch1-len (- total hrr-len))
+         (ch1 (make-array ch1-len :element-type '(unsigned-byte 8))))
+    (replace ch1 msgs :end2 ch1-len)
+    (let* ((ch1-hash (ironclad:digest-sequence digest-name ch1))
+           ;; synthetic handshake header: msg_type=message_hash (254),
+           ;; 3-byte length = Hash.length, body = H(ClientHello1)
+           (header (vector #xFE
+                           (ldb (byte 8 16) hash-len)
+                           (ldb (byte 8 8) hash-len)
+                           (ldb (byte 8 0) hash-len)))
+           (new-msgs (concatenate '(vector (unsigned-byte 8))
+                                  header ch1-hash hrr-payload)))
+      (setf (fill-pointer msgs) 0)
+      (loop for b across new-msgs do (vector-push-extend b msgs))
+      (values))))
+
 ;;; Message encoding
 
 (defun encode-handshake-into (buffer msg-type payload)
@@ -283,30 +314,34 @@ are carried in the supported_versions extension along with key_share."
     (let ((ri-ext (encode-extension #xff01 (vector 0 0))))
       (push ri-ext extensions)
       (incf ext-len (length ri-ext)))
-    ;; supported_groups (RFC 8422): x25519, secp256r1, secp384r1
-    (let ((sg-ext (encode-extension #x000a
-                                    (vector #x00 #x06   ; list length
-                                            #x00 #x1d   ; x25519
-                                            #x00 #x17   ; secp256r1
-                                            #x00 #x18   ; secp384r1
-                                            ))))
-      (push sg-ext extensions)
-      (incf ext-len (length sg-ext)))
-    ;; ec_point_formats: uncompressed only
-    (let ((pf-ext (encode-extension #x000b
-                                    (vector #x01 #x00))))
-      (push pf-ext extensions)
-      (incf ext-len (length pf-ext)))
-    ;; signature_algorithms (RFC 5246): advertise RSA & ECDSA over
-    ;; sha256/sha384/sha1 so servers can pick CBC/SHA1 suites too
-    (let ((sa-ext (encode-extension #x000d
-                                    (vector #x00 #x06   ; list length
-                                            #x04 #x01   ; sha256+rsa
-                                            #x05 #x01   ; sha384+rsa
-                                            #x02 #x01   ; sha1+rsa
-                                            ))))
-      (push sa-ext extensions)
-      (incf ext-len (length sa-ext)))
+    ;; For TLS <= 1.2 we must add supported_groups, ec_point_formats and
+    ;; signature_algorithms ourselves. The TLS 1.3 path adds its own below
+    ;; (with key_share); duplicates are illegal.
+    (unless tls13-p
+      ;; supported_groups (RFC 8422): x25519, secp256r1, secp384r1
+      (let ((sg-ext (encode-extension #x000a
+                                      (vector #x00 #x06   ; list length
+                                              #x00 #x1d   ; x25519
+                                              #x00 #x17   ; secp256r1
+                                              #x00 #x18   ; secp384r1
+                                              ))))
+        (push sg-ext extensions)
+        (incf ext-len (length sg-ext)))
+      ;; ec_point_formats: uncompressed only
+      (let ((pf-ext (encode-extension #x000b
+                                      (vector #x01 #x00))))
+        (push pf-ext extensions)
+        (incf ext-len (length pf-ext)))
+      ;; signature_algorithms (RFC 5246): advertise RSA & ECDSA over
+      ;; sha256/sha384/sha1 so servers can pick CBC/SHA1 suites too
+      (let ((sa-ext (encode-extension #x000d
+                                      (vector #x00 #x06   ; list length
+                                              #x04 #x01   ; sha256+rsa
+                                              #x05 #x01   ; sha384+rsa
+                                              #x02 #x01   ; sha1+rsa
+                                              ))))
+        (push sa-ext extensions)
+        (incf ext-len (length sa-ext))))
     ;; Add SNI extension if hostname is set
     (when (handshake-state-hostname state)
       (let ((sni-ext (encode-sni (handshake-state-hostname state))))
@@ -362,7 +397,10 @@ are carried in the supported_versions extension along with key_share."
       ;; signature_algorithms
       (let ((sa-ext (encode-signature-algorithms-extension
                      (list +sig-algo-ecdsa-secp256r1-sha256+
-                           +sig-algo-rsa-pss-rsae-sha256+))))
+                           +sig-algo-rsa-pss-rsae-sha256+
+                           #x0401   ; rsa_pkcs1_sha256
+                           #x0201   ; rsa_pkcs1_sha1 (CBC/SHA suites)
+                           ))))
         (push sa-ext extensions)
         (incf ext-len (length sa-ext)))
       ;; PSK resumption offer: psk_key_exchange_modes now, pre_shared_key

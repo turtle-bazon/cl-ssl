@@ -400,13 +400,6 @@ where S1 = first half, S2 = second half of secret."
   "Derive 48-byte master secret from pre-master secret and randoms.
 VERSION is the TLS version integer. HASH-TYPE is used for TLS 1.2 suites with SHA-384."
   (let ((seed (concatenate '(vector (unsigned-byte 8)) client-random server-random)))
-    #+sbcl (with-open-file (f "/tmp/opencode/ms-dbg.txt"
-                              :direction :output :if-exists :supersede)
-             (format f "pms=~A~%cr=~A~%sr=~A~%hash=~A~%"
-                     (ironclad:byte-array-to-hex-string pre-master-secret)
-                     (ironclad:byte-array-to-hex-string client-random)
-                     (ironclad:byte-array-to-hex-string server-random)
-                     hash-type))
     (if (member version '(#x0301 #x0302))
         (tls-prf-pre12 pre-master-secret "master secret" seed 48)
         (tls-prf pre-master-secret "master secret" seed 48 hash-type))))
@@ -429,9 +422,6 @@ Returns (values client-mac-key server-mac-key client-key server-key client-iv se
                (replace result material :start1 0 :start2 pos :end2 (+ pos len))
                (incf pos len)
                result)))
-      (format t "[KX] cmac=~A~%"
-              (ironclad:byte-array-to-hex-string
-               (subseq material 0 mac-key-len)))
       (values (extract mac-key-len)   ; client MAC key
               (extract mac-key-len)   ; server MAC key
               (extract enc-key-len)   ; client encryption key
@@ -1209,12 +1199,6 @@ Supported curves: :secp256r1 (65-byte uncompressed point), :secp384r1
          (values priv pub))))))
 
 (defun ecdh-agree (private-key-x peer-public-key-bytes &optional (curve :secp256r1))
-  #+sbcl (with-open-file (f "/tmp/opencode/agree-dbg.txt"
-                            :direction :output :if-exists :supersede)
-           (format f "x=~A~%peer=~A~%curve=~A~%"
-                   (ironclad:byte-array-to-hex-string private-key-x)
-                   (ironclad:byte-array-to-hex-string peer-public-key-bytes)
-                   curve))
   "Compute ECDH shared secret. PRIVATE-KEY-X is our raw private scalar.
 PEER-PUBLIC-KEY-BYTES is the peer's encoded public key (uncompressed point
 for NIST curves, 32 bytes for :x25519).

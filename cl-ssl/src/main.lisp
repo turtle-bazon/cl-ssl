@@ -81,10 +81,6 @@ successful check the Finished is appended so the responder's own Finished
                                       (ironclad:byte-array-to-hex-string
                                        (cl-ssl.handshake:cipher-state-iv
                                         (tls-context-read-state ctx))))
-                              (with-open-file (f "/tmp/opencode/cli-fin.bin"
-                                                 :direction :output :if-exists :supersede
-                                                 :element-type '(unsigned-byte 8))
-                                (write-sequence raw-payload f))
                               (error "Failed to decrypt ~A" label)))
                         raw-payload))
            (body (subseq payload 4))
@@ -649,6 +645,26 @@ Skips compatibility ChangeCipherSpec records (sent by OpenSSL around HRR)."
     ;; resend the ClientHello, and read the real ServerHello.
     (when (and (= (cl-ssl.handshake::handshake-state-version hs-state) #x0304)
                (cl-ssl.handshake::handshake-state-tls13-hrr hs-state))
+      ;; RFC 8446 Section 4.4.1: replace CH1 in the transcript with the
+      ;; synthetic message_hash entry before appending CH2.
+      (let* ((msgs (cl-ssl.handshake::handshake-state-handshake-messages hs-state))
+             (vec (make-array (length msgs) :element-type '(unsigned-byte 8))))
+        (dotimes (i (length vec)) (setf (aref vec i) (aref msgs i)))
+        ;; locate the HelloRetryRequest (the last server_hello message)
+        (let ((pos 0) (hrr-start nil))
+          (loop while (< pos (length vec))
+                do (let* ((htype (aref vec pos))
+                          (hlen (+ (* 256 (aref vec (+ pos 1)))
+                                   (* 256 (aref vec (+ pos 2)))
+                                   (aref vec (+ pos 3)))))
+                     (when (= htype 2) (setf hrr-start pos))
+                     (incf pos (+ 4 hlen))))
+          (when hrr-start
+            (cl-ssl.handshake::tls13-apply-hrr-transcript
+             hs-state (subseq vec hrr-start)
+             (cl-ssl.crypto:cipher-suite-prf-hash
+              (or (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+                  #xC02F))))))
       (let* ((group (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state))
              (curve (cond ((= group cl-ssl.handshake::+group-x25519+) :x25519)
                           ((= group cl-ssl.handshake::+group-secp384r1+) :secp384r1)
@@ -1055,7 +1071,8 @@ Sections 4.1.2/4.1.4). Appends to transcript."
                    :content-type cl-ssl.record::+content-handshake+
                    :version #x0303)
       (cl-ssl.handshake:append-handshake-message hs-state sh-msg)
-      (tls13-recompute-transcript hs-state))))
+      (tls13-recompute-transcript hs-state)
+      sh-msg)))
 
 (defun tls13-read-second-client-hello (stream hs-state ctx)
   "After HRR, read the client's updated ClientHello (plaintext), update
@@ -1101,7 +1118,12 @@ the transcript and the key-share state from it."
                     hs-state)))
       (setf (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
             (tls-context-preferred-group ctx))
-      (tls13-send-hello-retry-request stream hs-state)
+      (let ((hrr-msg (tls13-send-hello-retry-request stream hs-state)))
+        ;; RFC 8446 Section 4.4.1: synthetic message_hash replaces CH1
+        (cl-ssl.handshake::tls13-apply-hrr-transcript
+         hs-state hrr-msg
+         (cl-ssl.crypto:cipher-suite-prf-hash
+          (cl-ssl.handshake::handshake-state-cipher-suite hs-state))))
       ;; middlebox compat: CCS after HRR
       (send-record stream #(#x01)
                    :content-type cl-ssl.record::+content-change-cipher-spec+
