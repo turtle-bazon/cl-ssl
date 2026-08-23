@@ -954,7 +954,9 @@ Skips compatibility ChangeCipherSpec records. Returns (values content-type plain
                       (cl-ssl.record::tls-record-payload record)
                       (tls13-suite-aead
                        (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
-                   (unless ct (error "TLS 1.3 record decryption failed (bad auth tag)"))
+                   (unless ct (error "TLS 1.3 record decryption failed (bad auth tag) seq=~A suite=#x~4,'0X"
+                                     seq-num
+                                     (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
                    (incf (cl-ssl.handshake::handshake-state-tls13-handshake-read-seq hs-state))
                    (return (values ct plaintext))))))))))
 

@@ -1236,38 +1236,48 @@ NIST curves, raw DH output for :x25519)."
          (sig (ironclad:make-signature curve :r r :s s)))
     (ironclad:verify-signature pub hash sig)))
 
+(defun der-encode-integer (v)
+  "DER-encode an unsigned big-endian integer V (byte vector): strip leading
+zeros, prepend 0x00 when the high bit is set, wrap as a DER INTEGER."
+  (let* ((first-nonzero (position-if #'plusp v))
+         (trimmed (if first-nonzero (subseq v first-nonzero) #(0)))
+         (needs-pad (plusp (aref trimmed 0)))
+         (body (if needs-pad
+                   (concatenate '(vector (unsigned-byte 8)) #(0) trimmed)
+                   trimmed))
+         (len (length body)))
+    (if (< len 128)
+        (concatenate '(vector (unsigned-byte 8))
+                     (vector #x02 len) body)
+        (concatenate '(vector (unsigned-byte 8))
+                     (vector #x02 #x81 len) body))))
+
 (defun encode-ecdsa-signature (r s)
-  "Encode ECDSA signature as raw TLS Signature body (no outer length prefix)."
-  (let* ((r-len (length r))
-         (s-len (length s))
-         (total (+ 2 r-len 2 s-len))
-         (result (make-array total :element-type '(unsigned-byte 8)))
-         (pos 0))
-    ;; r integer
-    (setf (aref result pos) (logand (ash r-len -8) #xFF)) (incf pos)
-    (setf (aref result pos) (logand r-len #xFF)) (incf pos)
-    (replace result r :start1 pos) (incf pos r-len)
-    ;; s integer
-    (setf (aref result pos) (logand (ash s-len -8) #xFF)) (incf pos)
-    (setf (aref result pos) (logand s-len #xFF)) (incf pos)
-    (replace result s :start1 pos)
-    result))
+  "Encode ECDSA signature as DER SEQUENCE { r INTEGER, s INTEGER }
+(the TLS 1.3 ECDSA SignatureValue format, RFC 8446 Section 4.4.3)."
+  (let* ((r-int (der-encode-integer r))
+         (s-int (der-encode-integer s))
+         (body-len (+ (length r-int) (length s-int))))
+    ;; DER length: short form for <128, else long form 0x81 nn
+    (if (< body-len 128)
+        (concatenate '(vector (unsigned-byte 8))
+                     (vector #x30 body-len) r-int s-int)
+        (concatenate '(vector (unsigned-byte 8))
+                     (vector #x30 #x81 body-len) r-int s-int))))
 
 (defun decode-ecdsa-signature (sig-bytes)
-  "Decode raw ECDSA signature (r || s integers) to (values r s)."
-  (let ((pos 0))
-    ;; r integer
-    (let ((r-len (logior (ash (aref sig-bytes pos) 8) (aref sig-bytes (1+ pos)))))
-      (incf pos 2)
-      (let ((r (make-array r-len :element-type '(unsigned-byte 8))))
-        (replace r sig-bytes :start1 0 :start2 pos :end2 (+ pos r-len))
-        (incf pos r-len)
-        ;; s integer
-        (let ((s-len (logior (ash (aref sig-bytes pos) 8) (aref sig-bytes (1+ pos)))))
-          (incf pos 2)
-          (let ((s (make-array s-len :element-type '(unsigned-byte 8))))
-            (replace s sig-bytes :start1 0 :start2 pos :end2 (+ pos s-len))
-            (values r s)))))))
+  "Decode a DER SEQUENCE{r INTEGER, s INTEGER} ECDSA signature
+(TLS 1.3 format) to two big-endian byte-vector integers."
+  (handler-case
+      (let* ((seq (cl-ssl.asn1:parse-asn1-sequence sig-bytes 0))
+             (children (and seq (cl-ssl.asn1:asn1-sequence seq))))
+        (unless (and children (>= (length children) 2))
+          (return-from decode-ecdsa-signature nil))
+        (values (ironclad:integer-to-octets
+                 (cl-ssl.asn1:asn1-integer (first children)))
+                (ironclad:integer-to-octets
+                 (cl-ssl.asn1:asn1-integer (second children)))))
+    (error () nil)))
 
 (defun make-signed-server-key-exchange (private-key-plist client-random server-random ecdh-params)
   "Create ServerKeyExchange with signature over client_random + server_random + params.

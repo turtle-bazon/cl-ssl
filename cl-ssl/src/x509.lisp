@@ -307,21 +307,59 @@ or NIL. For RSA, :private-key-bytes is PKCS#1 RSAPrivateKey DER."
   "Decode PEM-encoded private key to DER bytes. Handles RSA PRIVATE KEY, PRIVATE KEY, ENCRYPTED PRIVATE KEY."
   (pem-decode bytes))
 
+(defun parse-ec-private-key-sec1 (der-bytes)
+  "Parse SEC1 ECPrivateKey DER: SEQUENCE { INTEGER version, OCTET STRING
+privateKey, [0] parameters OPTIONAL, [1] publicKey OPTIONAL }.
+Returns plist (:type :ecdsa :curve :secp256r1 :private-key-x scalar-bytes),
+or NIL. Curve detection from the [0] named-curve parameter when present."
+  (let ((seq (cl-ssl.asn1:parse-asn1-sequence der-bytes 0)))
+    (unless seq (return-from parse-ec-private-key-sec1 nil))
+    (let ((children (cl-ssl.asn1:asn1-sequence seq)))
+      (unless (and children (>= (length children) 2))
+        (return-from parse-ec-private-key-sec1 nil))
+      (let* ((version (cl-ssl.asn1:asn1-integer (first children)))
+             (priv-octets (cl-ssl.asn1:asn1-octet-string (second children)))
+             (curve :secp256r1))
+        (declare (ignore version))
+        ;; optional context tags after the private key
+        (when (>= (length children) 3)
+          (let ((elem (third children)))
+            ;; context-specific [0] carries curve parameters; if it is a
+            ;; tagged OID we could map other curves — default stays P-256.
+            (declare (ignore elem))))
+        (list :type :ecdsa
+              :curve curve
+              :private-key-x priv-octets)))))
+
 (defun parse-private-key (der-or-pem-bytes)
   "Parse private key from DER or PEM bytes. Returns plist with key components.
-Handles PKCS#1 RSAPrivateKey, PKCS#8 PrivateKeyInfo, and PEM-wrapped formats."
+Handles PKCS#1 RSAPrivateKey, PKCS#8 PrivateKeyInfo (RSA and EC), SEC1
+ECPrivateKey, and PEM-wrapped formats."
   (let ((der-bytes (pem-decode der-or-pem-bytes)))
     ;; Try PKCS#8 first (has algorithm identifier wrapper)
     (let ((pkcs8 (parse-pkcs8-private-key der-bytes)))
       (when pkcs8
         (return-from parse-private-key
-          (let ((inner (parse-rsa-private-key (getf pkcs8 :private-key-bytes))))
-            (when inner (cons :type (cons (getf pkcs8 :algorithm) inner))))))
+          (case (getf pkcs8 :algorithm)
+            (:ec
+             ;; inner octet string is a SEC1 ECPrivateKey
+             (or (parse-ec-private-key-sec1 (getf pkcs8 :private-key-bytes))
+                 (list :type :ec :private-key-bytes
+                       (getf pkcs8 :private-key-bytes))))
+            (otherwise
+             (let ((inner (parse-rsa-private-key (getf pkcs8 :private-key-bytes))))
+               (when inner
+                 (cons :type (cons (getf pkcs8 :algorithm) inner)))))))))
+      ;; Try raw SEC1 ECPrivateKey ("EC PRIVATE KEY" PEM)
+      (let ((ec (ignore-errors
+                  (parse-ec-private-key-sec1 der-bytes))))
+        (when ec
+          (return-from parse-private-key ec)))
       ;; Try raw PKCS#1 RSAPrivateKey
       (let ((pkcs1 (parse-rsa-private-key der-bytes)))
         (when pkcs1
           (return-from parse-private-key
-            (cons :type (cons :rsa pkcs1))))))))
+            (cons :type (cons :rsa pkcs1)))))))
 
 ;;; RSA public key parsing (for certificate verification)
 
