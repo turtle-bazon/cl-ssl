@@ -35,6 +35,29 @@ The gap is dominated by two structural factors, not protocol overhead:
    creation; production servers should cache the parsed context (nginx does).
    With a cached context this cost disappears from steady-state handshakes.
 
+## ECDSA certificates (rev 80+)
+
+With an ECDSA-P256 certificate (after fixing DER integer minimal-length
+encoding), full-handshake rate improves:
+
+| Certificate | Handshakes/sec |
+|---|---|
+| RSA-2048 | ~10.5/s |
+| **ECDSA-P256** | **~14/s** (+33%) |
+
+Micro-benchmarks (SBCL, single core):
+
+| Operation | Time |
+|---|---|
+| RSA-2048 PKCS#1 sign (ironclad bignums) | ~30 ms |
+| ECDSA-P256 sign (manual impl on ironclad EC points) | ~5.6 ms |
+| HMAC-SHA256 (200-byte message) | ~10 us |
+| SHA-256 (200-byte message) | ~4 us |
+
+ECDSA required implementing manual sign/verify over ironclad's EC point
+primitives because ironclad's high-level ECDSA does not interoperate with
+other stacks, plus correct minimal-length DER INTEGER encoding.
+
 ## Notes
 
 - Session resumption (TLS 1.3 PSK), implemented in cl-ssl, skips the
