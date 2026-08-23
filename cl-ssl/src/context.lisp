@@ -95,23 +95,44 @@ allowed protocol versions, cipher suites, ALPN protocols, and hostname."
   (setf (tls-context-hostname ctx) hostname)
   ctx)
 
+(defparameter *cert-parse-cache* (make-hash-table :test #'equal)
+  "Memoize parsed certificates/keys by file path. TLS servers reload the
+same PEM files per connection; parsing them is expensive.")
+
 (defun tls-context-load-certificate (ctx cert-path)
   "Load X.509 certificate from file. Handles PEM and DER formats."
   (with-open-file (stream cert-path :element-type '(unsigned-byte 8))
     (let ((bytes (make-array (file-length stream) :element-type '(unsigned-byte 8))))
       (read-sequence bytes stream)
       ;; Decode PEM to DER for storage (TLS handshake sends DER)
-      (setf (tls-context-certificate ctx)
-            (cl-ssl.x509:pem-decode bytes))))
+      (let ((der (cl-ssl.x509:pem-decode bytes)))
+        (setf (tls-context-certificate ctx) der)
+        (setf (gethash (list :cert cert-path) *cert-parse-cache*) der))))
   ctx)
 
 (defun tls-context-load-private-key (ctx key-path)
-  "Load private key from file (PEM or DER). Parses PKCS#1/PKCS#8 and creates ironclad key."
+  "Load private key from file (PEM or DER). Parses PKCS#1/PKCS#8 and creates ironclad key.
+Parsed plist is memoized by path."
+  ;; fast path
+  (when (gethash (list :key key-path) *cert-parse-cache*)
+    (let ((parsed (gethash (list :key key-path) *cert-parse-cache*)))
+      (setf (tls-context-private-key-plist ctx) parsed)
+      (let ((type (getf parsed :type)))
+        (if (eq type :rsa)
+            (setf (tls-context-private-key ctx)
+                  (cl-ssl.crypto:make-rsa-private-key
+                   (getf parsed :n) (getf parsed :e) (getf parsed :d)
+                   (getf parsed :p) (getf parsed :q)
+                   (getf parsed :d-p) (getf parsed :d-q)
+                   (getf parsed :q-inv)))
+            (setf (tls-context-private-key ctx) parsed)))
+      (return-from tls-context-load-private-key ctx)))
   (with-open-file (stream key-path :element-type '(unsigned-byte 8))
     (let ((bytes (make-array (file-length stream) :element-type '(unsigned-byte 8))))
       (read-sequence bytes stream)
       (let ((parsed (cl-ssl.x509:parse-private-key bytes)))
         (when parsed
+          (setf (gethash (list :key key-path) *cert-parse-cache*) parsed)
           (setf (tls-context-private-key-plist ctx) parsed)
           (let ((type (getf parsed :type)))
             (case type
