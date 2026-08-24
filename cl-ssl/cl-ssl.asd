@@ -1,3 +1,11 @@
+;;; Enable ironclad's SBCL x86-64 assembly (AES-NI / PCLMULQDQ) when
+;;; ironclad gets (re)compiled after this file is read. Safe on every CPU:
+;;; ironclad checks hardware support at runtime and falls back to portable
+;;; code. If ironclad was already compiled without the feature, wipe its
+;;; fasl cache once to pick this up.
+#+(and sbcl x86-64)
+(pushnew :ironclad-assembly *features*)
+
 (defsystem #:cl-ssl
   :description "Pure Common Lisp TLS 1.0-1.3 implementation (client and server)"
   :author "Azamat S. Kalimoulline"

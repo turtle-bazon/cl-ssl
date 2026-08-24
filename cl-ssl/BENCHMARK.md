@@ -112,3 +112,32 @@ The gap is dominated by two structural factors, not protocol overhead:
   cost. AES-NI VOPs are the largest remaining single opportunity but are a
   substantial implementation effort (data-vector-set replaced by an
   AESNI/PCLMUL instruction sequence).
+
+## Update: hardware acceleration enabled (rev 92+)
+
+The "substantial implementation effort" above turned out to be unnecessary:
+ironclad ships SBCL x86-64 assembly for AES-NI and PCLMULQDQ behind its
+`:ironclad-assembly` feature (with runtime CPU checks and portable
+fallbacks). `cl-ssl.asd` now pushes that feature on SBCL/x86-64, so a
+fresh build of ironclad uses `aesenc`/`pclmulqdq` automatically.
+
+Measured on the development box (i7, AES-NI + PCLMULQDQ):
+
+- AES-CTR keystream (16 KB record): ~411 MB/s through ironclad's CTR mode.
+- `tls13-record-encrypt` in-process: ~72–86 MB/s (was ~37 MB/s before the
+  batch of optimizations in revs 88–91).
+- GHASH alone: ~182–235 MB/s (unrolled Shoup 8-bit tables, fused XOR pass).
+
+Remaining known levers, in order of expected value:
+
+1. PCLMULQDQ GHASH: ironclad exposes `gmac-mul` (hardware GF(2^128)
+   multiply) behind the same feature. Wiring it into `ghash-update`
+   requires adopting ironclad's reflected-block protocol and a standalone
+   16-byte accumulator. NOTE: attempted on SBCL 2.6.7 with ironclad 0.61 —
+   the `gmac-mul-fast` VOP corrupted RSP (upstream assembly vs newer SBCL
+   mismatch); reverted. Revisit after an ironclad upgrade.
+2. Single-write send path: encrypting at a reserved header offset would
+   remove the last per-record 16 KB copy, but requires CTR keystream at a
+   non-zero buffer offset; ironclad's CTR mishandles `:start`, so that
+   needs our own region implementation to get fast first (or an upstream
+   fix).
