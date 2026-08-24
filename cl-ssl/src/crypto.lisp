@@ -258,16 +258,18 @@ GHASH accumulator Z0..Z3 (four u32 words). Returns (values z0 z1 z2 z3)."
           (ghash-multiply-table xor-buf tab)
         (setf z0 nz0 z1 nz1 z2 nz2 z3 nz3)))))
 
-(defun ghash (h aad ciphertext)
+(defun ghash (h aad ciphertext &optional (end (length ciphertext)))
   "Compute GHASH(H, AAD || CT || lengths) per NIST SP 800-38D.
-AAD may be NIL. No large intermediate buffer is allocated."
+ AAD may be NIL. END limits CIPHERTEXT to its first END bytes (used when
+ CIPHERTEXT is a larger reused buffer). No large intermediate buffer is
+ allocated; the accumulator is carried as four u32 fixnum words."
   (let ((aad (if (typep aad '(simple-array (unsigned-byte 8) (*)))
                  aad (if aad (coerce aad '(simple-array (unsigned-byte 8) (*))) #())))
         (ct (if (typep ciphertext '(simple-array (unsigned-byte 8) (*)))
                 ciphertext (coerce ciphertext '(simple-array (unsigned-byte 8) (*))))))
     (let* ((tab (ghash-init h))
            (aad-len (length aad))
-           (ct-len (length ct))
+           (ct-len (min end (length ct)))
            (xor-buf (make-array 16 :element-type '(unsigned-byte 8)))
            (z0 0) (z1 0) (z2 0) (z3 0))
       (when (plusp aad-len)
@@ -279,7 +281,7 @@ AAD may be NIL. No large intermediate buffer is allocated."
         (multiple-value-setq (z0 z1 z2 z3)
           (ghash-update xor-buf tab z0 z1 z2 z3 lb 16)))
       (ghash-write-y xor-buf z0 z1 z2 z3)
-      xor-buf)))
+      (copy-seq xor-buf))))
 
 ;;; Cached AES ciphers: the key schedule is expanded once per distinct key
 ;;; per thread (specials are per-thread in SBCL, so no cross-thread cipher
@@ -333,9 +335,10 @@ where each of AAD and CT is zero-padded to a 16-byte boundary."
       (replace result (build-ghash-length-block aad-len ct-len) :start1 pos)
       result)))
 
-(defun gcm-compute-tag (key h j0 aad ciphertext)
-  "Compute GCM authentication tag."
-  (let ((g (ghash h aad ciphertext))
+(defun gcm-compute-tag (key h j0 aad ciphertext &optional (end (length ciphertext)))
+  "Compute GCM authentication tag. END limits the GHASH input to the first
+END bytes of CIPHERTEXT (used when CIPHERTEXT is a larger reused buffer)."
+  (let ((g (ghash h aad ciphertext end))
         (enc-j0 (compute-aes-ecb-block key j0))
         (tag (make-array 16 :element-type '(unsigned-byte 8))))
     (dotimes (i 16)
@@ -359,9 +362,8 @@ where each of AAD and CT is zero-padded to a 16-byte boundary."
          (j0-inc (incf-counter (copy-seq j0)))
          (cipher (ironclad:make-cipher :aes :mode :ctr :key key :initialization-vector j0-inc)))
     (ironclad:encrypt cipher data data :start 0 :end end)
-    (let ((view (make-array end :element-type '(unsigned-byte 8) :displaced-to data)))
-      (let ((tag (gcm-compute-tag key h j0 aad view)))
-        (values data tag)))))
+    (let ((tag (gcm-compute-tag key h j0 aad data end)))
+      (values data tag))))
 
 (defun aes-128-gcm-encrypt (key iv data &optional aad)
   "Encrypt data with AES-128-GCM. Returns (values ciphertext tag).
@@ -394,9 +396,8 @@ Returns DATA, or NIL on authentication failure."
          (j0-inc (incf-counter (copy-seq j0)))
          (cipher (ironclad:make-cipher :aes :mode :ctr :key key :initialization-vector j0-inc)))
     (ironclad:encrypt cipher data data :start 0 :end end)
-    (let ((view (make-array end :element-type '(unsigned-byte 8) :displaced-to data)))
-      (let ((tag (gcm-compute-tag key h j0 aad view)))
-        (values data tag)))))
+    (let ((tag (gcm-compute-tag key h j0 aad data end)))
+      (values data tag))))
 
 (defun aes-256-gcm-encrypt (key iv data &optional aad)
   "Encrypt data with AES-256-GCM. KEY must be 32 bytes.
