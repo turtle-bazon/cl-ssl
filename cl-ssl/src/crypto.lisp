@@ -167,13 +167,13 @@ and holds the four words of (B * H * x^(8*(15-J))) in GF(2^128)."
 ;; GHASH tables are cached per distinct H (key). TLS 1.3 uses separate
 ;; client/server keys, so at least two distinct H values are live per
 ;; connection; keying on the full 128-bit H avoids per-record rebuilds.
-(defvar *ghash-table-cache* (make-hash-table :test 'equal))
+(defvar *ghash-table-cache* (make-hash-table :test 'equal :synchronized t))
 
 ;;; Per-key GCM session data: H = AES-ECB(KEY, 0^128) and its GHASH table.
 ;;; Memoized by EQ on the key array (weak: entries vanish when a connection
 ;;; drops its key), so each connection pays the one-time cost on its first
 ;;; record instead of every record.
-(defvar *gcm-session-cache* (make-hash-table :test 'eq :weakness :key))
+(defvar *gcm-session-cache* (make-hash-table :test 'eq :weakness :key :synchronized t))
 
 (defun gcm-session (key)
   "Return (values h tab) for AES KEY, memoized by EQ on the key array."
@@ -198,13 +198,15 @@ and holds the four words of (B * H * x^(8*(15-J))) in GF(2^128)."
     (make-hash-table :test 'eql :weakness :key))
 
 (defun tls13-scratch ()
-  "Return (values scratch ecb-block) private to the calling thread."
+  "Return (values scratch ecb-block) private to the calling thread.
+SCRATCH layout: [0..16)=J0 [16..21)=AAD [21..37)=CTR counter
+[37..53)=GHASH xor buffer [53..69)=GHASH length block."
   #+sbcl
   (let* ((thr sb-thread::*current-thread*)
          (hit (gethash thr *tls13-scratch-table*)))
     (if hit
         (values (car hit) (cdr hit))
-        (let ((pair (cons (make-array 64 :element-type '(unsigned-byte 8))
+        (let ((pair (cons (make-array 96 :element-type '(unsigned-byte 8))
                           (make-array 16 :element-type '(unsigned-byte 8)))))
           (setf (gethash thr *tls13-scratch-table*) pair)
           (values (car pair) (cdr pair)))))
@@ -223,9 +225,9 @@ use for this H and caching it thereafter. Returns the flat table array."
         (setf (gethash k *ghash-table-cache*)
               (build-ghash-tables (first k) (second k) (third k) (fourth k))))))
 
-(defun ghash-multiply-table (x tab)
-  "Multiply 128-bit X by H using precomputed 16x256 tables (32-bit words).
-X is a 16-byte big-endian array. Returns (values z0 z1 z2 z3).
+(defun ghash-multiply-table (x tab &optional (x-off 0))
+  "Multiply 128-bit X[X-OFF..X-OFF+16) by H using precomputed 16x256
+tables (32-bit words). Returns (values z0 z1 z2 z3).
 Fully unrolled: per-byte table bases fold to compile-time constants."
   (declare (optimize (speed 3) (safety 0))
            (type (simple-array (unsigned-byte 8) (*)) x)
@@ -233,112 +235,112 @@ Fully unrolled: per-byte table bases fold to compile-time constants."
   (let ((z0 0) (z1 0) (z2 0) (z3 0))
     (declare (type (unsigned-byte 32) z0 z1 z2 z3))
     ;; j = 0
-    (let ((base (* 4 (aref x 0))))
+    (let ((base (* 4 (aref x (+ 0 x-off)))))
         (declare (type fixnum base))
         (setf z0 (logxor z0 (aref tab base))
               z1 (logxor z1 (aref tab (+ base 1)))
               z2 (logxor z2 (aref tab (+ base 2)))
               z3 (logxor z3 (aref tab (+ base 3)))))
       ;; j = 1
-      (let ((base (+ 1024 (* 4 (aref x 1)))))
+      (let ((base (+ 1024 (* 4 (aref x (+ 1 x-off))))))
         (declare (type fixnum base))
         (setf z0 (logxor z0 (aref tab base))
               z1 (logxor z1 (aref tab (+ base 1)))
               z2 (logxor z2 (aref tab (+ base 2)))
               z3 (logxor z3 (aref tab (+ base 3)))))
       ;; j = 2
-      (let ((base (+ 2048 (* 4 (aref x 2)))))
+      (let ((base (+ 2048 (* 4 (aref x (+ 2 x-off))))))
         (declare (type fixnum base))
         (setf z0 (logxor z0 (aref tab base))
               z1 (logxor z1 (aref tab (+ base 1)))
               z2 (logxor z2 (aref tab (+ base 2)))
               z3 (logxor z3 (aref tab (+ base 3)))))
       ;; j = 3
-      (let ((base (+ 3072 (* 4 (aref x 3)))))
+      (let ((base (+ 3072 (* 4 (aref x (+ 3 x-off))))))
         (declare (type fixnum base))
         (setf z0 (logxor z0 (aref tab base))
               z1 (logxor z1 (aref tab (+ base 1)))
               z2 (logxor z2 (aref tab (+ base 2)))
               z3 (logxor z3 (aref tab (+ base 3)))))
       ;; j = 4
-      (let ((base (+ 4096 (* 4 (aref x 4)))))
+      (let ((base (+ 4096 (* 4 (aref x (+ 4 x-off))))))
         (declare (type fixnum base))
         (setf z0 (logxor z0 (aref tab base))
               z1 (logxor z1 (aref tab (+ base 1)))
               z2 (logxor z2 (aref tab (+ base 2)))
               z3 (logxor z3 (aref tab (+ base 3)))))
       ;; j = 5
-      (let ((base (+ 5120 (* 4 (aref x 5)))))
+      (let ((base (+ 5120 (* 4 (aref x (+ 5 x-off))))))
         (declare (type fixnum base))
         (setf z0 (logxor z0 (aref tab base))
               z1 (logxor z1 (aref tab (+ base 1)))
               z2 (logxor z2 (aref tab (+ base 2)))
               z3 (logxor z3 (aref tab (+ base 3)))))
       ;; j = 6
-      (let ((base (+ 6144 (* 4 (aref x 6)))))
+      (let ((base (+ 6144 (* 4 (aref x (+ 6 x-off))))))
         (declare (type fixnum base))
         (setf z0 (logxor z0 (aref tab base))
               z1 (logxor z1 (aref tab (+ base 1)))
               z2 (logxor z2 (aref tab (+ base 2)))
               z3 (logxor z3 (aref tab (+ base 3)))))
       ;; j = 7
-      (let ((base (+ 7168 (* 4 (aref x 7)))))
+      (let ((base (+ 7168 (* 4 (aref x (+ 7 x-off))))))
         (declare (type fixnum base))
         (setf z0 (logxor z0 (aref tab base))
               z1 (logxor z1 (aref tab (+ base 1)))
               z2 (logxor z2 (aref tab (+ base 2)))
               z3 (logxor z3 (aref tab (+ base 3)))))
       ;; j = 8
-      (let ((base (+ 8192 (* 4 (aref x 8)))))
+      (let ((base (+ 8192 (* 4 (aref x (+ 8 x-off))))))
         (declare (type fixnum base))
         (setf z0 (logxor z0 (aref tab base))
               z1 (logxor z1 (aref tab (+ base 1)))
               z2 (logxor z2 (aref tab (+ base 2)))
               z3 (logxor z3 (aref tab (+ base 3)))))
       ;; j = 9
-      (let ((base (+ 9216 (* 4 (aref x 9)))))
+      (let ((base (+ 9216 (* 4 (aref x (+ 9 x-off))))))
         (declare (type fixnum base))
         (setf z0 (logxor z0 (aref tab base))
               z1 (logxor z1 (aref tab (+ base 1)))
               z2 (logxor z2 (aref tab (+ base 2)))
               z3 (logxor z3 (aref tab (+ base 3)))))
       ;; j = 10
-      (let ((base (+ 10240 (* 4 (aref x 10)))))
+      (let ((base (+ 10240 (* 4 (aref x (+ 10 x-off))))))
         (declare (type fixnum base))
         (setf z0 (logxor z0 (aref tab base))
               z1 (logxor z1 (aref tab (+ base 1)))
               z2 (logxor z2 (aref tab (+ base 2)))
               z3 (logxor z3 (aref tab (+ base 3)))))
       ;; j = 11
-      (let ((base (+ 11264 (* 4 (aref x 11)))))
+      (let ((base (+ 11264 (* 4 (aref x (+ 11 x-off))))))
         (declare (type fixnum base))
         (setf z0 (logxor z0 (aref tab base))
               z1 (logxor z1 (aref tab (+ base 1)))
               z2 (logxor z2 (aref tab (+ base 2)))
               z3 (logxor z3 (aref tab (+ base 3)))))
       ;; j = 12
-      (let ((base (+ 12288 (* 4 (aref x 12)))))
+      (let ((base (+ 12288 (* 4 (aref x (+ 12 x-off))))))
         (declare (type fixnum base))
         (setf z0 (logxor z0 (aref tab base))
               z1 (logxor z1 (aref tab (+ base 1)))
               z2 (logxor z2 (aref tab (+ base 2)))
               z3 (logxor z3 (aref tab (+ base 3)))))
       ;; j = 13
-      (let ((base (+ 13312 (* 4 (aref x 13)))))
+      (let ((base (+ 13312 (* 4 (aref x (+ 13 x-off))))))
         (declare (type fixnum base))
         (setf z0 (logxor z0 (aref tab base))
               z1 (logxor z1 (aref tab (+ base 1)))
               z2 (logxor z2 (aref tab (+ base 2)))
               z3 (logxor z3 (aref tab (+ base 3)))))
       ;; j = 14
-      (let ((base (+ 14336 (* 4 (aref x 14)))))
+      (let ((base (+ 14336 (* 4 (aref x (+ 14 x-off))))))
         (declare (type fixnum base))
         (setf z0 (logxor z0 (aref tab base))
               z1 (logxor z1 (aref tab (+ base 1)))
               z2 (logxor z2 (aref tab (+ base 2)))
               z3 (logxor z3 (aref tab (+ base 3)))))
       ;; j = 15
-      (let ((base (+ 15360 (* 4 (aref x 15)))))
+      (let ((base (+ 15360 (* 4 (aref x (+ 15 x-off))))))
         (declare (type fixnum base))
         (setf z0 (logxor z0 (aref tab base))
               z1 (logxor z1 (aref tab (+ base 1)))
@@ -346,19 +348,19 @@ Fully unrolled: per-byte table bases fold to compile-time constants."
               z3 (logxor z3 (aref tab (+ base 3)))))
     (values z0 z1 z2 z3)))
 
-(defun ghash-write-y (buf z0 z1 z2 z3)
-  "Write the 128-bit accumulator (4 u32 words) big-endian into 16-byte BUF."
+(defun ghash-write-y (buf z0 z1 z2 z3 &optional (off 0))
+  "Write the 128-bit accumulator (4 u32 words) big-endian into BUF[OFF..OFF+16)."
   (declare (optimize (speed 3) (safety 0))
            (type (simple-array (unsigned-byte 8) (*)) buf)
            (type (unsigned-byte 32) z0 z1 z2 z3))
-  (setf (aref buf 0)  (logand #xFF (ash z0 -24)) (aref buf 1)  (logand #xFF (ash z0 -16))
-        (aref buf 2)  (logand #xFF (ash z0 -8))  (aref buf 3)  (logand #xFF z0)
-        (aref buf 4)  (logand #xFF (ash z1 -24)) (aref buf 5)  (logand #xFF (ash z1 -16))
-        (aref buf 6)  (logand #xFF (ash z1 -8))  (aref buf 7)  (logand #xFF z1)
-        (aref buf 8)  (logand #xFF (ash z2 -24)) (aref buf 9)  (logand #xFF (ash z2 -16))
-        (aref buf 10) (logand #xFF (ash z2 -8))  (aref buf 11) (logand #xFF z2)
-        (aref buf 12) (logand #xFF (ash z3 -24)) (aref buf 13) (logand #xFF (ash z3 -16))
-        (aref buf 14) (logand #xFF (ash z3 -8))  (aref buf 15) (logand #xFF z3))
+  (setf (aref buf (+ off 0))  (logand #xFF (ash z0 -24)) (aref buf (+ off 1))  (logand #xFF (ash z0 -16))
+        (aref buf (+ off 2))  (logand #xFF (ash z0 -8))  (aref buf (+ off 3))  (logand #xFF z0)
+        (aref buf (+ off 4))  (logand #xFF (ash z1 -24)) (aref buf (+ off 5))  (logand #xFF (ash z1 -16))
+        (aref buf (+ off 6))  (logand #xFF (ash z1 -8))  (aref buf (+ off 7))  (logand #xFF z1)
+        (aref buf (+ off 8))  (logand #xFF (ash z2 -24)) (aref buf (+ off 9))  (logand #xFF (ash z2 -16))
+        (aref buf (+ off 10)) (logand #xFF (ash z2 -8))  (aref buf (+ off 11)) (logand #xFF z2)
+        (aref buf (+ off 12)) (logand #xFF (ash z3 -24)) (aref buf (+ off 13)) (logand #xFF (ash z3 -16))
+        (aref buf (+ off 14)) (logand #xFF (ash z3 -8))  (aref buf (+ off 15)) (logand #xFF z3))
   (values))
 
 (defun ghash-multiply-by-h (x h0 h1)
@@ -387,7 +389,7 @@ Fully unrolled: per-byte table bases fold to compile-time constants."
     (values z0 z1)))
 
 (declaim (inline ghash-update))
-(defun ghash-update (xor-buf tab z0 z1 z2 z3 data len &optional (data-start 0))
+(defun ghash-update (xor-buf tab z0 z1 z2 z3 data len &optional (data-start 0) (xor-off 0))
   "Process LEN bytes of DATA[DATA-START..] (zero-padded to a 16-byte
 boundary) into the GHASH accumulator Z0..Z3 (four u32 words). Full blocks
 use a fused write-XOR pass (accumulator byte ^ data byte in one store); the
@@ -403,64 +405,84 @@ Returns (values z0 z1 z2 z3)."
     (do ((i 0 (+ i 16)))
         ((>= i full))
       (declare (type fixnum i))
-      (let ((base (+ i data-start)))
-        (declare (type fixnum base))
-        ;; Fused: xor-buf[j] = accumulator byte j ^ data byte, single pass.
-        (setf (aref xor-buf 0)  (logxor (aref data (+ base 0))  (logand #xFF (ash z0 -24)))
-              (aref xor-buf 1)  (logxor (aref data (+ base 1))  (logand #xFF (ash z0 -16)))
-              (aref xor-buf 2)  (logxor (aref data (+ base 2))  (logand #xFF (ash z0 -8)))
-              (aref xor-buf 3)  (logxor (aref data (+ base 3))  (logand #xFF z0))
-              (aref xor-buf 4)  (logxor (aref data (+ base 4))  (logand #xFF (ash z1 -24)))
-              (aref xor-buf 5)  (logxor (aref data (+ base 5))  (logand #xFF (ash z1 -16)))
-              (aref xor-buf 6)  (logxor (aref data (+ base 6))  (logand #xFF (ash z1 -8)))
-              (aref xor-buf 7)  (logxor (aref data (+ base 7))  (logand #xFF z1))
-              (aref xor-buf 8)  (logxor (aref data (+ base 8))  (logand #xFF (ash z2 -24)))
-              (aref xor-buf 9)  (logxor (aref data (+ base 9))  (logand #xFF (ash z2 -16)))
-              (aref xor-buf 10) (logxor (aref data (+ base 10)) (logand #xFF (ash z2 -8)))
-              (aref xor-buf 11) (logxor (aref data (+ base 11)) (logand #xFF z2))
-              (aref xor-buf 12) (logxor (aref data (+ base 12)) (logand #xFF (ash z3 -24)))
-              (aref xor-buf 13) (logxor (aref data (+ base 13)) (logand #xFF (ash z3 -16)))
-              (aref xor-buf 14) (logxor (aref data (+ base 14)) (logand #xFF (ash z3 -8)))
-              (aref xor-buf 15) (logxor (aref data (+ base 15)) (logand #xFF z3))))
+      (let ((base (+ i data-start))
+            (x (+ xor-off 0)))
+        (declare (type fixnum base x))
+        ;; Fused: xor-buf[x+j] = accumulator byte j ^ data byte, single pass.
+        (setf (aref xor-buf x)      (logxor (aref data (+ base 0))  (logand #xFF (ash z0 -24)))
+              (aref xor-buf (+ x 1))  (logxor (aref data (+ base 1))  (logand #xFF (ash z0 -16)))
+              (aref xor-buf (+ x 2))  (logxor (aref data (+ base 2))  (logand #xFF (ash z0 -8)))
+              (aref xor-buf (+ x 3))  (logxor (aref data (+ base 3))  (logand #xFF z0))
+              (aref xor-buf (+ x 4))  (logxor (aref data (+ base 4))  (logand #xFF (ash z1 -24)))
+              (aref xor-buf (+ x 5))  (logxor (aref data (+ base 5))  (logand #xFF (ash z1 -16)))
+              (aref xor-buf (+ x 6))  (logxor (aref data (+ base 6))  (logand #xFF (ash z1 -8)))
+              (aref xor-buf (+ x 7))  (logxor (aref data (+ base 7))  (logand #xFF z1))
+              (aref xor-buf (+ x 8))  (logxor (aref data (+ base 8))  (logand #xFF (ash z2 -24)))
+              (aref xor-buf (+ x 9))  (logxor (aref data (+ base 9))  (logand #xFF (ash z2 -16)))
+              (aref xor-buf (+ x 10)) (logxor (aref data (+ base 10)) (logand #xFF (ash z2 -8)))
+              (aref xor-buf (+ x 11)) (logxor (aref data (+ base 11)) (logand #xFF z2))
+              (aref xor-buf (+ x 12)) (logxor (aref data (+ base 12)) (logand #xFF (ash z3 -24)))
+              (aref xor-buf (+ x 13)) (logxor (aref data (+ base 13)) (logand #xFF (ash z3 -16)))
+              (aref xor-buf (+ x 14)) (logxor (aref data (+ base 14)) (logand #xFF (ash z3 -8)))
+              (aref xor-buf (+ x 15)) (logxor (aref data (+ base 15)) (logand #xFF z3))))
       (multiple-value-bind (nz0 nz1 nz2 nz3)
-          (ghash-multiply-table xor-buf tab)
+          (ghash-multiply-table xor-buf tab xor-off)
         (setf z0 nz0 z1 nz1 z2 nz2 z3 nz3)))
     (when (< full len)
       ;; Tail block: start from accumulator bytes, XOR present data bytes,
       ;; leave absent bytes as accumulator (zero-pad semantics).
-      (ghash-write-y xor-buf z0 z1 z2 z3)
+      (ghash-write-y xor-buf z0 z1 z2 z3 xor-off)
       (do ((j full (+ j 1)))
           ((>= j len))
         (declare (type fixnum j))
-        (setf (aref xor-buf (- j full))
-              (logxor (aref xor-buf (- j full)) (aref data (+ j data-start)))))
+        (setf (aref xor-buf (+ xor-off (- j full)))
+              (logxor (aref xor-buf (+ xor-off (- j full))) (aref data (+ j data-start)))))
       (multiple-value-bind (nz0 nz1 nz2 nz3)
-          (ghash-multiply-table xor-buf tab)
+          (ghash-multiply-table xor-buf tab xor-off)
         (setf z0 nz0 z1 nz1 z2 nz2 z3 nz3))))
   (values z0 z1 z2 z3))
 
-(defun %ghash-words (tab aad ct ct-start ct-len &optional (aad-len (length aad)) (aad-start 0))
+(defun %ghash-words (tab aad ct ct-start ct-len &optional (aad-len (length aad)) (aad-start 0)
+                                                       (xor-buf nil xor-p) (xor-off 0)
+                                                       (lb-buf nil lb-p) (lb-off 0))
   "GHASH core over AAD[AAD-START, AAD-START+AAD-LEN) and
-CT[CT-START, CT-START+CT-LEN) using precomputed TAB. Returns the
-accumulator as (values z0 z1 z2 z3)."
+CT[CT-START, CT-START+CT-LEN) using precomputed TAB. XOR-BUF and LB-BUF
+are caller-provided scratch (allocated when NIL). Returns the accumulator
+as (values z0 z1 z2 z3)."
   (declare (optimize (speed 3) (safety 0))
            (type (simple-array (unsigned-byte 32) (*)) tab)
            (type (simple-array (unsigned-byte 8) (*)) aad ct)
-           (type fixnum ct-start ct-len aad-len aad-start))
-  (let ((xor-buf (make-array 16 :element-type '(unsigned-byte 8)))
+           (type fixnum ct-start ct-len aad-len aad-start lb-off))
+  (let ((xor-buf (if xor-p xor-buf (make-array 16 :element-type '(unsigned-byte 8))))
+        (lb (if lb-p lb-buf (make-array 16 :element-type '(unsigned-byte 8))))
         (z0 0) (z1 0) (z2 0) (z3 0))
-    (declare (type (unsigned-byte 32) z0 z1 z2 z3)
+    (declare (type (simple-array (unsigned-byte 8) (*)) xor-buf lb)
+             (type (unsigned-byte 32) z0 z1 z2 z3)
              (type fixnum aad-len))
     (when (plusp aad-len)
       (multiple-value-setq (z0 z1 z2 z3)
-        (ghash-update xor-buf tab z0 z1 z2 z3 aad aad-len aad-start)))
+        (ghash-update xor-buf tab z0 z1 z2 z3 aad aad-len aad-start xor-off)))
     ;; Hash the ciphertext bytes in place from CT-START.
     (when (plusp ct-len)
       (multiple-value-setq (z0 z1 z2 z3)
-        (ghash-update xor-buf tab z0 z1 z2 z3 ct ct-len ct-start)))
-    (let ((lb (build-ghash-length-block aad-len ct-len)))
-      (multiple-value-setq (z0 z1 z2 z3)
-        (ghash-update xor-buf tab z0 z1 z2 z3 lb 16)))
+        (ghash-update xor-buf tab z0 z1 z2 z3 ct ct-len ct-start xor-off)))
+    ;; Length block: len(AAD) bits || len(CT) bits, big-endian u64 pair.
+    (setf (aref lb (+ lb-off 0))  0 (aref lb (+ lb-off 1))  0
+          (aref lb (+ lb-off 2))  0 (aref lb (+ lb-off 3))  0
+          (aref lb (+ lb-off 4))  (ldb (byte 8 24) (* aad-len 8))
+          (aref lb (+ lb-off 5))  (ldb (byte 8 16) (* aad-len 8))
+          (aref lb (+ lb-off 6))  (ldb (byte 8 8) (* aad-len 8))
+          (aref lb (+ lb-off 7))  (ldb (byte 8 0) (* aad-len 8))
+          (aref lb (+ lb-off 8))  (ldb (byte 8 56) (* ct-len 8))
+          (aref lb (+ lb-off 9))  (ldb (byte 8 48) (* ct-len 8))
+          (aref lb (+ lb-off 10)) (ldb (byte 8 40) (* ct-len 8))
+          (aref lb (+ lb-off 11)) (ldb (byte 8 32) (* ct-len 8))
+          (aref lb (+ lb-off 12)) (ldb (byte 8 24) (* ct-len 8))
+          (aref lb (+ lb-off 13)) (ldb (byte 8 16) (* ct-len 8))
+          (aref lb (+ lb-off 14)) (ldb (byte 8 8) (* ct-len 8))
+          (aref lb (+ lb-off 15)) (ldb (byte 8 0) (* ct-len 8)))
+    (multiple-value-setq (z0 z1 z2 z3)
+      (ghash-update xor-buf tab z0 z1 z2 z3 lb 16 lb-off xor-off))
     (values z0 z1 z2 z3)))
 
 (defun ghash (h aad ciphertext &optional (end (length ciphertext)) (ct-start 0))
@@ -494,7 +516,7 @@ accumulator as (values z0 z1 z2 z3)."
   (declare (optimize (speed 1) (safety 1))
            (type (simple-array (unsigned-byte 8) (*)) key))
   (unless *aes-ecb-cipher-cache*
-    (setf *aes-ecb-cipher-cache* (make-hash-table :test 'equalp)))
+    (setf *aes-ecb-cipher-cache* (make-hash-table :test 'equalp :synchronized t)))
   (or (gethash key *aes-ecb-cipher-cache*)
       (setf (gethash key *aes-ecb-cipher-cache*)
             (ironclad:make-cipher :aes :mode :ecb :key key))))
@@ -654,6 +676,17 @@ J0 = (base_iv XOR pad64(seq)) || 0x00000001."
   (setf (aref out 12) 0 (aref out 13) 0 (aref out 14) 0 (aref out 15) 1)
   (values))
 
+;;; Ironclad's raw AES block-encrypt function (context in in-start out
+;;; out-start). Captured once so the hot loop bypasses ENCRYPT's generic
+;;; dispatch entirely.
+(defvar *aes-block-fn* nil)
+
+(defun %aes-block-fn ()
+  (or *aes-block-fn*
+      (setf *aes-block-fn*
+            (the function (fdefinition 'ironclad::aes-encrypt-block)))))
+
+;;; (reverted to commit-89 body)
 (defun aes-ctr-xor-region (key counter data start end &optional (ctr-off 0))
   "XOR DATA[START,END) in place with the AES-CTR keystream whose first
 counter block is COUNTER[CTR-OFF, CTR-OFF+16) (incremented in place past
@@ -964,7 +997,7 @@ value is WORK-OFFSET + ilen + 16."
                   (aref sc 19) (ldb (byte 8 8) alen)
                   (aref sc 20) (ldb (byte 8 0) alen))
             (multiple-value-bind (g0 g1 g2 g3)
-                (%ghash-words tab sc buf o ilen 5 16)
+                (%ghash-words tab sc buf o ilen 5 16 sc 37 sc 53)
               (declare (type (unsigned-byte 32) g0 g1 g2 g3))
               (let ((ecb (get-ecb-cipher key)))
                 (declare (type (simple-array (unsigned-byte 8) (*)) blk))
