@@ -1732,15 +1732,24 @@ negotiated version."
 
 (defconstant +tls-max-record-payload+ 16384)
 
-(defun tls-encrypt (ctx data)
-  "Encrypt data for sending, splitting into multiple records if needed."
-  (let ((chunks (loop for i from 0 below (length data) by +tls-max-record-payload+
-                      collect (subseq data i (min (+ i +tls-max-record-payload+)
-                                                  (length data))))))
-    (dolist (chunk chunks)
-      (%tls-send-record ctx cl-ssl.record::+content-application-data+ chunk))))
+(defun tls-encrypt (ctx data &key (start 0) (end (length data)))
+  "Encrypt and send DATA[START:END] as application-data records, splitting
+into multiple records if needed. Slicing uses offsets; no per-record
+SUBSEQ copy of the payload is made."
+  (loop for off from start below end by +tls-max-record-payload+
+        do (%tls-send-record ctx cl-ssl.record::+content-application-data+
+                             data
+                             :data-start off
+                             :data-len (min +tls-max-record-payload+
+                                            (- end off))))
+  (- end start))
 
-(defun %tls-send-record (ctx content-type data)
+(defun tls-send-application-data (ctx data &key (start 0) (end (length data)))
+  "Encrypt and send DATA over the TLS connection in CTX."
+  (tls-encrypt ctx data :start start :end end))
+
+(defun %tls-send-record (ctx content-type data &key (data-start 0) data-len)
+  (let ((data-len (or data-len (- (length data) data-start))))
   (let ((hs-state (tls-context-handshake-state ctx)))
     (if (= (or (cl-ssl.handshake::handshake-state-version hs-state) #x0303) #x0304)
         ;; TLS 1.3 path
@@ -1750,50 +1759,71 @@ negotiated version."
                 (tls13-app-write-keys hs-state)
               (let* ((seq-num (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state))
                      (aead (tls13-suite-aead
-                            (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
-                     (wb (or (and (tls-context-crypto-buffer ctx)
-                                  (>= (length (tls-context-crypto-buffer ctx)) (+ (length data) 17))
-                                  (tls-context-crypto-buffer ctx))
-                             (setf (tls-context-crypto-buffer ctx)
-                                   (make-array (+ (length data) 17)
-                                               :element-type '(unsigned-byte 8)))))
-                     (encrypted (cl-ssl.crypto:tls13-record-encrypt
-                                 key iv seq-num
-                                 content-type
-                                 data
-                                 aead
-                                 :work-buffer wb))
-                     (need (+ (length encrypted) 5)))
+                            (cl-ssl.handshake::handshake-state-cipher-suite hs-state))))
                 (incf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state))
-                ;; Reuse a per-connection buffer to avoid allocating a fresh
-                ;; (length+5) record array on every application record.
-                (let ((buf (or (and (tls-context-record-buffer ctx)
-                                    (>= (length (tls-context-record-buffer ctx)) need)
-                                    (tls-context-record-buffer ctx))
-                               (setf (tls-context-record-buffer ctx)
-                                     (make-array need :element-type '(unsigned-byte 8))))))
-                  (setf (aref buf 0) cl-ssl.record::+content-application-data+
-                        (aref buf 1) #x03 (aref buf 2) #x03
-                        (aref buf 3) (ash (length encrypted) -8)
-                        (aref buf 4) (logand (length encrypted) #xFF))
-                  (replace buf encrypted :start1 5)
-                  (write-sequence buf (tls-context-stream ctx))
-                  (force-output (tls-context-stream ctx)))))))
+                (if (member aead '(:aes-128-gcm :aes-256-gcm))
+                    ;; Fast GCM path: reserve 5 bytes at the front of the
+                    ;; reusable crypto buffer for the record header so the
+                    ;; whole record goes out with ONE write-sequence and zero
+                    ;; intermediate 16 KB copies.
+                    (let* ((wb (or (and (tls-context-crypto-buffer ctx)
+                                        (>= (length (tls-context-crypto-buffer ctx)) (+ data-len 38))
+                                        (tls-context-crypto-buffer ctx))
+                                   (setf (tls-context-crypto-buffer ctx)
+                                         (make-array (+ data-len 38)
+                                                     :element-type '(unsigned-byte 8)))))
+                           (total (cl-ssl.crypto:tls13-record-encrypt
+                                   key iv seq-num content-type data aead
+                                   :work-buffer wb
+                                   :data-start data-start
+                                   :data-len data-len
+                                   :work-offset 5)))
+                      (declare (type (simple-array (unsigned-byte 8) (*)) wb)
+                               (type fixnum total))
+                      (setf (aref wb 0) cl-ssl.record::+content-application-data+
+                            (aref wb 1) #x03
+                            (aref wb 2) #x03
+                            (aref wb 3) (ash (- total 5) -8)
+                            (aref wb 4) (logand (- total 5) #xFF))
+                      (write-sequence wb (tls-context-stream ctx) :end total)
+                      (force-output (tls-context-stream ctx)))
+                    ;; Generic AEAD path (e.g. ChaCha20-Poly1305).
+                    (let* ((encrypted (cl-ssl.crypto:tls13-record-encrypt
+                                       key iv seq-num content-type data aead
+                                       :data-start data-start
+                                       :data-len data-len))
+                           (need (+ (length encrypted) 5))
+                           (buf (or (and (tls-context-record-buffer ctx)
+                                         (>= (length (tls-context-record-buffer ctx)) need)
+                                         (tls-context-record-buffer ctx))
+                                    (setf (tls-context-record-buffer ctx)
+                                          (make-array need :element-type '(unsigned-byte 8))))))
+                      (setf (aref buf 0) cl-ssl.record::+content-application-data+
+                            (aref buf 1) #x03 (aref buf 2) #x03
+                            (aref buf 3) (ash (length encrypted) -8)
+                            (aref buf 4) (logand (length encrypted) #xFF))
+                      (replace buf encrypted :start1 5)
+                      (write-sequence buf (tls-context-stream ctx))
+                      (force-output (tls-context-stream ctx))))))))
         ;; TLS 1.2 and earlier
         (let ((write-state (tls-context-write-state ctx)))
           (if write-state
               (let* ((version (cl-ssl.handshake::handshake-state-version hs-state))
+                     (slice (if (or (> data-start 0)
+                                    (/= (+ data-start data-len) (length data)))
+                                (subseq data data-start (+ data-start data-len))
+                                data))
                      (encrypted (cl-ssl.crypto:record-encrypt
                                  (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
                                  write-state
                                  content-type
-                                 data
+                                 slice
                                  version)))
                 (send-record (tls-context-stream ctx) encrypted
                              :content-type cl-ssl.record::+content-application-data+
                              :version version))
               (send-record (tls-context-stream ctx) data
-                           :content-type cl-ssl.record::+content-application-data+))))))
+                           :content-type cl-ssl.record::+content-application-data+)))))))
 
 (defun tls-decrypt (ctx record)
   "Decrypt received record. Returns plaintext bytes or NIL for non-data records."
@@ -1989,10 +2019,6 @@ Returns plist with :master-secret, :cipher-suite, :version or NIL."
   "Return the negotiated cipher suite value, or NIL."
   (cl-ssl.handshake::handshake-state-cipher-suite
    (tls-context-handshake-state ctx)))
-
-(defun tls-send-application-data (ctx data)
-  "Encrypt and send DATA over the TLS connection in CTX."
-  (tls-encrypt ctx data))
 
 (defun tls-receive-application-data (ctx &optional (max-size 16384))
   "Read one TLS record from the connection, decrypt it, and return
