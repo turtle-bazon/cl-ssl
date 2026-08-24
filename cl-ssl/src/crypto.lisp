@@ -581,7 +581,14 @@ reused buffer)."
          (j0 (make-gcm-j0 iv))
          (ctr (incf-counter (copy-seq j0))))
     (declare (type (simple-array (unsigned-byte 8) (*)) ctr))
-    (aes-ctr-xor-region key ctr data start end)
+    ;; Fast path: ironclad's CTR closure loop (single dispatch per call,
+    ;; AES-NI accelerated block function). Its :START handling is broken,
+    ;; so non-zero starts fall back to our region implementation.
+    (if (= start 0)
+        (let ((cipher (ironclad:make-cipher
+                       :aes :mode :ctr :key key :initialization-vector ctr)))
+          (ironclad:encrypt cipher data data :start 0 :end end))
+        (aes-ctr-xor-region key ctr data start end))
     (let ((tag (gcm-compute-tag key h j0 aad data end start)))
       (values data tag))))
 
@@ -614,7 +621,14 @@ Returns DATA, or NIL on authentication failure."
          (j0 (make-gcm-j0 iv))
          (ctr (incf-counter (copy-seq j0))))
     (declare (type (simple-array (unsigned-byte 8) (*)) ctr))
-    (aes-ctr-xor-region key ctr data start end)
+    ;; Fast path: ironclad's CTR closure loop (single dispatch per call,
+    ;; AES-NI accelerated block function). Its :START handling is broken,
+    ;; so non-zero starts fall back to our region implementation.
+    (if (= start 0)
+        (let ((cipher (ironclad:make-cipher
+                       :aes :mode :ctr :key key :initialization-vector ctr)))
+          (ironclad:encrypt cipher data data :start 0 :end end))
+        (aes-ctr-xor-region key ctr data start end))
     (let ((tag (gcm-compute-tag key h j0 aad data end start)))
       (values data tag))))
 
