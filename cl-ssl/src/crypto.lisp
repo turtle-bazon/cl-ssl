@@ -97,6 +97,11 @@
           (ash (aref vec (+ offset 4)) 24) (ash (aref vec (+ offset 5)) 16)
           (ash (aref vec (+ offset 6)) 8)  (aref vec (+ offset 7))))
 
+(defun read-u32be (vec offset)
+  "Read a 32-bit big-endian integer (fits in a fixnum on 64-bit Lisp) from VEC."
+  (logior (ash (aref vec offset) 24) (ash (aref vec (+ offset 1)) 16)
+          (ash (aref vec (+ offset 2)) 8) (aref vec (+ offset 3))))
+
 (defun write-u64-be (buf offset value)
   "Write a 64-bit big-endian value to BUF at OFFSET."
   (dotimes (i 8)
@@ -104,47 +109,110 @@
     (setf (aref buf (+ offset i))
           (logand #xFF (ash value (- (* 8 (- 7 i))))))))
 
-;;; GHASH multiply: flat-array lookup with 256-entry table (no cons cells)
-;;; Two separate arrays for hi/lo 64-bit halves — no cons cells.
+;;; GHASH multiply: precompute H shifted per byte-position (16x256 tables of
+;;; 32-bit fixnum words) once per key. A 128-bit value is held as four
+;;; (unsigned-byte 32) words so all arithmetic stays in fixnums (no bignum
+;;; allocation). Each block multiply is then 16 table lookups + 16 XORs.
 
-(defun build-ghash-tables (h0 h1)
-  "Build two flat 256-entry tables for GHASH multiplication by H."
-  (declare (optimize (speed 3) (safety 1)))
-  (let ((hi-t (make-array 256 :element-type '(unsigned-byte 64) :initial-element 0))
-        (lo-t (make-array 256 :element-type '(unsigned-byte 64) :initial-element 0)))
-    (dotimes (b 256 (values hi-t lo-t))
-      (let ((z0 0) (z1 0)
-            (v0 h0) (v1 h1))
-        (dotimes (bit 8)
-          (when (logbitp (- 7 bit) b)
-            (setf z0 (logxor z0 v0) z1 (logxor z1 v1)))
-          (let ((carry (logand v1 1)))
-            (setf v1 (logior (ash v1 -1) (ash (logand v0 1) 63))
+(defun build-ghash-tables (h0 h1 h2 h3)
+  "Build a flat (unsigned-byte 32) array of 16*256*4 words.
+Entry for byte-position J and byte-value B starts at (+ (* J 1024) (* B 4))
+and holds the four words of (B * H * x^(8*(15-J))) in GF(2^128)."
+  (declare (optimize (speed 3) (safety 0))
+           (type (unsigned-byte 32) h0 h1 h2 h3))
+  (let ((tab (make-array (* 16 256 4) :element-type '(unsigned-byte 32))))
+    ;; position 0 base: B * H = XOR over set bits p of (H >> (7-p))
+    (dotimes (b 256)
+      (let ((r0 0) (r1 0) (r2 0) (r3 0)
+            (v0 h0) (v1 h1) (v2 h2) (v3 h3))
+        (dotimes (p 8)
+          (when (logbitp (- 7 p) b)
+            (setf r0 (logxor r0 v0) r1 (logxor r1 v1)
+                  r2 (logxor r2 v2) r3 (logxor r3 v3)))
+          ;; right shift the 4-word value by 1 with reduction poly R
+          (let ((carry (logand v3 1)))
+            (setf v3 (logior (ash v3 -1) (ash (logand v2 1) 31))
+                  v2 (logior (ash v2 -1) (ash (logand v1 1) 31))
+                  v1 (logior (ash v1 -1) (ash (logand v0 1) 31))
                   v0 (ash v0 -1))
             (when (= carry 1)
-              (setf v0 (logxor v0 #xE100000000000000)))))
-        (setf (aref hi-t b) z0
-              (aref lo-t b) z1)))))
+              (setf v0 (logxor v0 #xE1000000)))))
+        (let ((base (* b 4)))
+          (setf (aref tab (+ base 0)) r0 (aref tab (+ base 1)) r1
+                (aref tab (+ base 2)) r2 (aref tab (+ base 3)) r3))))
+    ;; positions 1..15: each is the previous position right-shifted 8 bits
+    (dotimes (j 15)
+      (let ((dst (* (1+ j) 1024))
+            (src (* j 1024)))
+        (dotimes (b 256)
+          (let* ((o0 (aref tab (+ src (* b 4))))
+                 (o1 (aref tab (+ src (* b 4) 1)))
+                 (o2 (aref tab (+ src (* b 4) 2)))
+                 (o3 (aref tab (+ src (* b 4) 3)))
+                 (v0 o0) (v1 o1) (v2 o2) (v3 o3))
+            (dotimes (s 8)
+              (let ((carry (logand v3 1)))
+                (setf v3 (logior (ash v3 -1) (ash (logand v2 1) 31))
+                      v2 (logior (ash v2 -1) (ash (logand v1 1) 31))
+                      v1 (logior (ash v1 -1) (ash (logand v0 1) 31))
+                      v0 (ash v0 -1))
+                (when (= carry 1)
+                  (setf v0 (logxor v0 #xE1000000)))))
+            (setf (aref tab (+ dst (* b 4))) v0
+                  (aref tab (+ dst (* b 4) 1)) v1
+                  (aref tab (+ dst (* b 4) 2)) v2
+                  (aref tab (+ dst (* b 4) 3)) v3)))))
+    tab))
 
-(defvar *ghash-hi-table* nil)
-(defvar *ghash-lo-table* nil)
-(defvar *ghash-cached-h0* nil)
-(defvar *ghash-cached-h1* nil)
+;; GHASH tables are cached per distinct H (key). TLS 1.3 uses separate
+;; client/server keys, so at least two distinct H values are live per
+;; connection; keying on the full 128-bit H avoids per-record rebuilds.
+(defvar *ghash-table-cache* (make-hash-table :test 'equal))
 
 (defun ghash-init (h)
-  "Initialize GHASH tables for hash key H. Caches by H value.
-Returns (values hi-table lo-table)."
-  (let ((h0 (read-u64be h 0)) (h1 (read-u64be h 8)))
-    (unless (and (eql h0 *ghash-cached-h0*) (eql h1 *ghash-cached-h1*))
-      (multiple-value-setq (*ghash-hi-table* *ghash-lo-table*)
-        (build-ghash-tables h0 h1))
-      (setf *ghash-cached-h0* h0 *ghash-cached-h1* h1))
-    (values *ghash-hi-table* *ghash-lo-table*)))
+  "Return the precomputed GHASH table for hash key H, building it on first
+use for this H and caching it thereafter. Returns the flat table array."
+  (declare (optimize (speed 3) (safety 0))
+           (type (simple-array (unsigned-byte 8) (*)) h))
+  (let ((k (list (read-u32be h 0) (read-u32be h 4)
+                 (read-u32be h 8) (read-u32be h 12))))
+    (or (gethash k *ghash-table-cache*)
+        (setf (gethash k *ghash-table-cache*)
+              (build-ghash-tables (first k) (second k) (third k) (fourth k))))))
+
+(defun ghash-multiply-table (x tab)
+  "Multiply 128-bit X by H using precomputed 16x256 tables (32-bit words).
+X is a 16-byte big-endian array. Returns (values z0 z1 z2 z3)."
+  (declare (optimize (speed 3) (safety 0))
+           (type (simple-array (unsigned-byte 8) (*)) x)
+           (type (simple-array (unsigned-byte 32) (*)) tab))
+  (let ((z0 0) (z1 0) (z2 0) (z3 0))
+    (dotimes (j 16)
+      (let* ((b (aref x j))
+             (base (+ (* j 1024) (the (unsigned-byte 32) (* b 4)))))
+        (setf z0 (logxor z0 (aref tab base))
+              z1 (logxor z1 (aref tab (+ base 1)))
+              z2 (logxor z2 (aref tab (+ base 2)))
+              z3 (logxor z3 (aref tab (+ base 3))))))
+    (values z0 z1 z2 z3)))
+
+(defun ghash-write-y (buf z0 z1 z2 z3)
+  "Write the 128-bit accumulator (4 u32 words) big-endian into 16-byte BUF."
+  (declare (optimize (speed 3) (safety 0))
+           (type (simple-array (unsigned-byte 8) (*)) buf)
+           (type (unsigned-byte 32) z0 z1 z2 z3))
+  (setf (aref buf 0)  (logand #xFF (ash z0 -24)) (aref buf 1)  (logand #xFF (ash z0 -16))
+        (aref buf 2)  (logand #xFF (ash z0 -8))  (aref buf 3)  (logand #xFF z0)
+        (aref buf 4)  (logand #xFF (ash z1 -24)) (aref buf 5)  (logand #xFF (ash z1 -16))
+        (aref buf 6)  (logand #xFF (ash z1 -8))  (aref buf 7)  (logand #xFF z1)
+        (aref buf 8)  (logand #xFF (ash z2 -24)) (aref buf 9)  (logand #xFF (ash z2 -16))
+        (aref buf 10) (logand #xFF (ash z2 -8))  (aref buf 11) (logand #xFF z2)
+        (aref buf 12) (logand #xFF (ash z3 -24)) (aref buf 13) (logand #xFF (ash z3 -16))
+        (aref buf 14) (logand #xFF (ash z3 -8))  (aref buf 15) (logand #xFF z3))
+  (values))
 
 (defun ghash-multiply-by-h (x h0 h1)
-  "Multiply 128-bit value X by H in GF(2^128) (NIST SP 800-38D).
-X is a 16-byte big-endian array; H0/H1 are the 64-bit halves of H.
-Returns (values z0 z1), the 64-bit halves of the product."
+  "Reference bit-loop multiply (used by tests/validation). Kept as u64."
   (declare (optimize (speed 3) (safety 0))
            (type (simple-array (unsigned-byte 8) (*)) x)
            (type (unsigned-byte 64) h0 h1))
@@ -156,13 +224,11 @@ Returns (values z0 z1), the 64-bit halves of the product."
         (v1 (the (unsigned-byte 64) h1)))
     (declare (type (unsigned-byte 64) z0 z1 x0 x1 v0 v1))
     (dotimes (i 128)
-      ;; Process X bits MSB-first; V accumulates H * 2^i
       (when (if (< i 64)
                 (logbitp (- 63 i) (the (unsigned-byte 64) x0))
                 (logbitp (- 127 i) (the (unsigned-byte 64) x1)))
         (setf z0 (logxor z0 (the (unsigned-byte 64) v0))
               z1 (logxor z1 (the (unsigned-byte 64) v1))))
-      ;; V >>= 1 with reduction polynomial R = 0xE1000000...00
       (let ((carry (logand v1 1)))
         (setf v1 (logior (ash v1 -1) (ash (logand v0 1) 63))
               v0 (ash v0 -1))
@@ -170,37 +236,71 @@ Returns (values z0 z1), the 64-bit halves of the product."
           (setf v0 (logxor v0 #xE100000000000000)))))
     (values z0 z1)))
 
-(defun ghash (h data)
-  "Compute GHASH(H, X) over data split into 16-byte blocks."
-  (let ((h0 (read-u64be h 0)) (h1 (read-u64be h 8)))
-    (let* ((y0 0) (y1 0)
-           (len (length data))
-           (blocks (ceiling len 16))
-           (xor-buf (make-array 16 :element-type '(unsigned-byte 8))))
-      (dotimes (i blocks)
-        ;; Inline write-u64-be for y0 and y1 (big-endian: shift RIGHT)
-        (let ((offset 0) (val y0))
-          (dotimes (k 8)
-            (setf (aref xor-buf (+ offset k))
-                  (logand #xFF (ash val (- (* 8 (- 7 k))))))))
-        (let ((offset 8) (val y1))
-          (dotimes (k 8)
-            (setf (aref xor-buf (+ offset k))
-                  (logand #xFF (ash val (- (* 8 (- 7 k))))))))
-        (let ((start (* i 16)))
-          (dotimes (j 16)
-            (when (< (+ start j) len)
-              (setf (aref xor-buf j) (logxor (aref xor-buf j) (aref data (+ start j)))))))
-        (multiple-value-bind (new-z0 new-z1)
-            (ghash-multiply-by-h xor-buf h0 h1)
-          (setf y0 new-z0 y1 new-z1)))
-      (write-u64-be xor-buf 0 y0)
-      (write-u64-be xor-buf 8 y1)
+(declaim (inline ghash-update))
+(defun ghash-update (xor-buf tab z0 z1 z2 z3 data len)
+  "Process LEN bytes of DATA (zero-padded to a 16-byte boundary) into the
+GHASH accumulator Z0..Z3 (four u32 words). Returns (values z0 z1 z2 z3)."
+  (declare (optimize (speed 3) (safety 0))
+           (type (simple-array (unsigned-byte 8) (*)) xor-buf data)
+           (type (simple-array (unsigned-byte 32) (*)) tab)
+           (type (unsigned-byte 32) z0 z1 z2 z3)
+           (type fixnum len))
+  (let ((blocks (ceiling len 16)))
+    (dotimes (i blocks (values z0 z1 z2 z3))
+      (ghash-write-y xor-buf z0 z1 z2 z3)
+      (let ((start (* i 16)))
+        (dotimes (j 16)
+          (let ((idx (+ start j)))
+            (when (< idx len)
+              (setf (aref xor-buf j)
+                    (logxor (aref xor-buf j) (aref data idx)))))))
+      (multiple-value-bind (nz0 nz1 nz2 nz3)
+          (ghash-multiply-table xor-buf tab)
+        (setf z0 nz0 z1 nz1 z2 nz2 z3 nz3)))))
+
+(defun ghash (h aad ciphertext)
+  "Compute GHASH(H, AAD || CT || lengths) per NIST SP 800-38D.
+AAD may be NIL. No large intermediate buffer is allocated."
+  (let ((aad (if (typep aad '(simple-array (unsigned-byte 8) (*)))
+                 aad (if aad (coerce aad '(simple-array (unsigned-byte 8) (*))) #())))
+        (ct (if (typep ciphertext '(simple-array (unsigned-byte 8) (*)))
+                ciphertext (coerce ciphertext '(simple-array (unsigned-byte 8) (*))))))
+    (let* ((tab (ghash-init h))
+           (aad-len (length aad))
+           (ct-len (length ct))
+           (xor-buf (make-array 16 :element-type '(unsigned-byte 8)))
+           (z0 0) (z1 0) (z2 0) (z3 0))
+      (when (plusp aad-len)
+        (multiple-value-setq (z0 z1 z2 z3)
+          (ghash-update xor-buf tab z0 z1 z2 z3 aad aad-len)))
+      (multiple-value-setq (z0 z1 z2 z3)
+        (ghash-update xor-buf tab z0 z1 z2 z3 ct ct-len))
+      (let ((lb (build-ghash-length-block aad-len ct-len)))
+        (multiple-value-setq (z0 z1 z2 z3)
+          (ghash-update xor-buf tab z0 z1 z2 z3 lb 16)))
+      (ghash-write-y xor-buf z0 z1 z2 z3)
       xor-buf)))
 
+;;; Cached AES ciphers: the key schedule is expanded once per distinct key
+;;; per thread (specials are per-thread in SBCL, so no cross-thread cipher
+;;; is ever shared). The CTR counter is reset per call via
+;;; REINITIALIZE-INSTANCE, eliminating the per-record key-expansion cost of
+;;; IRONCLAD:MAKE-CIPHER.
+(defvar *aes-ecb-cipher-cache* nil)
+
+(defun get-ecb-cipher (key)
+  "Return an ECB-mode AES cipher for KEY, caching the key schedule per thread."
+  (declare (optimize (speed 1) (safety 1))
+           (type (simple-array (unsigned-byte 8) (*)) key))
+  (unless *aes-ecb-cipher-cache*
+    (setf *aes-ecb-cipher-cache* (make-hash-table :test 'equalp)))
+  (or (gethash key *aes-ecb-cipher-cache*)
+      (setf (gethash key *aes-ecb-cipher-cache*)
+            (ironclad:make-cipher :aes :mode :ecb :key key))))
+
 (defun compute-aes-ecb-block (key block)
-  "Encrypt a single 16-byte block with AES-ECB."
-  (let ((cipher (ironclad:make-cipher :aes :mode :ecb :key key))
+  "Encrypt a single 16-byte block with AES-ECB (cached key schedule)."
+  (let ((cipher (get-ecb-cipher key))
         (out (copy-seq block)))
     (ironclad:encrypt-in-place cipher out)
     out))
@@ -235,13 +335,12 @@ where each of AAD and CT is zero-padded to a 16-byte boundary."
 
 (defun gcm-compute-tag (key h j0 aad ciphertext)
   "Compute GCM authentication tag."
-  (let ((ghash-input (build-ghash-input aad ciphertext)))
-    (let ((g (ghash h ghash-input))
-          (enc-j0 (compute-aes-ecb-block key j0))
-          (tag (make-array 16 :element-type '(unsigned-byte 8))))
-      (dotimes (i 16)
-        (setf (aref tag i) (logxor (aref g i) (aref enc-j0 i))))
-      tag)))
+  (let ((g (ghash h aad ciphertext))
+        (enc-j0 (compute-aes-ecb-block key j0))
+        (tag (make-array 16 :element-type '(unsigned-byte 8))))
+    (dotimes (i 16)
+      (setf (aref tag i) (logxor (aref g i) (aref enc-j0 i))))
+    tag))
 
 (defun make-gcm-j0 (iv)
   "Build J0 block from 12-byte IV: iv || 0x00000001."
@@ -250,57 +349,77 @@ where each of AAD and CT is zero-padded to a 16-byte boundary."
     (setf (aref j0 15) 1)
     j0))
 
-(defun aes-128-gcm-encrypt (key iv data &optional aad)
-  "Encrypt data with AES-128-GCM. Returns (values ciphertext tag).
-IV should be 12 bytes. AAD is additional authenticated data (may be NIL).
-Ciphertext includes the 8-byte explicit nonce prepended."
+(defun aes-128-gcm-encrypt-in-place (key iv data &optional aad &key (end (length data)))
+  "Encrypt DATA in place with AES-128-GCM; DATA becomes the ciphertext.
+ Returns (values data tag). Caller must not rely on DATA's prior contents.
+ When END is supplied (END < (length data)), only the first END bytes are
+ treated as plaintext/ciphertext; the rest of DATA is left untouched."
   (let* ((h (compute-aes-ecb-block key (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
          (j0 (make-gcm-j0 iv))
          (j0-inc (incf-counter (copy-seq j0)))
-         (cipher (ironclad:make-cipher :aes :mode :ctr :key key :initialization-vector j0-inc))
-         (ciphertext (copy-seq data)))
-    (ironclad:encrypt-in-place cipher ciphertext)
-    (let ((tag (gcm-compute-tag key h j0 aad ciphertext)))
-      (values ciphertext tag))))
+         (cipher (ironclad:make-cipher :aes :mode :ctr :key key :initialization-vector j0-inc)))
+    (ironclad:encrypt cipher data data :start 0 :end end)
+    (let ((view (make-array end :element-type '(unsigned-byte 8) :displaced-to data)))
+      (let ((tag (gcm-compute-tag key h j0 aad view)))
+        (values data tag)))))
+
+(defun aes-128-gcm-encrypt (key iv data &optional aad)
+  "Encrypt data with AES-128-GCM. Returns (values ciphertext tag).
+IV should be 12 bytes. AAD is additional authenticated data (may be NIL)."
+  (aes-128-gcm-encrypt-in-place key iv (copy-seq data) aad))
+
+(defun aes-128-gcm-decrypt-in-place (key iv data tag &optional aad)
+  "Verify TAG over DATA, then decrypt DATA in place (DATA becomes plaintext).
+Returns DATA, or NIL on authentication failure."
+  (let* ((h (compute-aes-ecb-block key (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
+         (j0 (make-gcm-j0 iv))
+         (expected-tag (gcm-compute-tag key h j0 aad data)))
+    (unless (constant-time-equalp tag expected-tag)
+      (return-from aes-128-gcm-decrypt-in-place nil))
+    (let* ((j0-inc (incf-counter (copy-seq j0)))
+           (cipher (ironclad:make-cipher :aes :mode :ctr :key key :initialization-vector j0-inc)))
+      (ironclad:decrypt-in-place cipher data)
+      data)))
 
 (defun aes-128-gcm-decrypt (key iv ciphertext tag &optional aad)
   "Decrypt AES-128-GCM ciphertext. Returns plaintext or NIL on auth failure."
+  (aes-128-gcm-decrypt-in-place key iv (copy-seq ciphertext) tag aad))
+
+(defun aes-256-gcm-encrypt-in-place (key iv data &optional aad &key (end (length data)))
+  "Encrypt DATA in place with AES-256-GCM; DATA becomes the ciphertext.
+ Returns (values data tag). When END is supplied (END < (length data)),
+ only the first END bytes are treated as plaintext/ciphertext."
   (let* ((h (compute-aes-ecb-block key (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
          (j0 (make-gcm-j0 iv))
-         (expected-tag (gcm-compute-tag key h j0 aad ciphertext)))
-    (unless (constant-time-equalp tag expected-tag)
-      (return-from aes-128-gcm-decrypt nil))
-    (let* ((j0-inc (incf-counter (copy-seq j0)))
-           (cipher (ironclad:make-cipher :aes :mode :ctr :key key :initialization-vector j0-inc))
-           (plaintext (copy-seq ciphertext)))
-      (ironclad:decrypt-in-place cipher plaintext)
-      plaintext)))
+         (j0-inc (incf-counter (copy-seq j0)))
+         (cipher (ironclad:make-cipher :aes :mode :ctr :key key :initialization-vector j0-inc)))
+    (ironclad:encrypt cipher data data :start 0 :end end)
+    (let ((view (make-array end :element-type '(unsigned-byte 8) :displaced-to data)))
+      (let ((tag (gcm-compute-tag key h j0 aad view)))
+        (values data tag)))))
 
 (defun aes-256-gcm-encrypt (key iv data &optional aad)
   "Encrypt data with AES-256-GCM. KEY must be 32 bytes.
 Returns (values ciphertext tag)."
+  (aes-256-gcm-encrypt-in-place key iv (copy-seq data) aad))
+
+(defun aes-256-gcm-decrypt-in-place (key iv data tag &optional aad)
+  "Verify TAG over DATA, then decrypt DATA in place (DATA becomes plaintext).
+Returns DATA, or NIL on authentication failure."
   (let* ((h (compute-aes-ecb-block key (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
          (j0 (make-gcm-j0 iv))
-         (j0-inc (incf-counter (copy-seq j0)))
-         (cipher (ironclad:make-cipher :aes :mode :ctr :key key :initialization-vector j0-inc))
-         (ciphertext (copy-seq data)))
-    (ironclad:encrypt-in-place cipher ciphertext)
-    (let ((tag (gcm-compute-tag key h j0 aad ciphertext)))
-      (values ciphertext tag))))
+         (expected-tag (gcm-compute-tag key h j0 aad data)))
+    (unless (constant-time-equalp tag expected-tag)
+      (return-from aes-256-gcm-decrypt-in-place nil))
+    (let* ((j0-inc (incf-counter (copy-seq j0)))
+           (cipher (ironclad:make-cipher :aes :mode :ctr :key key :initialization-vector j0-inc)))
+      (ironclad:decrypt-in-place cipher data)
+      data)))
 
 (defun aes-256-gcm-decrypt (key iv ciphertext tag &optional aad)
   "Decrypt AES-256-GCM ciphertext. KEY must be 32 bytes.
-Returns plaintext or NIL on auth failure."
-  (let* ((h (compute-aes-ecb-block key (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
-         (j0 (make-gcm-j0 iv))
-         (expected-tag (gcm-compute-tag key h j0 aad ciphertext)))
-    (unless (constant-time-equalp tag expected-tag)
-      (return-from aes-256-gcm-decrypt nil))
-    (let* ((j0-inc (incf-counter (copy-seq j0)))
-           (cipher (ironclad:make-cipher :aes :mode :ctr :key key :initialization-vector j0-inc))
-           (plaintext (copy-seq ciphertext)))
-      (ironclad:decrypt-in-place cipher plaintext)
-      plaintext)))
+  Returns plaintext or NIL on auth failure."
+  (aes-256-gcm-decrypt-in-place key iv (copy-seq ciphertext) tag aad))
 
 (defun incf-counter (block)
   "Increment a 16-byte big-endian counter block."
@@ -547,7 +666,7 @@ RIGHTMOST 8 bytes of the 12-byte block)."
                     (ldb (byte 8 (* 8 (- 7 i))) seq-num))))
     nonce))
 
-(defun tls13-record-encrypt (key iv seq-num content-type data &optional aead)
+(defun tls13-record-encrypt (key iv seq-num content-type data &optional aead &key work-buffer)
   "TLS 1.3 record protection (RFC 8446 Section 5.2).
 Inner plaintext is DATA || CONTENT-TYPE (real type inside encryption).
 AAD is the TLSCiphertext header with outer type 23 and version 0x0303.
@@ -555,25 +674,42 @@ AEAD selects the cipher: :aes-128-gcm (default), :aes-256-gcm, or
 :chacha20-poly1305. For compatibility the legacy hash-type arguments
 :sha256/:sha384 are accepted and map to AES-128/256-GCM.
 Returns encrypted_record bytes (ciphertext || tag) for use in an
-application_data record payload."
+application_data record payload. When WORK-BUFFER (a (simple-array
+(unsigned-byte 8) *)) is supplied and large enough, it is reused for the
+inner plaintext and the result, avoiding two per-record 16 KB allocations;
+the returned array is then a displaced view of WORK-BUFFER."
   ;; Legacy callers pass the hash type; map it to the AEAD algorithm
   (when (member aead '(:sha256 :sha384))
     (setf aead (if (eq aead :sha384) :aes-256-gcm :aes-128-gcm)))
-  (let* ((inner (concatenate '(vector (unsigned-byte 8)) data (vector content-type)))
+  (let* ((n (length data))
+         (ilen (1+ n))
+         (buf (or (and work-buffer (>= (length work-buffer) (+ ilen 16)) work-buffer)
+                  (make-array (+ ilen 16) :element-type '(unsigned-byte 8))))
          (nonce (tls13-build-nonce seq-num iv))
          ;; AAD: 23(1) || 0x0303(2) || length(inner)+tag(2)
          (additional-data (vector #x17 #x03 #x03
-                                  (logand (ash (+ (length inner) 16) -8) #xFF)
-                                  (logand (+ (length inner) 16) #xFF))))
+                                  (logand (ash (+ ilen 16) -8) #xFF)
+                                  (logand (+ ilen 16) #xFF))))
+    (replace buf data)
+    (setf (aref buf n) content-type)
     (multiple-value-bind (ciphertext tag)
         (ecase (or aead :aes-128-gcm)
           (:aes-128-gcm
-           (aes-128-gcm-encrypt key nonce inner additional-data))
+           (aes-128-gcm-encrypt-in-place key nonce buf additional-data :end ilen))
           (:aes-256-gcm
-           (aes-256-gcm-encrypt key nonce inner additional-data))
+           (aes-256-gcm-encrypt-in-place key nonce buf additional-data :end ilen))
           (:chacha20-poly1305
-           (chacha20-poly1305-aead-encrypt key nonce additional-data inner)))
-      (concatenate '(vector (unsigned-byte 8)) ciphertext tag))))
+           (multiple-value-bind (ct tag2)
+               (chacha20-poly1305-aead-encrypt key nonce additional-data
+                                                (subseq buf 0 ilen))
+             (replace buf ct)
+             (values buf tag2))))
+      (declare (ignore ciphertext))
+      (replace buf tag :start1 ilen)
+      (if work-buffer
+          (make-array (+ ilen 16) :element-type '(unsigned-byte 8)
+                      :displaced-to buf :displaced-index-offset 0)
+          buf))))
 
 (defun tls13-record-decrypt (key iv seq-num encrypted-record &optional aead)
   "TLS 1.3 record decryption (RFC 8446 Section 5.2).
@@ -595,9 +731,9 @@ Content type is extracted from the last byte of the decrypted inner plaintext."
          (tag (subseq encrypted-record (- (length encrypted-record) 16))))
     (let ((plaintext (ecase (or aead :aes-128-gcm)
                        (:aes-128-gcm
-                        (aes-128-gcm-decrypt key nonce ct tag additional-data))
+                         (aes-128-gcm-decrypt-in-place key nonce ct tag additional-data))
                        (:aes-256-gcm
-                        (aes-256-gcm-decrypt key nonce ct tag additional-data))
+                         (aes-256-gcm-decrypt-in-place key nonce ct tag additional-data))
                        (:chacha20-poly1305
                         (chacha20-poly1305-aead-decrypt key nonce additional-data
                                                         ct tag)))))

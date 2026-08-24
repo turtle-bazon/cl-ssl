@@ -23,7 +23,9 @@
   handshake-state   ; current handshake state
   read-state        ; current read cipher state
   write-state       ; current write cipher state
-  stream)           ; underlying stream
+  stream            ; underlying stream
+  (record-buffer nil)   ; reusable output buffer for TLS records (per-connection)
+  (crypto-buffer nil))  ; reusable AEAD working buffer for record encryption (per-connection)
 
 (defun make-default-context ()
   "Create TLS context with default settings."

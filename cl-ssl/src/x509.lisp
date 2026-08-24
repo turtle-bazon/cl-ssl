@@ -585,8 +585,16 @@ Returns list of parsed x509-certificate objects."
   "Find issuer certificate for CERT in store. Returns cert or NIL."
   (gethash (x509-certificate-issuer cert) store))
 
+(defparameter *default-ca-store* nil
+  "Memoized default CA store — parsing the system bundle is expensive.")
+
 (defun make-default-ca-store ()
-  "Create CA store with system certificates."
+  "Create CA store with system certificates. The parsed store is
+memoized; callers must treat it as read-only."
+  (or *default-ca-store*
+      (setf *default-ca-store* (%build-default-ca-store))))
+
+(defun %build-default-ca-store ()
   (let ((store (make-ca-store)))
     (dolist (path '("/etc/ssl/certs/ca-certificates.crt"
                     "/etc/pki/tls/certs/ca-bundle.crt"

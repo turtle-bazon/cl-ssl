@@ -1668,14 +1668,15 @@ Format: request_context_len(1) + context + certs_len(3) + entries."
 ;;; Utility functions
 
 (defun send-record (stream data &key (content-type 22) (version #x0303))
-  "Wrap DATA in TLS record and send to stream. CONTENT-TYPE defaults to handshake (22).
-VERSION defaults to TLS 1.2 but should be overridden with negotiated version."
+  "Wrap DATA in a TLS record and send to STREAM. CONTENT-TYPE defaults to
+handshake (22). VERSION defaults to TLS 1.2 but should be overridden with the
+negotiated version."
   (let ((record-bytes (cl-ssl.record::encode-record
-                       (cl-ssl.record::make-tls-record
-                        :content-type content-type
-                        :version version
-                        :length (length data)
-                        :payload data))))
+                        (cl-ssl.record::make-tls-record
+                         :content-type content-type
+                         :version version
+                         :length (length data)
+                         :payload data))))
     (write-sequence record-bytes stream)
     (force-output stream)))
 
@@ -1748,16 +1749,36 @@ VERSION defaults to TLS 1.2 but should be overridden with negotiated version."
             (multiple-value-bind (key iv)
                 (tls13-app-write-keys hs-state)
               (let* ((seq-num (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state))
+                     (aead (tls13-suite-aead
+                            (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
+                     (wb (or (and (tls-context-crypto-buffer ctx)
+                                  (>= (length (tls-context-crypto-buffer ctx)) (+ (length data) 17))
+                                  (tls-context-crypto-buffer ctx))
+                             (setf (tls-context-crypto-buffer ctx)
+                                   (make-array (+ (length data) 17)
+                                               :element-type '(unsigned-byte 8)))))
                      (encrypted (cl-ssl.crypto:tls13-record-encrypt
                                  key iv seq-num
                                  content-type
                                  data
-                                 (tls13-suite-aead
-                                  (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))))
+                                 aead
+                                 :work-buffer wb))
+                     (need (+ (length encrypted) 5)))
                 (incf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state))
-                (send-record (tls-context-stream ctx) encrypted
-                             :content-type cl-ssl.record::+content-application-data+
-                             :version #x0303)))))
+                ;; Reuse a per-connection buffer to avoid allocating a fresh
+                ;; (length+5) record array on every application record.
+                (let ((buf (or (and (tls-context-record-buffer ctx)
+                                    (>= (length (tls-context-record-buffer ctx)) need)
+                                    (tls-context-record-buffer ctx))
+                               (setf (tls-context-record-buffer ctx)
+                                     (make-array need :element-type '(unsigned-byte 8))))))
+                  (setf (aref buf 0) cl-ssl.record::+content-application-data+
+                        (aref buf 1) #x03 (aref buf 2) #x03
+                        (aref buf 3) (ash (length encrypted) -8)
+                        (aref buf 4) (logand (length encrypted) #xFF))
+                  (replace buf encrypted :start1 5)
+                  (write-sequence buf (tls-context-stream ctx))
+                  (force-output (tls-context-stream ctx)))))))
         ;; TLS 1.2 and earlier
         (let ((write-state (tls-context-write-state ctx)))
           (if write-state
