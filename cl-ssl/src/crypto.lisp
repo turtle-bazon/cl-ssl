@@ -169,6 +169,49 @@ and holds the four words of (B * H * x^(8*(15-J))) in GF(2^128)."
 ;; connection; keying on the full 128-bit H avoids per-record rebuilds.
 (defvar *ghash-table-cache* (make-hash-table :test 'equal))
 
+;;; Per-key GCM session data: H = AES-ECB(KEY, 0^128) and its GHASH table.
+;;; Memoized by EQ on the key array (weak: entries vanish when a connection
+;;; drops its key), so each connection pays the one-time cost on its first
+;;; record instead of every record.
+(defvar *gcm-session-cache* (make-hash-table :test 'eq :weakness :key))
+
+(defun gcm-session (key)
+  "Return (values h tab) for AES KEY, memoized by EQ on the key array."
+  (declare (optimize (speed 3) (safety 0))
+           (type (simple-array (unsigned-byte 8) (*)) key))
+  (let ((hit (gethash key *gcm-session-cache*)))
+    (if hit
+        (values (the (simple-array (unsigned-byte 8) (*)) (car hit))
+                (the (simple-array (unsigned-byte 32) (*)) (cdr hit)))
+        (let* ((h (compute-aes-ecb-block
+                   key (make-array 16 :element-type '(unsigned-byte 8))))
+               (tab (ghash-init h)))
+          (setf (gethash key *gcm-session-cache*) (cons h tab))
+          (values h tab)))))
+
+;;; Per-thread scratch for the TLS 1.3 fast record path: [0..16)=J0,
+;;; [16..21)=AAD, [21..37)=CTR counter block, plus a 16-byte ECB block.
+;;; Keyed weakly by thread so arrays die with their thread and concurrent
+;;; connections never share a buffer.
+#+sbcl
+(defvar *tls13-scratch-table*
+    (make-hash-table :test 'eql :weakness :key))
+
+(defun tls13-scratch ()
+  "Return (values scratch ecb-block) private to the calling thread."
+  #+sbcl
+  (let* ((thr sb-thread::*current-thread*)
+         (hit (gethash thr *tls13-scratch-table*)))
+    (if hit
+        (values (car hit) (cdr hit))
+        (let ((pair (cons (make-array 64 :element-type '(unsigned-byte 8))
+                          (make-array 16 :element-type '(unsigned-byte 8)))))
+          (setf (gethash thr *tls13-scratch-table*) pair)
+          (values (car pair) (cdr pair)))))
+  #-sbcl
+  (values (make-array 64 :element-type '(unsigned-byte 8))
+          (make-array 16 :element-type '(unsigned-byte 8))))
+
 (defun ghash-init (h)
   "Return the precomputed GHASH table for hash key H, building it on first
 use for this H and caching it thereafter. Returns the flat table array."
@@ -396,6 +439,30 @@ Returns (values z0 z1 z2 z3)."
         (setf z0 nz0 z1 nz1 z2 nz2 z3 nz3))))
   (values z0 z1 z2 z3))
 
+(defun %ghash-words (tab aad ct ct-start ct-len &optional (aad-len (length aad)) (aad-start 0))
+  "GHASH core over AAD[AAD-START, AAD-START+AAD-LEN) and
+CT[CT-START, CT-START+CT-LEN) using precomputed TAB. Returns the
+accumulator as (values z0 z1 z2 z3)."
+  (declare (optimize (speed 3) (safety 0))
+           (type (simple-array (unsigned-byte 32) (*)) tab)
+           (type (simple-array (unsigned-byte 8) (*)) aad ct)
+           (type fixnum ct-start ct-len aad-len aad-start))
+  (let ((xor-buf (make-array 16 :element-type '(unsigned-byte 8)))
+        (z0 0) (z1 0) (z2 0) (z3 0))
+    (declare (type (unsigned-byte 32) z0 z1 z2 z3)
+             (type fixnum aad-len))
+    (when (plusp aad-len)
+      (multiple-value-setq (z0 z1 z2 z3)
+        (ghash-update xor-buf tab z0 z1 z2 z3 aad aad-len aad-start)))
+    ;; Hash the ciphertext bytes in place from CT-START.
+    (when (plusp ct-len)
+      (multiple-value-setq (z0 z1 z2 z3)
+        (ghash-update xor-buf tab z0 z1 z2 z3 ct ct-len ct-start)))
+    (let ((lb (build-ghash-length-block aad-len ct-len)))
+      (multiple-value-setq (z0 z1 z2 z3)
+        (ghash-update xor-buf tab z0 z1 z2 z3 lb 16)))
+    (values z0 z1 z2 z3)))
+
 (defun ghash (h aad ciphertext &optional (end (length ciphertext)) (ct-start 0))
   "Compute GHASH(H, AAD || CT || lengths) per NIST SP 800-38D.
  AAD may be NIL. END and CT-START select the ciphertext byte range
@@ -407,21 +474,13 @@ Returns (values z0 z1 z2 z3)."
         (ct (if (typep ciphertext '(simple-array (unsigned-byte 8) (*)))
                 ciphertext (coerce ciphertext '(simple-array (unsigned-byte 8) (*))))))
     (let* ((tab (ghash-init h))
-           (aad-len (length aad))
-           (ct-len (min (- end ct-start) (- (length ct) ct-start)))
-           (xor-buf (make-array 16 :element-type '(unsigned-byte 8)))
-           (z0 0) (z1 0) (z2 0) (z3 0))
-      (when (plusp aad-len)
-        (multiple-value-setq (z0 z1 z2 z3)
-          (ghash-update xor-buf tab z0 z1 z2 z3 aad aad-len)))
-      ;; Hash the ciphertext bytes in place from CT-START.
-      (multiple-value-setq (z0 z1 z2 z3)
-        (ghash-update xor-buf tab z0 z1 z2 z3 ct ct-len ct-start))
-      (let ((lb (build-ghash-length-block aad-len ct-len)))
-        (multiple-value-setq (z0 z1 z2 z3)
-          (ghash-update xor-buf tab z0 z1 z2 z3 lb 16)))
-      (ghash-write-y xor-buf z0 z1 z2 z3)
-      (copy-seq xor-buf))))
+           (ct-len (min (- end ct-start) (- (length ct) ct-start))))
+      (multiple-value-bind (z0 z1 z2 z3)
+          (%ghash-words tab aad ct ct-start ct-len)
+        (let ((out (make-array 16 :element-type '(unsigned-byte 8))))
+          (declare (type (simple-array (unsigned-byte 8) (*)) out))
+          (ghash-write-y out z0 z1 z2 z3)
+          out)))))
 
 ;;; Cached AES ciphers: the key schedule is expanded once per distinct key
 ;;; per thread (specials are per-thread in SBCL, so no cross-thread cipher
@@ -580,14 +639,30 @@ Returns DATA, or NIL on authentication failure."
              (when (< val 256) (return)))
         finally (values)))
 
-(defun aes-ctr-xor-region (key counter data start end)
-  "XOR DATA[START,END) in place with the AES-CTR keystream whose first
-counter block is COUNTER (16 bytes; it ends up incremented past the last
-used value). Uses the cached ECB cipher directly with a 4-block (64-byte)
-batched keystream, avoiding per-record cipher construction and mode-layer
-overhead. Works on any region offset."
+(defun %build-j0 (iv seq-num out)
+  "Write the 16-byte GCM J0 for TLS 1.3 into OUT[0..16):
+J0 = (base_iv XOR pad64(seq)) || 0x00000001."
   (declare (optimize (speed 3) (safety 0))
-           (type (simple-array (unsigned-byte 8) (*)) counter data))
+           (type (simple-array (unsigned-byte 8) (*)) iv out)
+           (type (unsigned-byte 64) seq-num))
+  (dotimes (i 4)
+    (setf (aref out i) (aref iv i)))
+  (dotimes (i 8)
+    (setf (aref out (+ 4 i))
+          (logxor (aref iv (+ 4 i))
+                  (ldb (byte 8 (* 8 (- 7 i))) seq-num))))
+  (setf (aref out 12) 0 (aref out 13) 0 (aref out 14) 0 (aref out 15) 1)
+  (values))
+
+(defun aes-ctr-xor-region (key counter data start end &optional (ctr-off 0))
+  "XOR DATA[START,END) in place with the AES-CTR keystream whose first
+counter block is COUNTER[CTR-OFF, CTR-OFF+16) (incremented in place past
+the last used value). Uses the cached ECB cipher directly with a 4-block
+(64-byte) batched keystream, avoiding per-record cipher construction and
+mode-layer overhead. Works on any region offset."
+  (declare (optimize (speed 3) (safety 0))
+           (type (simple-array (unsigned-byte 8) (*)) counter data)
+           (type fixnum ctr-off))
   (let ((ecb (get-ecb-cipher key))
         (ks (make-array 64 :element-type '(unsigned-byte 8)))
         (k 0) (n 0) (j 0) (pos start))
@@ -597,9 +672,10 @@ overhead. Works on any region offset."
           do ;; Fill KS with the next four counter blocks.
              (setf k 0)
              (loop while (< k 64)
-                   do (replace ks counter :start1 k)
+                   do (replace ks counter :start1 k :start2 ctr-off
+                                                     :end2 (+ ctr-off 16))
                       ;; Increment COUNTER's trailing 32-bit word in place.
-                      (%incf-counter-in-place counter 12)
+                      (%incf-counter-in-place counter (+ ctr-off 12))
                       (incf k 16))
              (ironclad:encrypt-in-place ecb ks)
              (setf n (min (- end pos) 64)
@@ -849,60 +925,93 @@ RIGHTMOST 8 bytes of the 12-byte block)."
     nonce))
 
 (defun tls13-record-encrypt (key iv seq-num content-type data &optional aead &key work-buffer (data-start 0) data-len (work-offset 0))
-  "TLS 1.3 record protection (RFC 8446 Section 5.2).
-Inner plaintext is DATA[DATA-START:+DATA-LEN] || CONTENT-TYPE (real type
-inside encryption). DATA-LEN defaults to (- (length data) data-start).
-AAD is the TLSCiphertext header with outer type 23 and version 0x0303.
-AEAD selects the cipher: :aes-128-gcm (default), :aes-256-gcm, or
-:chacha20-poly1305. For compatibility the legacy hash-type arguments
-:sha256/:sha384 are accepted and map to AES-128/256-GCM.
-Returns encrypted_record bytes (ciphertext || tag) for use in an
-application_data record payload. When WORK-BUFFER (a (simple-array
-(unsigned-byte 8) *)) is supplied and large enough, it is reused for the
-inner plaintext and the result, avoiding two per-record 16 KB allocations;
-the returned array is then a displaced view of WORK-BUFFER.
-When WORK-OFFSET is nonzero (GCM only, requires WORK-BUFFER), the output is
-written at WORK-OFFSET inside WORK-BUFFER -- letting the caller reserve
-bytes (e.g. a record header) in front of the ciphertext with zero copies --
-and the return value is the total byte count (WORK-OFFSET + ilen + 16)."
-  ;; Legacy callers pass the hash type; map it to the AEAD algorithm
+  "TLS 1.3 record protection (RFC 8446 Section 5.2). GCM suites use a fast
+path: per-key cached H/tables, thread-local scratch buffers, tag assembled
+directly into BUF. With WORK-BUFFER large enough the output is built there
+(returned as a displaced view of length ilen+16). With WORK-OFFSET nonzero
+(GCM only) output lands at that offset inside WORK-BUFFER and the return
+value is WORK-OFFSET + ilen + 16."
   (when (member aead '(:sha256 :sha384))
     (setf aead (if (eq aead :sha384) :aes-256-gcm :aes-128-gcm)))
   (let* ((n (or data-len (- (length data) data-start)))
          (ilen (1+ n))
-         (buf (or (and work-buffer (>= (length work-buffer) (+ work-offset ilen 16)) work-buffer)
-                  (make-array (+ ilen 16) :element-type '(unsigned-byte 8))))
-         (nonce (tls13-build-nonce seq-num iv))
-         ;; AAD: 23(1) || 0x0303(2) || length(inner)+tag(2)
-         (additional-data (vector #x17 #x03 #x03
-                                  (logand (ash (+ ilen 16) -8) #xFF)
-                                  (logand (+ ilen 16) #xFF))))
+         (alen (+ ilen 16))
+         (gcm (member (or aead :aes-128-gcm) '(:aes-128-gcm :aes-256-gcm)))
+         (buf (if (and work-buffer (>= (length work-buffer) (+ work-offset ilen 16)))
+                  work-buffer
+                  (make-array (+ ilen 16) :element-type '(unsigned-byte 8)))))
+    (declare (type fixnum n ilen alen)
+             (type (simple-array (unsigned-byte 8) (*)) buf))
+    ;; Inner plaintext: DATA || CONTENT-TYPE.
     (replace buf data :start1 work-offset :start2 data-start :end2 (+ data-start n))
     (setf (aref buf (+ work-offset n)) content-type)
-    (multiple-value-bind (ciphertext tag)
-        (ecase (or aead :aes-128-gcm)
-          (:aes-128-gcm
-           (aes-128-gcm-encrypt-in-place key nonce buf additional-data
-                                         :end (+ work-offset ilen) :start work-offset))
-          (:aes-256-gcm
-           (aes-256-gcm-encrypt-in-place key nonce buf additional-data
-                                         :end (+ work-offset ilen) :start work-offset))
-          (:chacha20-poly1305
-           (if (> work-offset 0)
-               (error "WORK-OFFSET is not supported with :chacha20-poly1305")
-               (multiple-value-bind (ct tag2)
-                   (chacha20-poly1305-aead-encrypt key nonce additional-data
-                                                    (subseq buf 0 ilen))
-                 (replace buf ct)
-                 (values buf tag2)))))
-      (declare (ignore ciphertext))
-      (replace buf tag :start1 (+ work-offset ilen))
-      (if (> work-offset 0)
-          (+ work-offset ilen 16)
-          (if work-buffer
-              (make-array (+ ilen 16) :element-type '(unsigned-byte 8)
-                          :displaced-to buf :displaced-index-offset 0)
-              buf)))))
+    (if gcm
+        ;; ---- GCM fast path ----
+        (multiple-value-bind (h tab) (gcm-session key)
+          (declare (ignore h))
+          (multiple-value-bind (sc blk) (tls13-scratch)
+            (declare (type (simple-array (unsigned-byte 8) (*)) sc blk))
+            (let ((o work-offset))
+            (declare (type (simple-array (unsigned-byte 8) (*)) sc)
+                     (type fixnum o))
+            (%build-j0 iv seq-num sc)                       ; J0 -> SC[0..16)
+            (replace sc sc :start1 21 :end1 37 :start2 0 :end2 16)
+            (%incf-counter-in-place sc 33)                  ; counter = J0+1
+            (aes-ctr-xor-region key sc buf o (+ o ilen) 21)
+            (setf (aref sc 16) #x17                        ; AAD -> SC[16..21)
+                  (aref sc 17) #x03
+                  (aref sc 18) #x03
+                  (aref sc 19) (ldb (byte 8 8) alen)
+                  (aref sc 20) (ldb (byte 8 0) alen))
+            (multiple-value-bind (g0 g1 g2 g3)
+                (%ghash-words tab sc buf o ilen 5 16)
+              (declare (type (unsigned-byte 32) g0 g1 g2 g3))
+              (let ((ecb (get-ecb-cipher key)))
+                (declare (type (simple-array (unsigned-byte 8) (*)) blk))
+                (replace blk sc :end2 16)
+                (ironclad:encrypt-in-place ecb blk)
+                (setf (aref buf (+ o ilen 0))  (logxor (logand #xFF (ash g0 -24)) (aref blk 0))
+                      (aref buf (+ o ilen 1))  (logxor (logand #xFF (ash g0 -16)) (aref blk 1))
+                      (aref buf (+ o ilen 2))  (logxor (logand #xFF (ash g0 -8))  (aref blk 2))
+                      (aref buf (+ o ilen 3))  (logxor (logand #xFF g0)           (aref blk 3))
+                      (aref buf (+ o ilen 4))  (logxor (logand #xFF (ash g1 -24)) (aref blk 4))
+                      (aref buf (+ o ilen 5))  (logxor (logand #xFF (ash g1 -16)) (aref blk 5))
+                      (aref buf (+ o ilen 6))  (logxor (logand #xFF (ash g1 -8))  (aref blk 6))
+                      (aref buf (+ o ilen 7))  (logxor (logand #xFF g1)           (aref blk 7))
+                      (aref buf (+ o ilen 8))  (logxor (logand #xFF (ash g2 -24)) (aref blk 8))
+                      (aref buf (+ o ilen 9))  (logxor (logand #xFF (ash g2 -16)) (aref blk 9))
+                      (aref buf (+ o ilen 10)) (logxor (logand #xFF (ash g2 -8))  (aref blk 10))
+                      (aref buf (+ o ilen 11)) (logxor (logand #xFF g2)           (aref blk 11))
+                      (aref buf (+ o ilen 12)) (logxor (logand #xFF (ash g3 -24)) (aref blk 12))
+                      (aref buf (+ o ilen 13)) (logxor (logand #xFF (ash g3 -16)) (aref blk 13))
+                      (aref buf (+ o ilen 14)) (logxor (logand #xFF (ash g3 -8))  (aref blk 14))
+                      (aref buf (+ o ilen 15)) (logxor (logand #xFF g3)           (aref blk 15))))))
+          (if (> work-offset 0)
+              (+ work-offset alen)
+              (if work-buffer
+                  (make-array alen :element-type '(unsigned-byte 8)
+                                  :displaced-to buf :displaced-index-offset 0)
+                  buf))))
+        ;; ---- ChaCha20-Poly1305 ----
+        (progn
+          (when (> work-offset 0)
+            (error "WORK-OFFSET is not supported with :chacha20-poly1305"))
+          (let ((nonce (tls13-build-nonce seq-num iv))
+                (additional-data (vector #x17 #x03 #x03
+                                         (ldb (byte 8 8) alen)
+                                         (ldb (byte 8 0) alen))))
+            (multiple-value-bind (ciphertext tag)
+                (chacha20-poly1305-aead-encrypt key nonce additional-data
+                                                 (subseq buf 0 ilen))
+              (declare (ignore ciphertext))
+              ;; ChaCha encrypt is out-of-place: copy ciphertext back.
+              (replace buf ciphertext)
+              (replace buf tag :start1 ilen)
+              (if work-buffer
+                  (make-array alen :element-type '(unsigned-byte 8)
+                                  :displaced-to buf :displaced-index-offset 0)
+                  buf)))))))
+
 
 (defun tls13-record-decrypt (key iv seq-num encrypted-record &optional aead)
   "TLS 1.3 record decryption (RFC 8446 Section 5.2).
