@@ -133,9 +133,14 @@ Remaining known levers, in order of expected value:
 1. PCLMULQDQ GHASH: ironclad exposes `gmac-mul` (hardware GF(2^128)
    multiply) behind the same feature. Wiring it into `ghash-update`
    requires adopting ironclad's reflected-block protocol and a standalone
-   16-byte accumulator. NOTE: attempted on SBCL 2.6.7 with ironclad 0.61 —
-   the `gmac-mul-fast` VOP corrupted RSP (upstream assembly vs newer SBCL
-   mismatch); reverted. Revisit after an ironclad upgrade.
+   16-byte accumulator. NOTE: attempted twice on SBCL 2.6.7 with ironclad 0.61.
+   First attempt (calling through `gmac-mul` with the multidim u64 table)
+   corrupted RSP. Second attempt with the exact verified operand protocol
+   (`VOP(a,k) = swap16(gm(swap16(a), swap16(k)))`, flat reflected-H key,
+   standalone single-block result matching Python bit-for-bit) still
+   faulted with memory corruption during multi-block chains. Conclusion:
+   the gmac-mul-fast VOP itself is incompatible with this SBCL version;
+   revisit only after an ironclad upgrade that fixes it upstream.
 2. Single-write send path: encrypting at a reserved header offset would
    remove the last per-record 16 KB copy, but requires CTR keystream at a
    non-zero buffer offset; ironclad's CTR mishandles `:start`, so that
