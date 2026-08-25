@@ -198,20 +198,31 @@ and holds the four words of (B * H * x^(8*(15-J))) in GF(2^128)."
     (make-hash-table :test 'eql :weakness :key))
 
 (defun tls13-scratch ()
-  "Return (values scratch ecb-block) private to the calling thread.
-SCRATCH layout: [0..16)=J0 [16..21)=AAD [21..37)=CTR counter
-[37..53)=GHASH xor buffer [53..69)=GHASH length block."
+  "Return (values sc ecb gh-acc gh-blk plo phi) private to thread."
   #+sbcl
   (let* ((thr sb-thread::*current-thread*)
          (hit (gethash thr *tls13-scratch-table*)))
     (if hit
-        (values (car hit) (cdr hit))
-        (let ((pair (cons (make-array 96 :element-type '(unsigned-byte 8))
-                          (make-array 16 :element-type '(unsigned-byte 8)))))
-          (setf (gethash thr *tls13-scratch-table*) pair)
-          (values (car pair) (cdr pair)))))
+        (values (car hit)
+                (svref (cdr hit) 0) (svref (cdr hit) 1)
+                (svref (cdr hit) 2) (svref (cdr hit) 3)
+                (svref (cdr hit) 4))
+        (let ((extras (vector (make-array 16 :element-type '(unsigned-byte 8))
+                              (make-array 16 :element-type '(unsigned-byte 8))
+                              (make-array 16 :element-type '(unsigned-byte 8))
+                              (make-array 16 :element-type '(unsigned-byte 8))
+                              (make-array 16 :element-type '(unsigned-byte 8)))))
+          (setf (gethash thr *tls13-scratch-table*)
+                (cons (make-array 96 :element-type '(unsigned-byte 8)) extras))
+          (values (car (gethash thr *tls13-scratch-table*))
+                  (svref extras 0) (svref extras 1)
+                  (svref extras 2) (svref extras 3) (svref extras 4)))))
   #-sbcl
-  (values (make-array 64 :element-type '(unsigned-byte 8))
+  (values (make-array 96 :element-type '(unsigned-byte 8))
+          (make-array 16 :element-type '(unsigned-byte 8))
+          (make-array 16 :element-type '(unsigned-byte 8))
+          (make-array 16 :element-type '(unsigned-byte 8))
+          (make-array 16 :element-type '(unsigned-byte 8))
           (make-array 16 :element-type '(unsigned-byte 8))))
 
 (defun ghash-init (h)
@@ -997,8 +1008,8 @@ value is WORK-OFFSET + ilen + 16."
         ;; ---- GCM fast path ----
         (multiple-value-bind (h tab) (gcm-session key)
           (declare (ignore h))
-          (multiple-value-bind (sc blk) (tls13-scratch)
-            (declare (type (simple-array (unsigned-byte 8) (*)) sc blk))
+          (multiple-value-bind (sc blk gh-acc gh-blk plo phi) (tls13-scratch)
+            (declare (type (simple-array (unsigned-byte 8) (*)) sc blk gh-acc gh-blk plo phi))
             (let ((o work-offset))
             (declare (type (simple-array (unsigned-byte 8) (*)) sc)
                      (type fixnum o))
@@ -1012,7 +1023,12 @@ value is WORK-OFFSET + ilen + 16."
                   (aref sc 19) (ldb (byte 8 8) alen)
                   (aref sc 20) (ldb (byte 8 0) alen))
             (multiple-value-bind (g0 g1 g2 g3)
-                (%ghash-words tab sc buf o ilen 5 16 sc 37 sc 53)
+                (if (and (fboundp 'pclmul-ghash-available-p)
+                         (pclmul-ghash-available-p)
+                         (%ghash-calibrate-reduction))
+                    (%ghash-words-pclmul (gmac-hswap-for-key key)
+                                         sc buf o ilen 5 16 gh-acc gh-blk plo phi)
+                    (%ghash-words tab sc buf o ilen 5 16 sc 37 sc 53))
               (declare (type (unsigned-byte 32) g0 g1 g2 g3))
               (let ((ecb (get-ecb-cipher key)))
                 (declare (type (simple-array (unsigned-byte 8) (*)) blk))
