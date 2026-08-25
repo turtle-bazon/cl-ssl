@@ -248,6 +248,23 @@ BUFFER must be at least (+ 4 (length payload)) long."
       (replace bytes payload :start1 4)
       bytes)))
 
+(declaim (inline %be16 %be24))
+(defun %be16 (vec pos)
+  "Read unsigned 16-bit big-endian integer from VEC at POS."
+  (declare (type (simple-array (unsigned-byte 8) (*)) vec)
+           (type fixnum pos)
+           (optimize (speed 3) (safety 0)))
+  (logior (ash (aref vec pos) 8) (aref vec (1+ pos))))
+
+(defun %be24 (vec pos)
+  "Read unsigned 24-bit big-endian integer from VEC at POS."
+  (declare (type (simple-array (unsigned-byte 8) (*)) vec)
+           (type fixnum pos)
+           (optimize (speed 3) (safety 0)))
+  (logior (ash (aref vec pos) 16)
+          (ash (aref vec (1+ pos)) 8)
+          (aref vec (+ pos 2))))
+
 (defun encode-client-hello-payload (state cipher-suites compression extensions ext-len)
   "Build ClientHello payload byte vector."
   (let* ((sid (or (handshake-state-session-id state) #()))
@@ -786,7 +803,7 @@ BINDERS is a list of binder byte vectors (same length as IDENTITIES)."
   "Parse pre_shared_key extension data in a ClientHello.
 Returns plist (:identities ((ticket . obfuscated-age)) :binders (bytes))."
   (let ((end (+ pos ext-len)))
-    (let ((ids-len (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
+    (let ((ids-len (%be16 payload pos)))
       (incf pos 2)
       (let ((ids-end (+ pos ids-len))
             (identities nil))
@@ -1075,12 +1092,12 @@ Returns (values entries-alist new-pos)."
 (defun parse-tls13-extensions (payload pos &optional (end (length payload)))
   "Parse extensions from payload. Returns plist with :supported-versions, :key-share, :alpn, etc."
   (when (>= pos end) (return-from parse-tls13-extensions nil))
-  (let ((ext-total-len (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
+  (let ((ext-total-len (%be16 payload pos)))
     (incf pos 2)
     (let ((ext-end (+ pos ext-total-len))
           (result nil))
       (loop while (< pos ext-end)
-            do (let ((ext-type (logior (ash (aref payload pos) 8) (aref payload (1+ pos))))
+            do (let ((ext-type (%be16 payload pos))
                      (ext-len (logior (ash (aref payload (+ pos 2)) 8) (aref payload (+ pos 3)))))
                  (incf pos 4)
                  (cond
@@ -1097,7 +1114,7 @@ Returns (values entries-alist new-pos)."
                     (if (= ext-len 2)
                         (progn
                           (setf (getf result :supported-version)
-                                (logior (ash (aref payload pos) 8) (aref payload (1+ pos))))
+                                (%be16 payload pos))
                           (incf pos 2))
                         (let ((num-versions (ash (aref payload pos) -1)))
                           (incf pos)
@@ -1123,11 +1140,11 @@ Returns (values entries-alist new-pos)."
                           (setf pos new-pos))))
                     ;; signature_algorithms
                    ((= ext-type +ext-signature-algorithms+)
-                    (let ((list-len (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
+                    (let ((list-len (%be16 payload pos)))
                       (incf pos 2)
                       (let ((algos nil))
                         (dotimes (i (ash list-len -1))
-                          (let ((a (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
+                          (let ((a (%be16 payload pos)))
                             (push a algos) (incf pos 2)))
                         (setf (getf result :signature-algorithms) (nreverse algos)))))
                    ;; psk_key_exchange_modes
@@ -1152,7 +1169,7 @@ Returns (values entries-alist new-pos)."
                               (parse-pre-shared-key-client payload pos ext-len))))
                    ;; ALPN
                    ((= ext-type +ext-application-layer-protocol-negotiation+)
-                    (let ((list-len (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
+                    (let ((list-len (%be16 payload pos)))
                       (incf pos 2)
                       (multiple-value-bind (protocols new-pos)
                           (%parse-alpn-extension payload pos list-len)
@@ -1171,16 +1188,16 @@ Returns (values entries-alist new-pos)."
 (defun parse-server-hello-extensions (payload pos)
   "Parse ServerHello extensions starting at POS. Returns ALPN string or NIL."
   (when (>= pos (length payload)) (return-from parse-server-hello-extensions nil))
-  (let ((ext-total-len (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
+  (let ((ext-total-len (%be16 payload pos)))
     (incf pos 2)
     (let ((ext-end (+ pos ext-total-len))
           (alpn nil))
       (loop while (< pos ext-end)
-            do (let ((ext-type (logior (ash (aref payload pos) 8) (aref payload (1+ pos))))
+            do (let ((ext-type (%be16 payload pos))
                      (ext-len (logior (ash (aref payload (+ pos 2)) 8) (aref payload (+ pos 3)))))
                  (incf pos 4)
                  (if (= ext-type #x0010)
-                     (let ((list-len (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
+                     (let ((list-len (%be16 payload pos)))
                        (incf pos 2)
                        (when (< pos (+ pos list-len))
                          (let ((proto-len (aref payload pos)))
@@ -1201,7 +1218,7 @@ Returns (values entries-alist new-pos)."
       (incf pos 32)
       (let ((session-id-len (aref payload pos)))
         (incf pos) (incf pos session-id-len)
-        (let ((cipher-suite (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
+        (let ((cipher-suite (%be16 payload pos)))
           (incf pos 2)
           (let ((compression (aref payload pos)))
             (incf pos)
@@ -1219,13 +1236,13 @@ Returns (values entries-alist new-pos)."
 (defun parse-client-hello-extensions (payload pos)
   "Parse ClientHello extensions. Returns (values alpn extensions)."
   (when (>= pos (length payload)) (return-from parse-client-hello-extensions (values nil nil)))
-  (let ((ext-total-len (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
+  (let ((ext-total-len (%be16 payload pos)))
     (incf pos 2)
     (let ((ext-end (+ pos ext-total-len))
           (extensions nil)
           (alpn nil))
       (loop while (< pos ext-end)
-            do (let ((ext-type (logior (ash (aref payload pos) 8) (aref payload (1+ pos))))
+            do (let ((ext-type (%be16 payload pos))
                      (ext-len (logior (ash (aref payload (+ pos 2)) 8) (aref payload (+ pos 3)))))
                  (incf pos 4)
                  (when (= ext-type #x0010)
@@ -1248,7 +1265,7 @@ Returns (values entries-alist new-pos)."
           (incf pos)
           (replace session-id payload :start1 0 :start2 pos :end2 (+ pos session-id-len))
           (incf pos session-id-len)
-          (let ((cipher-suites-len (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
+          (let ((cipher-suites-len (%be16 payload pos)))
             (incf pos 2)
             (let ((cipher-suites (make-array cipher-suites-len :element-type '(unsigned-byte 8))))
               (replace cipher-suites payload :start1 0 :start2 pos :end2 (+ pos cipher-suites-len))
