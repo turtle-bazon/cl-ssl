@@ -225,6 +225,7 @@ use for this H and caching it thereafter. Returns the flat table array."
         (setf (gethash k *ghash-table-cache*)
               (build-ghash-tables (first k) (second k) (third k) (fourth k))))))
 
+(declaim (inline ghash-multiply-table))
 (defun ghash-multiply-table (x tab &optional (x-off 0))
   "Multiply 128-bit X[X-OFF..X-OFF+16) by H using precomputed 16x256
 tables (32-bit words). Returns (values z0 z1 z2 z3).
