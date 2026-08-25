@@ -277,6 +277,25 @@ BUFFER must be at least (+ 4 (length payload)) long."
         (replace payload ext :start1 pos) (incf pos (length ext))))
     payload))
 
+(defun %generate-ch-key-shares (state)
+  "Generate ECDH key shares for x25519 + secp256r1 and store them in STATE.
+Skipped during HRR retry (the replacement share is already stored)."
+  (unless (handshake-state-tls13-hrr state)
+    (let* ((x25519-priv nil) (x25519-pub nil)
+           (p256-priv nil) (p256-pub nil))
+      (multiple-value-bind (priv pub)
+          (cl-ssl.crypto:ecdh-generate-key :x25519)
+        (setf x25519-priv priv x25519-pub pub))
+      (multiple-value-bind (priv pub)
+          (cl-ssl.crypto:ecdh-generate-key :secp256r1)
+        (setf p256-priv priv p256-pub pub))
+      (setf (handshake-state-tls13-key-share-private state)
+            (list (cons +group-x25519+ x25519-priv)
+                  (cons +group-secp256r1+ p256-priv)))
+      (setf (handshake-state-tls13-key-share-public state)
+            (list (cons +group-x25519+ x25519-pub)
+                  (cons +group-secp256r1+ p256-pub))))))
+
 (defun encode-client-hello (state)
   "Encode ClientHello message. Includes SNI if hostname is set.
 For TLS 1.3 offers, legacy_version is always #x0303 and the real versions
@@ -361,28 +380,9 @@ are carried in the supported_versions extension along with key_share."
                      (list +tls-version-1-3+ +tls-version-1-2+))))
         (push sv-ext extensions)
         (incf ext-len (length sv-ext)))
-      ;; key_share: offer shares for both supported groups.
-      ;; The x25519 share is our preference; remember both private keys so we
-      ;; can complete whichever group the server picks.
-      ;; key_share: offer shares for x25519 + secp256r1. After an HRR,
-      ;; reuse the single replacement share already stored (generating
-      ;; fresh keys here would drop the requested group).
+      ;; key_share: offer shares for x25519 + secp256r1.
       (let ((hrr-pending (handshake-state-tls13-hrr state)))
-        (unless hrr-pending
-          (let* ((x25519-priv nil) (x25519-pub nil)
-                 (p256-priv nil) (p256-pub nil))
-            (multiple-value-bind (priv pub)
-                (cl-ssl.crypto:ecdh-generate-key :x25519)
-              (setf x25519-priv priv x25519-pub pub))
-            (multiple-value-bind (priv pub)
-                (cl-ssl.crypto:ecdh-generate-key :secp256r1)
-              (setf p256-priv priv p256-pub pub))
-            (setf (handshake-state-tls13-key-share-private state)
-                  (list (cons +group-x25519+ x25519-priv)
-                        (cons +group-secp256r1+ p256-priv)))
-            (setf (handshake-state-tls13-key-share-public state)
-                  (list (cons +group-x25519+ x25519-pub)
-                        (cons +group-secp256r1+ p256-pub)))))
+        (%generate-ch-key-shares state)
         ;; build the extension from the current public alist (post-HRR it
         ;; holds just the requested group's share)
         (let ((ks-ext (encode-key-share-extension
