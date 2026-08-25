@@ -638,22 +638,8 @@ Returns DATA, or NIL on authentication failure."
   (aes-128-gcm-decrypt-in-place key iv (copy-seq ciphertext) tag aad))
 
 (defun aes-256-gcm-encrypt-in-place (key iv data &optional aad &key (end (length data)) (start 0))
-  "Encrypt DATA in place with AES-256-GCM; DATA becomes the ciphertext.
- Operates on the byte range [START, END). Returns (values data tag)."
-  (let* ((h (compute-aes-ecb-block key (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
-         (j0 (make-gcm-j0 iv))
-         (ctr (incf-counter (copy-seq j0))))
-    (declare (type (simple-array (unsigned-byte 8) (*)) ctr))
-    ;; Fast path: ironclad's CTR closure loop (single dispatch per call,
-    ;; AES-NI accelerated block function). Its :START handling is broken,
-    ;; so non-zero starts fall back to our region implementation.
-    (if (= start 0)
-        (let ((cipher (ironclad:make-cipher
-                       :aes :mode :ctr :key key :initialization-vector ctr)))
-          (ironclad:encrypt cipher data data :start 0 :end end))
-        (aes-ctr-xor-region key ctr data start end))
-    (let ((tag (gcm-compute-tag key h j0 aad data end start)))
-      (values data tag))))
+  "AES-256-GCM. Same logic as AES-128; Ironclad auto-detects key size."
+  (aes-128-gcm-encrypt-in-place key iv data aad :end end :start start))
 
 (defun aes-256-gcm-encrypt (key iv data &optional aad)
   "Encrypt data with AES-256-GCM. KEY must be 32 bytes.
@@ -661,17 +647,8 @@ Returns (values ciphertext tag)."
   (aes-256-gcm-encrypt-in-place key iv (copy-seq data) aad))
 
 (defun aes-256-gcm-decrypt-in-place (key iv data tag &optional aad)
-  "Verify TAG over DATA, then decrypt DATA in place (DATA becomes plaintext).
-Returns DATA, or NIL on authentication failure."
-  (let* ((h (compute-aes-ecb-block key (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
-         (j0 (make-gcm-j0 iv))
-         (expected-tag (gcm-compute-tag key h j0 aad data)))
-    (unless (constant-time-equalp tag expected-tag)
-      (return-from aes-256-gcm-decrypt-in-place nil))
-    (let* ((j0-inc (incf-counter (copy-seq j0)))
-           (cipher (ironclad:make-cipher :aes :mode :ctr :key key :initialization-vector j0-inc)))
-      (ironclad:decrypt-in-place cipher data)
-      data)))
+  "AES-256-GCM decryption. Same logic as AES-128."
+  (aes-128-gcm-decrypt-in-place key iv data tag aad))
 
 (defun aes-256-gcm-decrypt (key iv ciphertext tag &optional aad)
   "Decrypt AES-256-GCM ciphertext. KEY must be 32 bytes.
