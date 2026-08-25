@@ -1035,6 +1035,43 @@ HOSTNAME is a string like \"example.com\"."
 
 ;;; TLS 1.3 extension/message parsing
 
+(defun %parse-key-share-client-hello (payload pos ext-len)
+  "Parse ClientHello key_share extension: u16-length vector of entries.
+Returns (values entries-alist new-pos)."
+  (let* ((ch-style-p (= (logior (ash (aref payload pos) 8)
+                                (aref payload (1+ pos)))
+                        (- ext-len 2)))
+         (entries nil)
+         (entry-end (+ pos ext-len (if ch-style-p -2 0))))
+    (when ch-style-p (incf pos 2))
+    (loop while (< pos entry-end)
+          do (let ((group (logior (ash (aref payload pos) 8)
+                                  (aref payload (1+ pos))))
+                   (ke-len (logior (ash (aref payload (+ pos 2)) 8)
+                                   (aref payload (+ pos 3)))))
+               (incf pos 4)
+               (let ((key-exchange
+                      (make-array ke-len :element-type '(unsigned-byte 8))))
+                 (replace key-exchange payload
+                          :start1 0 :start2 pos :end2 (+ pos ke-len))
+                 (incf pos ke-len)
+                 (push (cons group key-exchange) entries))))
+    (values (nreverse entries) pos)))
+
+(defun %parse-alpn-extension (payload pos list-len)
+  "Parse ALPN protocol name list. Returns (values protocols new-pos)."
+  (let ((list-end (+ pos list-len)) (protocols nil))
+    (loop while (< pos list-end)
+          do (let ((proto-len (aref payload pos)))
+               (incf pos)
+               (when (<= (+ pos proto-len) list-end)
+                 (push (flexi-streams:octets-to-string
+                        (subseq payload pos (+ pos proto-len))
+                        :external-format :utf-8)
+                       protocols))
+               (incf pos proto-len)))
+    (values (nreverse protocols) pos)))
+
 (defun parse-tls13-extensions (payload pos &optional (end (length payload)))
   "Parse extensions from payload. Returns plist with :supported-versions, :key-share, :alpn, etc."
   (when (>= pos end) (return-from parse-tls13-extensions nil))
@@ -1074,40 +1111,16 @@ HOSTNAME is a string like \"example.com\"."
                    ;; key_share: ServerHello carries one entry directly;
                    ;; ClientHello wraps entries in a u16-length vector
                    ((= ext-type +ext-key-share+)
-                    ;; ServerHello form: one entry directly; in an HRR it is
-                    ;; ONLY the 2-byte selected group (no key exchange).
-                    ;; ClientHello form: u16-length vector of entries.
                     (if (= ext-len 2)
                         (progn
                           (setf (getf result :hrr-group)
                                 (logior (ash (aref payload pos) 8)
                                         (aref payload (1+ pos))))
                           (incf pos 2))
-                        (let* ((ch-style-p
-                                (= (logior (ash (aref payload pos) 8)
-                                           (aref payload (1+ pos)))
-                                   (- ext-len 2)))
-                               (entries nil)
-                               ;; ClientHello form wraps entries in a u16
-                               ;; outer length; skip it before parsing.
-                               (entry-end (+ pos ext-len
-                                             (if ch-style-p -2 0))))
-                          (when ch-style-p
-                            (incf pos 2))
-                          (loop while (< pos entry-end)
-                                do (let ((group (logior (ash (aref payload pos) 8)
-                                                        (aref payload (1+ pos))))
-                                         (ke-len (logior (ash (aref payload (+ pos 2)) 8)
-                                                         (aref payload (+ pos 3)))))
-                                     (incf pos 4)
-                                     (let ((key-exchange
-                                            (make-array ke-len
-                                                        :element-type '(unsigned-byte 8))))
-                                       (replace key-exchange payload
-                                                :start1 0 :start2 pos :end2 (+ pos ke-len))
-                                       (incf pos ke-len)
-                                       (push (cons group key-exchange) entries))))
-                          (setf (getf result :key-share) (nreverse entries)))))
+                        (multiple-value-bind (entries new-pos)
+                            (%parse-key-share-client-hello payload pos ext-len)
+                          (setf (getf result :key-share) entries)
+                          (setf pos new-pos))))
                     ;; signature_algorithms
                    ((= ext-type +ext-signature-algorithms+)
                     (let ((list-len (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
@@ -1141,18 +1154,10 @@ HOSTNAME is a string like \"example.com\"."
                    ((= ext-type +ext-application-layer-protocol-negotiation+)
                     (let ((list-len (logior (ash (aref payload pos) 8) (aref payload (1+ pos)))))
                       (incf pos 2)
-                      (let ((list-end (+ pos list-len))
-                            (protocols nil))
-                        (loop while (< pos list-end)
-                              do (let ((proto-len (aref payload pos)))
-                                   (incf pos)
-                                   (when (<= (+ pos proto-len) list-end)
-                                     (push (flexi-streams:octets-to-string
-                                            (subseq payload pos (+ pos proto-len))
-                                            :external-format :utf-8)
-                                           protocols))
-                                   (incf pos proto-len)))
-                        (setf (getf result :alpn) (nreverse protocols)))))
+                      (multiple-value-bind (protocols new-pos)
+                          (%parse-alpn-extension payload pos list-len)
+                        (setf (getf result :alpn) protocols)
+                        (setf pos new-pos))))
                    ;; session_ticket, psk_key_exchange_modes, etc: skip
                    (t (incf pos ext-len)))))
       result)))
