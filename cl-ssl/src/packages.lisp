@@ -149,7 +149,11 @@
            #:tls-context-handshake-state
            #:tls-context-stream
            #:tls-send-application-data
-           #:tls-receive-application-data))
+           #:tls-receive-application-data
+           #:tls-stream
+           #:make-tls-stream
+           #:with-tls-stream
+           #:tls-stream-context))
 
 (defpackage #:cl-ssl.asn1
   (:use #:cl)

@@ -572,3 +572,55 @@ triggering HelloRetryRequest; handshake then completes on P-384."
 )(defun run-hrr-tests (check)
   (funcall check "TLS 1.3 HelloRetryRequest to secp384r1 completes handshake"
            (lambda () (e2e-hrr-secp384r1))))
+
+(defun e2e-tls13-gray-streams ()
+  "Handshake over an in-memory stream pair, wrap both ends in TLS-STREAM
+gray streams and exchange data with standard READ-SEQUENCE / WRITE-SEQUENCE."
+  (multiple-value-bind (cs ss) (make-mem-stream-pair)
+    (let ((server-error nil)
+          (server-done (bordeaux-threads:make-semaphore)))
+      (bordeaux-threads:make-thread
+       (lambda ()
+         (unwind-protect
+              (handler-case
+                  (let ((sctx (make-server-context)))
+                    (cl-ssl:tls-handshake sctx ss :server)
+                    (cl-ssl:with-tls-stream (sstream sctx)
+                      (let ((req (make-array 11 :element-type '(unsigned-byte 8)))
+                            (total 0))
+                        (loop while (< total 11)
+                              do (let ((n (read-sequence req sstream :start total)))
+                                   (when (zerop n) (error "eof reading request"))
+                                   (incf total n)))
+                        (unless (equalp req (utf8 "gray ping!!"))
+                          (error "bad gray ping"))
+                        (write-sequence (utf8 "gray pong!!!!") sstream)
+                        (finish-output sstream))))
+                (error (e)
+                  (setf server-error e)
+                  (format t "[GS-S-ERR] ~A~%" e)))
+           (ignore-errors (close ss))
+           (bordeaux-threads:signal-semaphore server-done))))
+      (unwind-protect
+           (progn
+             (let ((cctx (make-client-context :hostname "localhost")))
+               (cl-ssl:tls-handshake cctx cs :client)
+               (cl-ssl:with-tls-stream (sstream cctx)
+                 (write-sequence (utf8 "gray ping!!") sstream)
+                 (finish-output sstream)
+                 (let ((rep (make-array 13 :element-type '(unsigned-byte 8)))
+                       (total 0))
+                   (loop while (< total 13)
+                         do (let ((n (read-sequence rep sstream :start total)))
+                              (when (zerop n) (error "eof reading response"))
+                              (incf total n)))
+                   (unless (equalp rep (utf8 "gray pong!!!!"))
+                     (error "bad gray pong"))))))
+        (ignore-errors (close cs)))
+      (bordeaux-threads:wait-on-semaphore server-done)
+      (when server-error (error "gray stream server: ~A" server-error))
+      t)))
+
+(defun run-stream-tests (check)
+  (funcall check "TLS 1.3 gray streams bidirectional exchange"
+           (lambda () (e2e-tls13-gray-streams))))

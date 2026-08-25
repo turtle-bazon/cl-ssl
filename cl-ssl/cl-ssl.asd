@@ -10,7 +10,8 @@
   :description "Pure Common Lisp TLS 1.0-1.3 implementation (client and server)"
   :author "Azamat S. Kalimoulline"
   :license "MIT"
-  :depends-on (#:ironclad #:flexi-streams #:bordeaux-threads #:cl-base64)
+  :depends-on (#:ironclad #:flexi-streams #:bordeaux-threads #:cl-base64
+               #:trivial-gray-streams)
   :serial t
   :components ((:module "src"
                 :serial t
@@ -21,4 +22,5 @@
                              (:file "record")
                              (:file "handshake")
                              (:file "context")
-                             (:file "main")))))
+                             (:file "main")
+                             (:file "stream")))))

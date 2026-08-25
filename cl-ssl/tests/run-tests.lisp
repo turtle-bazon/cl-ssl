@@ -112,6 +112,7 @@
     (run-resumption-tests check)
     (format t "~%--- ChaCha20 Tests ---~%")
     (run-chacha-tests check)
+    (run-stream-tests check)
     (format t "~%--- Client Auth Tests ---~%")
     (run-client-auth-tests check)
     (format t "~%--- HRR Tests ---~%")
