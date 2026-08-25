@@ -1748,6 +1748,47 @@ SUBSEQ copy of the payload is made."
   "Encrypt and send DATA over the TLS connection in CTX."
   (tls-encrypt ctx data :start start :end end))
 
+(defun %tls13-send-gcm-record (ctx content-type data data-start data-len
+                                key iv seq-num aead)
+  "GCM fast path: encrypt into crypto-buffer with reserved header offset,
+then single write-sequence."
+  (let* ((wb (or (and (tls-context-crypto-buffer ctx)
+                      (>= (length (tls-context-crypto-buffer ctx)) (+ data-len 38))
+                      (tls-context-crypto-buffer ctx))
+                 (setf (tls-context-crypto-buffer ctx)
+                       (make-array (+ data-len 38)
+                                   :element-type '(unsigned-byte 8)))))
+         (total (cl-ssl.crypto:tls13-record-encrypt
+                 key iv seq-num content-type data aead
+                 :work-buffer wb :data-start data-start
+                 :data-len data-len :work-offset 5)))
+    (setf (aref wb 0) cl-ssl.record::+content-application-data+
+          (aref wb 1) #x03 (aref wb 2) #x03
+          (aref wb 3) (ash (- total 5) -8)
+          (aref wb 4) (logand (- total 5) #xFF))
+    (write-sequence wb (tls-context-stream ctx) :end total)
+    (force-output (tls-context-stream ctx))))
+
+(defun %tls13-send-generic-aead-record (ctx content-type data data-start data-len
+                                          key iv seq-num aead)
+  "Generic AEAD path for non-GCM ciphers such as ChaCha20-Poly1305."
+  (let* ((encrypted (cl-ssl.crypto:tls13-record-encrypt
+                     key iv seq-num content-type data aead
+                     :data-start data-start :data-len data-len))
+         (need (+ (length encrypted) 5))
+         (buf (or (and (tls-context-record-buffer ctx)
+                       (>= (length (tls-context-record-buffer ctx)) need)
+                       (tls-context-record-buffer ctx))
+                  (setf (tls-context-record-buffer ctx)
+                        (make-array need :element-type '(unsigned-byte 8))))))
+    (setf (aref buf 0) cl-ssl.record::+content-application-data+
+          (aref buf 1) #x03 (aref buf 2) #x03
+          (aref buf 3) (ash (length encrypted) -8)
+          (aref buf 4) (logand (length encrypted) #xFF))
+    (replace buf encrypted :start1 5)
+    (write-sequence buf (tls-context-stream ctx))
+    (force-output (tls-context-stream ctx))))
+
 (defun %tls-send-record (ctx content-type data &key (data-start 0) data-len)
   (let ((data-len (or data-len (- (length data) data-start))))
   (let ((hs-state (tls-context-handshake-state ctx)))
@@ -1762,49 +1803,8 @@ SUBSEQ copy of the payload is made."
                             (cl-ssl.handshake::handshake-state-cipher-suite hs-state))))
                 (incf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state))
                 (if (member aead '(:aes-128-gcm :aes-256-gcm))
-                    ;; Fast GCM path: reserve 5 bytes at the front of the
-                    ;; reusable crypto buffer for the record header so the
-                    ;; whole record goes out with ONE write-sequence and zero
-                    ;; intermediate 16 KB copies.
-                    (let* ((wb (or (and (tls-context-crypto-buffer ctx)
-                                        (>= (length (tls-context-crypto-buffer ctx)) (+ data-len 38))
-                                        (tls-context-crypto-buffer ctx))
-                                   (setf (tls-context-crypto-buffer ctx)
-                                         (make-array (+ data-len 38)
-                                                     :element-type '(unsigned-byte 8)))))
-                           (total (cl-ssl.crypto:tls13-record-encrypt
-                                   key iv seq-num content-type data aead
-                                   :work-buffer wb
-                                   :data-start data-start
-                                   :data-len data-len
-                                   :work-offset 5)))
-                      (declare (type (simple-array (unsigned-byte 8) (*)) wb)
-                               (type fixnum total))
-                      (setf (aref wb 0) cl-ssl.record::+content-application-data+
-                            (aref wb 1) #x03
-                            (aref wb 2) #x03
-                            (aref wb 3) (ash (- total 5) -8)
-                            (aref wb 4) (logand (- total 5) #xFF))
-                      (write-sequence wb (tls-context-stream ctx) :end total)
-                      (force-output (tls-context-stream ctx)))
-                    ;; Generic AEAD path (e.g. ChaCha20-Poly1305).
-                    (let* ((encrypted (cl-ssl.crypto:tls13-record-encrypt
-                                       key iv seq-num content-type data aead
-                                       :data-start data-start
-                                       :data-len data-len))
-                           (need (+ (length encrypted) 5))
-                           (buf (or (and (tls-context-record-buffer ctx)
-                                         (>= (length (tls-context-record-buffer ctx)) need)
-                                         (tls-context-record-buffer ctx))
-                                    (setf (tls-context-record-buffer ctx)
-                                          (make-array need :element-type '(unsigned-byte 8))))))
-                      (setf (aref buf 0) cl-ssl.record::+content-application-data+
-                            (aref buf 1) #x03 (aref buf 2) #x03
-                            (aref buf 3) (ash (length encrypted) -8)
-                            (aref buf 4) (logand (length encrypted) #xFF))
-                      (replace buf encrypted :start1 5)
-                      (write-sequence buf (tls-context-stream ctx))
-                      (force-output (tls-context-stream ctx))))))))
+                    (%tls13-send-gcm-record ctx content-type data data-start data-len key iv seq-num aead)
+                    (%tls13-send-generic-aead-record ctx content-type data data-start data-len key iv seq-num aead))))))
         ;; TLS 1.2 and earlier
         (let ((write-state (tls-context-write-state ctx)))
           (if write-state
