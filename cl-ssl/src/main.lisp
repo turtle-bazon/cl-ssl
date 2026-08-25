@@ -386,6 +386,21 @@ Returns the negotiated version number or NIL."
       (select-tls-version client-version
                           (remove :tls-1.3 (tls-context-protocols ctx)))))
 
+(defun %select-cipher-suite (ctx negotiated offered-suites-bytes)
+  "Select the first cipher suite from CTX's preferences that the client
+also offered, filtered by negotiated version. Errors if none match."
+  (let* ((offered (remove-if
+                   (lambda (s)
+                     (if (= negotiated #x0304)
+                         (not (tls13-cipher-suite-p s))
+                         (tls13-cipher-suite-p s)))
+                   (parse-cipher-suites offered-suites-bytes)))
+         (cipher-suite (dolist (s (tls-context-cipher-suites ctx))
+                         (when (member s offered)
+                           (return s)))))
+    (unless cipher-suite (error "No common cipher suite"))
+    cipher-suite))
+
 (defun read-client-hello (stream hs-state ctx)
   "Read and process ClientHello. Returns cipher-suite and client-hello plist."
   (let* ((record (cl-ssl.record::decode-record stream))
@@ -437,16 +452,9 @@ Returns the negotiated version number or NIL."
         ;; Select cipher suite, filtering by negotiated version
         ;; (TLS 1.3 suites are only valid for TLS 1.3 and vice versa)
         (let* ((negotiated (cl-ssl.handshake::handshake-state-version hs-state))
-               (offered (remove-if
-                         (lambda (s)
-                           (if (= negotiated #x0304)
-                               (not (tls13-cipher-suite-p s))
-                               (tls13-cipher-suite-p s)))
-                         (parse-cipher-suites (getf client-hello :cipher-suites))))
-               (cipher-suite (dolist (s (tls-context-cipher-suites ctx))
-                               (when (member s offered)
-                                 (return s)))))
-          (unless cipher-suite (error "No common cipher suite"))
+               (cipher-suite (%select-cipher-suite
+                              ctx negotiated
+                              (getf client-hello :cipher-suites))))
           (setf (cl-ssl.handshake::handshake-state-cipher-suite hs-state) cipher-suite)
           ;; TLS 1.3: hash type comes from the negotiated suite
           (when (= (cl-ssl.handshake::handshake-state-version hs-state) #x0304)
