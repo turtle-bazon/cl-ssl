@@ -97,9 +97,12 @@ allowed protocol versions, cipher suites, ALPN protocols, and hostname."
   (setf (tls-context-hostname ctx) hostname)
   ctx)
 
-(defparameter *cert-parse-cache* (make-hash-table :test #'equal :synchronized t)
-  "Memoize parsed certificates/keys by file path. TLS servers reload the
-same PEM files per connection; parsing them is expensive.")
+;; Memoize parsed certificates/keys by file path. TLS servers reload the
+;; same PEM files per connection; parsing them is expensive.
+#+sbcl
+(defparameter *cert-parse-cache* (make-hash-table :test #'equal :synchronized t))
+#-sbcl
+(defparameter *cert-parse-cache* (make-hash-table :test #'equal))
 
 (defun tls-context-load-certificate (ctx cert-path)
   "Load X.509 certificate from file. Handles PEM and DER formats."

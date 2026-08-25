@@ -1,5 +1,16 @@
 (in-package #:cl-ssl.crypto)
 
+;;; Portable synchronized hash table. SBCL/CCL support :SYNCHRONIZED T;
+;;; other implementations get a plain table (correct single-threaded).
+#+sbcl
+(defun %make-sync-cache (&rest args)
+  (apply #'make-hash-table :synchronized t args))
+#-sbcl
+(defun %make-sync-cache (&rest args)
+  (declare (ignore args))
+  (make-hash-table :test 'equal))
+
+
 ;;; Cryptographic operations using ironclad (pure CL)
 
 (defun sha1 (data)
@@ -167,13 +178,13 @@ and holds the four words of (B * H * x^(8*(15-J))) in GF(2^128)."
 ;; GHASH tables are cached per distinct H (key). TLS 1.3 uses separate
 ;; client/server keys, so at least two distinct H values are live per
 ;; connection; keying on the full 128-bit H avoids per-record rebuilds.
-(defvar *ghash-table-cache* (make-hash-table :test 'equal :synchronized t))
+(defvar *ghash-table-cache* (%make-sync-cache :test 'equal))
 
 ;;; Per-key GCM session data: H = AES-ECB(KEY, 0^128) and its GHASH table.
 ;;; Memoized by EQ on the key array (weak: entries vanish when a connection
 ;;; drops its key), so each connection pays the one-time cost on its first
 ;;; record instead of every record.
-(defvar *gcm-session-cache* (make-hash-table :test 'eq :weakness :key :synchronized t))
+(defvar *gcm-session-cache* (%make-sync-cache :test 'eq :weakness :key))
 
 (defun gcm-session (key)
   "Return (values h tab) for AES KEY, memoized by EQ on the key array."
@@ -528,7 +539,7 @@ as (values z0 z1 z2 z3)."
   (declare (optimize (speed 1) (safety 1))
            (type (simple-array (unsigned-byte 8) (*)) key))
   (unless *aes-ecb-cipher-cache*
-    (setf *aes-ecb-cipher-cache* (make-hash-table :test 'equalp :synchronized t)))
+    (setf *aes-ecb-cipher-cache* (%make-sync-cache :test 'equalp)))
   (or (gethash key *aes-ecb-cipher-cache*)
       (setf (gethash key *aes-ecb-cipher-cache*)
             (ironclad:make-cipher :aes :mode :ecb :key key))))
