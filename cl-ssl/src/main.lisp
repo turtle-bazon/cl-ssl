@@ -368,6 +368,24 @@ record using the context write state (TLS 1.2 style: outer type stays 22)."
     (#x0303 :tls-1.2)
     (#x0304 :tls-1.3)))
 
+(defun %negotiate-tls-version (ctx client-version supported-versions)
+  "Pick the highest mutually supported version.
+Returns the negotiated version number or NIL."
+  (if supported-versions
+      (let ((server-versions
+              (loop for p in (tls-context-protocols ctx)
+                    for v = (case p
+                              (:tls-1.0 #x0301)
+                              (:tls-1.1 #x0302)
+                              (:tls-1.2 #x0303)
+                              (:tls-1.3 #x0304))
+                    when v collect v)))
+        (loop for v in (sort server-versions #'>)
+              when (member v supported-versions)
+                return v))
+      (select-tls-version client-version
+                          (remove :tls-1.3 (tls-context-protocols ctx)))))
+
 (defun read-client-hello (stream hs-state ctx)
   "Read and process ClientHello. Returns cipher-suite and client-hello plist."
   (let* ((record (cl-ssl.record::decode-record stream))
@@ -394,22 +412,7 @@ record using the context write state (TLS 1.2 style: outer type stays 22)."
         (let* ((client-version (getf client-hello :version))
                (supported-versions (getf client-hello :supported-versions))
                (negotiated-version
-                 (if supported-versions
-                     ;; Client offered explicit versions; pick highest common
-                     (let ((server-versions
-                             (loop for p in (tls-context-protocols ctx)
-                                   for v = (case p
-                                             (:tls-1.0 #x0301)
-                                             (:tls-1.1 #x0302)
-                                             (:tls-1.2 #x0303)
-                                             (:tls-1.3 #x0304))
-                                   when v collect v)))
-                       (loop for v in (sort server-versions #'>)
-                             when (member v supported-versions)
-                               return v))
-                     ;; Legacy negotiation only
-                     (select-tls-version client-version
-                                         (remove :tls-1.3 (tls-context-protocols ctx))))))
+                 (%negotiate-tls-version ctx client-version supported-versions)))
           (unless negotiated-version
             (error "No common TLS version (client max: #x~4,'0X)" client-version))
           (setf (cl-ssl.handshake::handshake-state-version hs-state) negotiated-version)
