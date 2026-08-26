@@ -999,22 +999,32 @@ Iterates until no high words remain; pure u32, no allocation."
   (dotimes (i 16)
     (setf (aref acc i) (%ghash-revb (aref tmp i)))))
 
+
 (declaim (inline %ghash-step-hw!))
-(defun %ghash-step-hw! (acc src base hprep lo hi tmp w)
-  "ACC <- (ACC ^ SRC[BASE..+16]) * H over GF(2^128). Raw byte domain."
-  (declare (type (simple-array (unsigned-byte 8) (16)) acc hprep lo hi tmp)
+(defun %ghash-step-hw! (acc src base hprep)
+  "ACC <- ((ACC ^ SRC[BASE..+16]) * H) mod x^128+x^7+x^2+x+1.
+XOR source block, byte-reverse, carry-less multiply via PCLMULQDQ,
+and shift-based fold. HPREP is the bit-reversed key."
+  (declare (type (simple-array (unsigned-byte 8) (16)) acc hprep)
            (type (simple-array (unsigned-byte 8) (*)) src)
            (type fixnum base)
-           (type (simple-array (unsigned-byte 32) (*)) w)
            (optimize (speed 3) (safety 0)))
-  (%ghash-xor-block! acc src base)
-  (dotimes (i 16)
-    (setf (aref lo i) (%ghash-revb (aref acc i))
-          (aref hi i) (aref hprep i)))
-  (cl-ssl.vm::pmul-lo-hi lo hi lo hi)
-  (%ghash-load-w! lo hi w)
-  (%ghash-fold! w)
-  (%ghash-untransform! w tmp acc))
+  (let ((lo (make-array 16 :element-type '(unsigned-byte 8)))
+        (hi (make-array 16 :element-type '(unsigned-byte 8))))
+    ;; XOR source block with ACC, then byte-reverse for multiply
+    (dotimes (i 16)
+      (setf (aref acc i) (cl-ssl.crypto::%ghash-revb
+                          (logxor (aref acc i) (aref src (+ base i))))))
+    ;; Carry-less multiply: ACC (reversed) × HPREP → lo, hi
+    (cl-ssl.vm::pmul-lo-hi acc hprep lo hi)
+    ;; Fold high128 (PHI) into low128 (PLO) mod M
+    (let ((w (make-array 8 :element-type '(unsigned-byte 32)))
+          (tmp (make-array 16 :element-type '(unsigned-byte 8))))
+      (cl-ssl.crypto::%ghash-load-w! lo hi w)
+      (cl-ssl.crypto::%ghash-fold! w)
+      ;; Untransform: convert fold output back to GHASH byte representation
+      (cl-ssl.crypto::%ghash-untransform! w tmp acc))))
+
 
 (defun %pclmul-available-p ()
   #+(and sbcl x86-64)
@@ -1041,22 +1051,22 @@ Iterates until no high words remain; pure u32, no allocation."
   nil)
 
 (declaim (inline %ghash-feed-bytes!))
-(defun %ghash-feed-bytes! (acc src start len hprep lo hi tmp pad w)
+(defun %ghash-feed-bytes! (acc src start len hprep pad)
   "Hash LEN bytes of SRC[START..] into ACC: full blocks directly, any
 tail zero-padded through PAD. LEN may be zero."
-  (declare (type (simple-array (unsigned-byte 8) (16)) acc hprep lo hi tmp pad)
+  (declare (type (simple-array (unsigned-byte 8) (16)) acc hprep pad)
            (type (simple-array (unsigned-byte 8) (*)) src)
            (type fixnum start len)
            (type (simple-array (unsigned-byte 32) (*)) w)
            (optimize (speed 3) (safety 0)))
   (let ((full (floor len 16)) (rem (mod len 16)))
     (dotimes (b full)
-      (%ghash-step-hw! acc src (+ start (* b 16)) hprep lo hi tmp w))
+      (%ghash-step-hw! acc src (+ start (* b 16)) hprep))
     (when (> rem 0)
       (dotimes (i 16) (setf (aref pad i) 0))
       (dotimes (i rem)
         (setf (aref pad i) (aref src (+ start (* full 16) i))))
-      (%ghash-step-hw! acc pad 0 hprep lo hi tmp w))))
+      (%ghash-step-hw! acc pad 0 hprep))))
 
 (defun %ghash-length-block! (lb aad-len ct-len)
   "Fill LB with the GCM length block: [len(AAD)]64 || [len(CT)]64 BE bits."
@@ -1089,17 +1099,13 @@ Returns the accumulator as (values z0 z1 z2 z3), u32 big-endian words."
     (error "AAD slice out of bounds"))
   (let* ((acc   (make-array 16 :element-type '(unsigned-byte 8)))
          (pad   (make-array 16 :element-type '(unsigned-byte 8)))
-         (lo    (make-array 16 :element-type '(unsigned-byte 8)))
-         (hi    (make-array 16 :element-type '(unsigned-byte 8)))
-         (tmp   (make-array 16 :element-type '(unsigned-byte 8)))
          (lb    (make-array 16 :element-type '(unsigned-byte 8)))
-         (w     (make-array 8  :element-type '(unsigned-byte 32)))
          (hprep (%hw-hprep-for-key h)))
-    (declare (type (simple-array (unsigned-byte 8) (16)) acc pad lo hi tmp lb))
-    (%ghash-feed-bytes! acc aad aad-start aad-len hprep lo hi tmp pad w)
-    (%ghash-feed-bytes! acc ct ct-start ct-len   hprep lo hi tmp pad w)
+    (declare (type (simple-array (unsigned-byte 8) (16)) acc pad lb))
+    (%ghash-feed-bytes! acc aad aad-start aad-len hprep pad)
+    (%ghash-feed-bytes! acc ct ct-start ct-len   hprep pad)
     (%ghash-length-block! lb aad-len ct-len)
-    (%ghash-step-hw! acc lb 0 hprep lo hi tmp w)
+    (%ghash-step-hw! acc lb 0 hprep)
     (values (logior (ash (aref acc 0) 24)  (ash (aref acc 1) 16)
                     (ash (aref acc 2) 8)   (aref acc 3))
             (logior (ash (aref acc 4) 24)  (ash (aref acc 5) 16)
