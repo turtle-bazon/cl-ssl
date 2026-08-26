@@ -147,22 +147,29 @@ Validation: 115/115 test suite; cross-decryption (HW-encrypted records
 decrypt via the Python-validated table path and vice versa) over sizes
 0..16384; per-step equivalence vs the NIST SP 800-38D bitwise algorithm.
 
+Architecture (rev 110+):
+- `%%pmul-lo-hi` VOP: raw 128×128→256-bit GF(2) carry-less multiply
+  over 16-byte arrays. Fast (~40 SSE instructions).
+- `%ghash-step-hw!`: per-step pipeline — XOR+reverse → VOP multiply →
+  word-based fold → untransform. Scratch arrays (lo/hi/w/tmp) passed
+  through from the bulk caller to avoid per-step allocation.
+- `%ghash-words-pclmul`: bulk GHASH over AAD||CT||length-block,
+  allocates scratch once, reuses across all blocks.
+- Self-calibration on deterministic vectors; falls back to tables on
+  any mismatch.
+
 Measured record throughput today (CPU-time bench, noisy machine):
-TABLE ~58-75 MB/s vs PCLMUL ~29-33 MB/s. The hardware multiply wins on
-instruction count but the Lisp-side byte-reversal transforms + u32 fold
-still cost more than the fused table lookups. Next lever: perform the
-reversal and reduction inside the VOP (PSHUFB + SSE shifts), removing
-~90 Lisp ops/block; expected to put PCLMUL clearly ahead.
+TABLE ~54-55 MB/s vs HW ~31-32 MB/s. Scratch arrays now pooled
+across the bulk operation (eliminated per-step allocation). HW is
+~40% slower than TABLE — remaining gap is the Lisp-side byte-reversal
+(16× %ghash-revb per step) and word-based fold (~40 u32 ops).
 
 Remaining known levers:
 
-1. Fold transform+reduce into the VOP (see above) to make the hardware
-   path strictly faster than tables.
+1. Fold reversal+reduce into a smaller VOP (SBCL rejected the prior
+   60+ instruction fused VOP as too large for code generation). Target
+   ~40 instructions: PSHUFB reversal + PCLMULQDQ multiply + SSE shift
+   fold, all in one VOP. Expected to put HW clearly ahead of TABLE.
 2. Single-write send path: encrypting at a reserved header offset would
    remove the last per-record copy; needs CTR keystream at a non-zero
    buffer offset (our own region implementation).
-2. Single-write send path: encrypting at a reserved header offset would
-   remove the last per-record 16 KB copy, but requires CTR keystream at a
-   non-zero buffer offset; ironclad's CTR mishandles `:start`, so that
-   needs our own region implementation to get fast first (or an upstream
-   fix).
