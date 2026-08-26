@@ -999,24 +999,39 @@ Iterates until no high words remain; pure u32, no allocation."
   (dotimes (i 16)
     (setf (aref acc i) (%ghash-revb (aref tmp i)))))
 
+(defparameter *ghash-revb-lut*
+  (let ((lut (make-array 16 :element-type '(unsigned-byte 8))))
+    ;; LUT[n] = bit-reversed(n) for n = 0..15.
+    ;; LUT[0] = #x0F (used as mask by the PSHUFB VOP for nibble extraction).
+    (dotimes (i 16)
+      (setf (aref lut i) (%ghash-revb i)))
+    lut)
+  "16-byte nibble bit-reversal LUT for PSHUFB.  LUT[0] = #x0F mask.")
+
+(defparameter *ghash-revn-lut*
+  (make-array 16 :element-type '(unsigned-byte 8)
+              :initial-contents '(#x00 #x08 #x04 #x0C #x02 #x0A #x06 #x0E
+                                  #x01 #x09 #x05 #x0D #x03 #x0B #x07 #x0F))
+  "16-byte nibble bit-reversal LUT for PSHUFB: REVN[n] = reverse 4 bits of n.")
 
 (declaim (inline %ghash-step-hw!))
 (defun %ghash-step-hw! (acc src base hprep lo hi w tmp)
   "ACC <- ((ACC ^ SRC[BASE..+16]) * H) mod x^128+x^7+x^2+x+1.
-XOR source block, byte-reverse, carry-less multiply via PCLMULQDQ,
-and word-based fold.  LO/HI/W/TMP are caller-owned scratch arrays
-(reused across calls to avoid per-step allocation)."
+XOR source block, byte-reverse via PSHUFB LUT, carry-less multiply
+via PCLMULQDQ, and word-based fold.  LO/HI/W/TMP are caller-owned
+scratch arrays (reused across calls to avoid per-step allocation)."
   (declare (type (simple-array (unsigned-byte 8) (16)) acc hprep lo hi tmp)
            (type (simple-array (unsigned-byte 32) (*)) w)
            (type (simple-array (unsigned-byte 8) (*)) src)
            (type fixnum base)
            (optimize (speed 3) (safety 0)))
-  ;; XOR source block with ACC, then byte-reverse for multiply
+  ;; XOR source block with ACC
   (dotimes (i 16)
-    (setf (aref acc i) (%ghash-revb
-                        (logxor (aref acc i) (aref src (+ base i))))))
-  ;; Carry-less multiply: ACC (reversed) × HPREP → lo, hi
-  (cl-ssl.vm::pmul-lo-hi acc hprep lo hi)
+    (setf (aref acc i) (logxor (aref acc i) (aref src (+ base i)))))
+  ;; Byte-reverse ACC via PSHUFB LUT → LO (multiply needs reversed input)
+  (cl-ssl.vm::revb-block! acc lo *ghash-revn-lut*)
+  ;; Carry-less multiply: LO (reversed) × HPREP → LO, HI
+  (cl-ssl.vm::pmul-lo-hi lo hprep lo hi)
   ;; Fold high128 (PHI) into low128 (PLO) mod M
   (%ghash-load-w! lo hi w)
   (%ghash-fold! w)

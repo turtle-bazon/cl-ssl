@@ -22,19 +22,16 @@ A/B are the operands; LO receives product bits [127:0] and HI bits
   (error "PCLMULQDQ requires SBCL on x86-64"))
 
 #+(and sbcl x86-64)
-(progn
-  (defun ghash-step-hw! (acc src base hprep lut mask)
-    "Fused GHASH step: ACC <- ((ACC ^ SRC[BASE..+16]) * H) mod M,
-with H = PREPARED key, and byte bit-reversal handled inside. All
-arrays are 16-byte u8; SRC is indexed by BASE in whole blocks."
-    (declare (type (simple-array (unsigned-byte 8) (16)) acc hprep lut mask)
-             (type (simple-array (unsigned-byte 8) (*)) src)
-             (type fixnum base)
-             (optimize (speed 3) (safety 0)))
-    (%%ghash-step-hw acc src base hprep lut mask)
-    (values)))
+(defun revb-block! (src dst lut)
+  "Reverse bits within each byte of 16-byte SRC, write to DST.
+LUT is a 16-byte nibble-reversal lookup table for PSHUFB:
+LUT[n] = reverse 4 bits of n.  The VOP builds its own 0x0F mask."
+  (declare (type (simple-array (unsigned-byte 8) (16)) src dst lut)
+           (optimize (speed 3) (safety 0)))
+  (%%revb-block src dst lut)
+  (values))
 
 #-(and sbcl x86-64)
-(defun ghash-step-hw! (acc src base hprep lut mask)
-  (declare (ignore acc src base hprep lut mask))
+(defun revb-block! (src dst lut)
+  (declare (ignore src dst lut))
   (error "PCLMULQDQ requires SBCL on x86-64"))

@@ -47,6 +47,15 @@
     :overwrite-fndb-silently t)
 
 #+(and sbcl x86-64)
+(defknown %%revb-block
+    ((simple-array (unsigned-byte 8) (16))
+     (simple-array (unsigned-byte 8) (16))
+     (simple-array (unsigned-byte 8) (16)))
+    (values)
+    ()
+    :overwrite-fndb-silently t)
+
+#+(and sbcl x86-64)
 (defknown %%ghash-step-hw
     ((simple-array (unsigned-byte 8) (16))
      (simple-array (unsigned-byte 8) (*))
@@ -61,6 +70,8 @@
 #-(and sbcl x86-64)
 (progn
   (defknown %%pmul-lo-hi (t t t t) (values) ()
+    :overwrite-fndb-silently t)
+  (defknown %%revb-block (t t t) (values) ()
     :overwrite-fndb-silently t)
   (defknown %%ghash-step-hw (t t t t t t) (values) ()
     :overwrite-fndb-silently t))
@@ -77,7 +88,7 @@
          (hi :scs (descriptor-reg)))
   (:arg-types simple-array-unsigned-byte-8 simple-array-unsigned-byte-8
               simple-array-unsigned-byte-8 simple-array-unsigned-byte-8)
-  (:temporary (:sc double-reg) xa xb olo ohi m1 m2 m3 m4)
+  (:temporary (:sc double-reg) xa xb olo ohi m1 m2 m3)
   (:generator 20
     (let ((disp (- (* n-word-bytes vector-data-offset)
                    other-pointer-lowtag)))
@@ -103,6 +114,49 @@
       (inst movdqu (ea disp hi) ohi))))
 
 #+(and sbcl x86-64)
+(define-vop (revb-block-vop)
+  (:policy :fast-safe)
+  (:translate cl-ssl.vm::%%revb-block)
+  (:args (src :scs (descriptor-reg))
+         (dst :scs (descriptor-reg))
+         (lut :scs (descriptor-reg)))
+  (:arg-types simple-array-unsigned-byte-8
+              simple-array-unsigned-byte-8
+              simple-array-unsigned-byte-8)
+  (:temporary (:sc double-reg) xa xt xlut xm tmp1)
+  (:generator 10
+    (let ((disp (- (* n-word-bytes vector-data-offset)
+                   other-pointer-lowtag)))
+      ;; PSHUFB semantics (Intel): PSHUFB dest, src
+      ;;   dest[i] = (src[i] bit 7 set) ? 0 : dest[src[i] & 0xF]
+      ;; So table goes in DEST, indices in SRC.
+      (inst movdqu xa (ea disp src))
+      (inst movdqu xlut (ea disp lut))
+      ;; Build mask 0x0F in all bytes:
+      ;; pcmpeqb → 0xFF, psrlw by 4 → [FF,0F] per word,
+      ;; psrldq by 1 shifts 0x0F into byte0, pshufb broadcasts it.
+      (inst pcmpeqb xm xm)
+      (inst psrlw xm 4)
+      (inst psrldq xm 1)
+      (inst pxor xt xt)
+      (inst pshufb xm xt)
+      ;; Low nibble reversed: pshufb(lut_copy, low_nibbles)
+      (inst movdqu xt xa)
+      (inst pand xt xm)                   ; xt = low nibble indices
+      (inst movdqu tmp1 xlut)             ; copy LUT into tmp1
+      (inst pshufb tmp1 xt)               ; tmp1 = LUT[low_nib] = reversed low nibs
+      (inst psllw tmp1 4)                 ; shift low nib results to high nibble pos
+      ;; High nibble reversed: shift right 4, mask, then pshufb
+      (inst movdqu xa (ea disp src))      ; reload source
+      (inst psrlw xa 4)                   ; high nibbles → low nibble pos
+      (inst pand xa xm)                   ; mask
+      (inst movdqu xt xlut)               ; copy LUT into xt
+      (inst pshufb xt xa)                 ; xt = LUT[high_nib] = reversed high nibs
+      ;; Combine: (low_rev << 4) | high_rev = full byte reversal
+      (inst por xt tmp1)
+      (inst movdqu (ea disp dst) xt))))
+
+#+(and sbcl x86-64)
 (define-vop (ghash-step-hw-vop)
   (:policy :fast-safe)
   (:translate cl-ssl.vm::%%ghash-step-hw)
@@ -118,7 +172,7 @@
               simple-array-unsigned-byte-8
               simple-array-unsigned-byte-8
               simple-array-unsigned-byte-8)
-  (:temporary (:sc double-reg) xa xd xlut xmask plo phi ta tb tc m1 m4)
+  (:temporary (:sc double-reg) xa xd xlut xmask plo phi ta tb m1 m4)
   (:temporary (:sc unsigned-reg) bidx)
   (:generator 40
     (let ((disp (- (* n-word-bytes vector-data-offset)
