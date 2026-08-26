@@ -128,19 +128,39 @@ Measured on the development box (i7, AES-NI + PCLMULQDQ):
   batch of optimizations in revs 88–91).
 - GHASH alone: ~182–235 MB/s (unrolled Shoup 8-bit tables, fused XOR pass).
 
-Remaining known levers, in order of expected value:
+## PCLMULQDQ GHASH (delivered, behind self-validating gate)
 
-1. PCLMULQDQ GHASH: ironclad exposes `gmac-mul` (hardware GF(2^128)
-   multiply) behind the same feature. Wiring it into `ghash-update`
-   requires adopting ironclad's reflected-block protocol and a standalone
-   16-byte accumulator. NOTE: attempted twice on SBCL 2.6.7 with ironclad 0.61.
-   First attempt (calling through `gmac-mul` with the multidim u64 table)
-   corrupted RSP. Second attempt with the exact verified operand protocol
-   (`VOP(a,k) = swap16(gm(swap16(a), swap16(k)))`, flat reflected-H key,
-   standalone single-block result matching Python bit-for-bit) still
-   faulted with memory corruption during multi-block chains. Conclusion:
-   the gmac-mul-fast VOP itself is incompatible with this SBCL version;
-   revisit only after an ironclad upgrade that fixes it upstream.
+A third, successful attempt avoided Ironclad's VOP framework entirely:
+`src/pclmul.lisp` defines the carry-less multiply VOPs with pure SBCL
+primitives (`SB-C`/`SB-ASSEM`/`SB-VM`), sidestepping the Ironclad/SBCL
+2.6.x incompatibility documented above.
+
+Pipeline (all functions < 40 lines; hot helpers declared INLINE):
+transform operands via within-byte bit reversal -> one VOP call for the
+256-bit carryless product -> pure-u32 fold reduction mod
+x^128+x^7+x^2+x+1 -> un-transform. `%pclmul-available-p` calibrates the
+hardware path against the trusted table GHASH on deterministic vectors
+before first use and memoizes; on mismatch every caller falls back to
+tables.
+
+Validation: 115/115 test suite; cross-decryption (HW-encrypted records
+decrypt via the Python-validated table path and vice versa) over sizes
+0..16384; per-step equivalence vs the NIST SP 800-38D bitwise algorithm.
+
+Measured record throughput today (CPU-time bench, noisy machine):
+TABLE ~58-75 MB/s vs PCLMUL ~29-33 MB/s. The hardware multiply wins on
+instruction count but the Lisp-side byte-reversal transforms + u32 fold
+still cost more than the fused table lookups. Next lever: perform the
+reversal and reduction inside the VOP (PSHUFB + SSE shifts), removing
+~90 Lisp ops/block; expected to put PCLMUL clearly ahead.
+
+Remaining known levers:
+
+1. Fold transform+reduce into the VOP (see above) to make the hardware
+   path strictly faster than tables.
+2. Single-write send path: encrypting at a reserved header offset would
+   remove the last per-record copy; needs CTR keystream at a non-zero
+   buffer offset (our own region implementation).
 2. Single-write send path: encrypting at a reserved header offset would
    remove the last per-record 16 KB copy, but requires CTR keystream at a
    non-zero buffer offset; ironclad's CTR mishandles `:start`, so that

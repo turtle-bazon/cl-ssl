@@ -18,6 +18,8 @@
                 :components ((:file "packages")
                              (:file "asn1")
                              (:file "x509")
+                             (:file "pclmul")
+                             (:file "pclmul-glue")
                              (:file "crypto")
                              (:file "record")
                              (:file "handshake")
