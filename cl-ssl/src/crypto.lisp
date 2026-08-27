@@ -823,19 +823,26 @@ LENGTH defaults to the hash output length when not supplied."
                                   context)))
     (hkdf-expand secret full-label out-len hash-type)))
 
+(defun tls13-derive (secret hash-type)
+  "Derive(Secret) = HKDF-Expand-Label(Secret, \"derived\", \"\", Hash.length).
+Intermediate step in Derive-Secret per RFC 8446 Section 7.1."
+  (tls13-expand-secret secret "derived" #() hash-type))
+
 (defun tls13-derive-secret (secret label handshake-messages &optional (hash-type :sha256))
   "TLS 1.3 Derive-Secret(secret, label, Transcript-Hash(Messages)).
-Derive-Secret = Expand-Label(Derive, Label, Transcript-Hash(Messages), L)"
-  (let ((transcript-hash (ecase hash-type
-                           (:sha256 (sha256 handshake-messages))
-                           (:sha384 (sha384 handshake-messages)))))
-    (tls13-expand-secret secret label transcript-hash hash-type)))
+Derive-Secret = Expand-Label(Derive(Secret), Label, Transcript-Hash(Messages), L)"
+  (let* ((derived (tls13-derive secret hash-type))
+         (transcript-hash (ecase hash-type
+                            (:sha256 (sha256 handshake-messages))
+                            (:sha384 (sha384 handshake-messages)))))
+    (tls13-expand-secret derived label transcript-hash hash-type)))
 
 (defun tls13-derive-traffic-secret (secret label transcript-hash &optional (hash-type :sha256))
   "TLS 1.3 Derive-Secret for traffic secrets.
 LABEL is e.g. \"c hs traffic\", \"s hs traffic\", \"c ap traffic\", \"s ap traffic\".
 TRANSCRIPT-HASH is the transcript hash at the point of derivation."
-  (tls13-expand-secret secret label transcript-hash hash-type))
+  (let ((derived (tls13-derive secret hash-type)))
+    (tls13-expand-secret derived label transcript-hash hash-type)))
 
 (defun tls13-derive-traffic-key (secret &optional (hash-type :sha256) key-length)
   "TLS 1.3 traffic key from a traffic secret (RFC 8446 Section 7.3).
@@ -1238,15 +1245,35 @@ Content type is extracted from the last byte of the decrypted inner plaintext."
   (let* ((nonce (tls13-build-nonce seq-num iv))
          ;; AAD covers the full TLSCiphertext header; length = len(encrypted_record)
          (additional-data (vector #x17 #x03 #x03
-                                  (logand (ash (length encrypted-record) -8) #xFF)
-                                  (logand (length encrypted-record) #xFF)))
+                                   (logand (ash (length encrypted-record) -8) #xFF)
+                                   (logand (length encrypted-record) #xFF)))
          (ct (subseq encrypted-record 0 (- (length encrypted-record) 16)))
          (tag (subseq encrypted-record (- (length encrypted-record) 16))))
+    ;; Debug: dump all inputs to file for Python comparison
+    (when (<= seq-num 2)
+      (with-open-file (f "/tmp/gcm-decrypt-debug.bin" :direction :output
+                         :element-type '(unsigned-byte 8) :if-exists :supersede)
+        (write-sequence key f)
+        (write-sequence nonce f)
+        (write-sequence additional-data f)
+        (write-sequence ct f)
+        (write-sequence tag f))
+      (with-open-file (f "/tmp/gcm-decrypt-debug.txt" :direction :output
+                         :if-exists :supersede)
+        (format f "key=~{~2,'0X~}~%" (coerce key 'list))
+        (format f "iv=~{~2,'0X~}~%" (coerce iv 'list))
+        (format f "seq=~D~%" seq-num)
+        (format f "nonce=~{~2,'0X~}~%" (coerce nonce 'list))
+        (format f "aad=~{~2,'0X~}~%" (coerce additional-data 'list))
+        (format f "ct_len=~D~%" (length ct))
+        (format f "ct=~{~2,'0X~}~%" (coerce ct 'list))
+        (format f "tag=~{~2,'0X~}~%" (coerce tag 'list))
+        (format f "encrypted_record=~{~2,'0X~}~%" (coerce encrypted-record 'list))))
     (let ((plaintext (ecase (or aead :aes-128-gcm)
-                       (:aes-128-gcm
-                         (aes-128-gcm-decrypt-in-place key nonce ct tag additional-data))
-                       (:aes-256-gcm
-                         (aes-256-gcm-decrypt-in-place key nonce ct tag additional-data))
+                        (:aes-128-gcm
+                          (aes-128-gcm-decrypt-in-place key nonce ct tag additional-data))
+                        (:aes-256-gcm
+                          (aes-256-gcm-decrypt-in-place key nonce ct tag additional-data))
                        (:chacha20-poly1305
                         (chacha20-poly1305-aead-decrypt key nonce additional-data
                                                         ct tag)))))
@@ -1286,7 +1313,7 @@ immediately if lengths differ (length is public knowledge)."
       (let ((diff 0))
         (declare (type (unsigned-byte 32) diff))
         (loop for i of-type fixnum from 0 below (length a)
-              do (setf diff (logxor diff (logxor (aref a i) (aref b i)))))
+              do (setf diff (logior diff (logxor (aref a i) (aref b i)))))
         (zerop diff))))
 
 ;;; ChaCha20 stream cipher (RFC 8439 Section 2.3)

@@ -840,6 +840,19 @@ When a resumption PSK was accepted (server) or offered-and-accepted
                         handshake-secret "c hs traffic" transcript hash-type))
          (s-hs-traffic (cl-ssl.crypto:tls13-derive-traffic-secret
                         handshake-secret "s hs traffic" transcript hash-type)))
+    ;; Debug: dump key derivation inputs (placeholder, actual values set after)
+    (with-open-file (f "/tmp/key-derive-debug.txt" :direction :output
+                       :if-exists :supersede)
+      (format f "hash-type=~A~%" hash-type)
+      (format f "shared-secret=~{~2,'0X~}~%" (coerce (cl-ssl.handshake::handshake-state-shared-secret hs-state) 'list))
+      (format f "transcript-hash=~{~2,'0X~}~%" (coerce transcript 'list))
+      (format f "early-secret=~{~2,'0X~}~%" (coerce early-secret 'list))
+      (format f "derived=~{~2,'0X~}~%" (coerce derived 'list))
+      (format f "handshake-secret=~{~2,'0X~}~%" (coerce handshake-secret 'list))
+      (format f "c-hs-traffic=~{~2,'0X~}~%" (coerce c-hs-traffic 'list))
+      (format f "s-hs-traffic=~{~2,'0X~}~%" (coerce s-hs-traffic 'list))
+      (let ((msgs (cl-ssl.handshake::handshake-state-handshake-messages hs-state)))
+        (format f "handshake-messages (~D bytes)=~{~2,'0X~}~%" (length msgs) (coerce msgs 'list))))
     (setf (cl-ssl.handshake::handshake-state-tls13-early-secret hs-state) early-secret)
     (setf (cl-ssl.handshake::handshake-state-master-secret hs-state) handshake-secret)
     (setf (cl-ssl.handshake::handshake-state-tls13-c-hs-traffic-secret hs-state) c-hs-traffic)
@@ -852,6 +865,11 @@ When a resumption PSK was accepted (server) or offered-and-accepted
           (cl-ssl.crypto:tls13-derive-traffic-key s-hs-traffic hash-type key-len))
     (setf (cl-ssl.handshake::handshake-state-tls13-server-handshake-iv hs-state)
           (cl-ssl.crypto:tls13-derive-traffic-iv s-hs-traffic hash-type))
+    ;; Debug: dump actual s-hs-key and s-hs-iv (after setf)
+    (with-open-file (f "/tmp/key-derive-debug.txt" :direction :output
+                       :if-exists :append)
+      (format f "s-hs-key=~{~2,'0X~}~%" (coerce (cl-ssl.handshake::handshake-state-tls13-server-handshake-key hs-state) 'list))
+      (format f "s-hs-iv=~{~2,'0X~}~%" (coerce (cl-ssl.handshake::handshake-state-tls13-server-handshake-iv hs-state) 'list)))
     handshake-secret))
 
 (defun tls13-switch-to-app-keys (hs-state &optional transcript-hash)
@@ -965,9 +983,10 @@ Skips compatibility ChangeCipherSpec records. Returns (values content-type plain
                       (cl-ssl.record::tls-record-payload record)
                       (tls13-suite-aead
                        (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
-                   (unless ct (error "TLS 1.3 record decryption failed (bad auth tag) seq=~A suite=#x~4,'0X"
-                                     seq-num
-                                     (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
+                (unless ct (error "TLS 1.3 record decryption failed (bad auth tag) seq=~A suite=#x~4,'0X key=~{~2,'0X~} iv=~{~2,'0X~}"
+                                      seq-num
+                                      (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+                                      (coerce key 'list) (coerce iv 'list)))
                    (incf (cl-ssl.handshake::handshake-state-tls13-handshake-read-seq hs-state))
                    (return (values ct plaintext))))))))))
 
@@ -1493,14 +1512,28 @@ ClientHello has already been sent by the caller."
            (priv-entry (assoc selected
                               (cl-ssl.handshake::handshake-state-tls13-key-share-private
                                hs-state)
-                              :test #'=)))
+                              :test #'=))
+           (peer-share (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)))
       (unless priv-entry
         (error "Server selected group ~A for which we sent no share" selected))
+      ;; DEBUG: dump ECDH inputs
+      (with-open-file (f "/tmp/ecdh-debug.txt" :direction :output
+                         :if-exists :supersede)
+        (format f "selected-group=0x~4,'0X~%" selected)
+        (format f "curve=~A~%" curve)
+        (format f "priv-entry-key-len=~A~%" (length (cdr priv-entry)))
+        (format f "priv-key=~{~2,'0X~}~%" (coerce (cdr priv-entry) 'list))
+        (format f "peer-key-len=~A~%" (length peer-share))
+        (format f "peer-key=~{~2,'0X~}~%" (coerce peer-share 'list)))
       (setf (cl-ssl.handshake::handshake-state-shared-secret hs-state)
             (cl-ssl.crypto:ecdh-agree
              (cdr priv-entry)
-             (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)
-             curve)))
+             peer-share
+             curve))
+      ;; DEBUG: dump ECDH result
+      (with-open-file (f "/tmp/ecdh-debug.txt" :direction :output
+                         :if-exists :append)
+        (format f "shared-secret=~{~2,'0X~}~%" (coerce (cl-ssl.handshake::handshake-state-shared-secret hs-state) 'list))))
     ;; 2. Derive handshake traffic keys (transcript is CH..SH)
     (tls13-derive-handshake-keys hs-state)
     ;; 3. EncryptedExtensions (may carry ALPN selection)

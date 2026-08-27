@@ -54,6 +54,8 @@ Returns T on success, NIL if EOF reached before COUNT bytes read."
                (incf total n)))
     t))
 
+(defvar *decode-record-count* 0)
+
 (defun decode-record (stream)
   "Read and decode TLS record from stream. Returns tls-record or NIL on EOF.
 Signals an error on protocol violations (bad content type, oversized record).
@@ -62,9 +64,15 @@ Handles partial reads correctly by looping until the full record is received."
     ;; Read exactly 5 header bytes
     (unless (read-exactly header stream 5)
       (return-from decode-record nil))
+    (incf *decode-record-count*)
     (let ((content-type (aref header 0))
           (version (logior (ash (aref header 1) 8) (aref header 2)))
           (length (logior (ash (aref header 3) 8) (aref header 4))))
+      ;; Log raw bytes
+      (with-open-file (f "/tmp/raw-reads.txt" :direction :output
+                         :if-exists :append :if-does-not-exist :create)
+        (format f "REC#~D header=~{~2,'0X~}~%" *decode-record-count*
+                (coerce header 'list)))
       ;; Validate content type
       (unless (or (= content-type +content-change-cipher-spec+)
                   (= content-type +content-alert+)
@@ -79,12 +87,17 @@ Handles partial reads correctly by looping until the full record is received."
         (when (> length 0)
           (unless (read-exactly payload stream length)
             (error "Connection closed mid-record")))
+        (when (<= length 512)
+          (with-open-file (f "/tmp/record-dump.bin" :direction :output
+                             :element-type '(unsigned-byte 8) :if-exists :append
+                             :if-does-not-exist :create)
+            (write-sequence header f)
+            (write-sequence payload f)))
         (make-tls-record
          :content-type content-type
          :version version
          :length length
          :payload payload)))))
-
 (defun encode-record-bytes (content-type version payload)
   "Encode a TLS record to bytes."
   (encode-record (make-tls-record
