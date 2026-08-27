@@ -55,25 +55,11 @@
     ()
     :overwrite-fndb-silently t)
 
-#+(and sbcl x86-64)
-(defknown %%ghash-step-hw
-    ((simple-array (unsigned-byte 8) (16))
-     (simple-array (unsigned-byte 8) (*))
-     (integer 0 #.most-positive-fixnum)
-     (simple-array (unsigned-byte 8) (16))
-     (simple-array (unsigned-byte 8) (16))
-     (simple-array (unsigned-byte 8) (16)))
-    (values)
-    ()
-    :overwrite-fndb-silently t)
-
 #-(and sbcl x86-64)
 (progn
   (defknown %%pmul-lo-hi (t t t t) (values) ()
     :overwrite-fndb-silently t)
   (defknown %%revb-block (t t t) (values) ()
-    :overwrite-fndb-silently t)
-  (defknown %%ghash-step-hw (t t t t t t) (values) ()
     :overwrite-fndb-silently t))
 
 (in-package #:cl-ssl.vm-asm)
@@ -156,122 +142,9 @@
       (inst por xt tmp1)
       (inst movdqu (ea disp dst) xt))))
 
-#+(and sbcl x86-64)
-(define-vop (ghash-step-hw-vop)
-  (:policy :fast-safe)
-  (:translate cl-ssl.vm::%%ghash-step-hw)
-  (:args (acc :scs (descriptor-reg))
-         (src :scs (descriptor-reg))
-         (base :scs (unsigned-reg) :target bidx)
-         (hprep :scs (descriptor-reg))
-         (lut :scs (descriptor-reg))
-         (mask :scs (descriptor-reg)))
-  (:arg-types simple-array-unsigned-byte-8
-              simple-array-unsigned-byte-8
-              unsigned-num
-              simple-array-unsigned-byte-8
-              simple-array-unsigned-byte-8
-              simple-array-unsigned-byte-8)
-  (:temporary (:sc double-reg) xa xd xlut xmask plo phi ta tb m1 m4)
-  (:temporary (:sc unsigned-reg) bidx)
-  (:generator 40
-    (let ((disp (- (* n-word-bytes vector-data-offset)
-                   other-pointer-lowtag)))
-      (inst mov bidx base)
-      (inst shl bidx 4)                       ; byte offset = base * 16
-      ;; acc ^= source block
-      (inst movdqu xa (ea disp acc))
-      (inst movdqu phi (ea disp src bidx))
-      (inst pxor xa phi)
-      ;; within-byte bit reversal via nibble lookups
-      (inst movdqu xlut (ea disp lut))
-      (inst movdqu xmask (ea disp mask))
-      (inst movdqa ta xa)
-      (inst pand ta xmask)
-      (inst pshufb ta xlut)
-      (inst psrlw xa 4)
-      (inst pand xa xmask)
-      (inst pshufb xa xlut)
-      (inst psllw xa 4)
-      (inst por xa ta)
-      ;; multiply by bit-reversed key
-      (inst movdqu xd (ea disp hprep))
-      (inst movdqa plo xa)
-      (inst movdqa m1 xa)
-      (inst movdqa ta xa)
-      (inst movdqa tb xd)
-      (inst movdqa phi xa)
-      (inst pclmulqdq plo xd #x00)
-      (inst pclmulqdq m1 xd #x10)
-      (inst pclmulqdq ta tb #x01)
-      (inst pclmulqdq phi tb #x11)
-      (inst pxor m1 ta)
-      (inst movdqa ta m1)
-      (inst pslldq m1 8)
-      (inst psrldq ta 8)
-      (inst pxor plo m1)
-      (inst pxor phi ta)
-            ;; Fold PHI (degrees >= 128) into PLO mod x^128+x^7+x^2+x+1.
-      ;; Shift-based, single round: T = Q^(Q<<1)^(Q<<2)^(Q<<7), Q=PHI;
-      ;; carry = T >> 128 (< 2^7) folded once more via shifts.
-      (inst movdqa ta phi)
-      ;; tap 1
-      (inst movdqa m1 phi)
-      (inst pslld m1 1)
-      (inst movdqa tb phi)
-      (inst psrld tb 31)
-      (inst pslldq tb 4)
-      (inst por m1 tb)
-      (inst pxor ta m1)
-      ;; tap 2
-      (inst movdqa m1 phi)
-      (inst pslld m1 2)
-      (inst movdqa tb phi)
-      (inst psrld tb 30)
-      (inst pslldq tb 4)
-      (inst por m1 tb)
-      (inst pxor ta m1)
-      ;; tap 7
-      (inst movdqa m1 phi)
-      (inst pslld m1 7)
-      (inst movdqa tb phi)
-      (inst psrld tb 25)
-      (inst pslldq tb 4)
-      (inst por m1 tb)
-      (inst pxor ta m1)
-      ;; carry = OR of tap overflows (top s bits of dword3)
-      (inst movdqa m4 phi)
-      (inst psrld m4 31)
-      (inst movdqa tb phi)
-      (inst psrld tb 30)
-      (inst por m4 tb)
-      (inst movdqa tb phi)
-      (inst psrld tb 25)
-      (inst por m4 tb)
-      (inst psrldq m4 12)                     ; carry < 2^7
-      ;; fold carry once: C ^ (C<<1) ^ (C<<2) ^ (C<<7)
-      (inst movdqa tb m4)
-      (inst pslld tb 1)
-      (inst pxor m4 tb)
-      (inst movdqa tb m4)
-      (inst pslld tb 2)
-      (inst pxor m4 tb)
-      (inst movdqa tb m4)
-      (inst pslld tb 7)
-      (inst pxor m4 tb)
-      (inst pxor plo ta)
-      (inst pxor plo m4)
-      ;; PHI fully consumed
-;; un-reverse and store back
-      (inst movdqa ta plo)
-      (inst pand ta xmask)
-      (inst pshufb ta xlut)
-      (inst psrlw plo 4)
-      (inst pand plo xmask)
-      (inst pshufb plo xlut)
-      (inst psllw plo 4)
-      (inst por plo ta)
-      (inst movdqu (ea disp acc) plo))))
+;; Dead VOP %%ghash-step-hw removed (rev bff22b6): was a fused attempt that
+;; exceeded SBCL's VOP instruction-size limit. The Lisp pipeline in
+;; %ghash-step-hw! (revb-block! + pmul-lo-hi + fold) is the active path.
 
 (in-package #:cl-user)
 
