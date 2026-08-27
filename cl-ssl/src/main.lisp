@@ -1195,7 +1195,15 @@ the transcript and the key-share state from it."
       (send-record stream sh-msg :content-type cl-ssl.record::+content-handshake+
                    :version #x0303)
       (cl-ssl.handshake:append-handshake-message hs-state sh-msg)
-      (tls13-recompute-transcript hs-state))
+      (tls13-recompute-transcript hs-state)
+      ;; RFC 8446 Section 5: middlebox compatibility — send ChangeCipherSpec
+      ;; immediately after ServerHello. This is a separate record (ct=20) with
+      ;; a single byte 0x01. It is NOT a handshake message and is NOT included
+      ;; in the transcript hash. Many TLS 1.3 implementations (OpenSSL, Python
+      ;; ssl) require this record and will abort the handshake without it.
+      (send-record stream #(#x01)
+                   :content-type cl-ssl.record::+content-change-cipher-spec+
+                   :version #x0303))
     ;; 4. Derive handshake traffic keys
     (tls13-derive-handshake-keys hs-state)
     ;; 5. EncryptedExtensions (ALPN selection if negotiated). When we hold
