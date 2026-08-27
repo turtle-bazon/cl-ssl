@@ -186,9 +186,15 @@
     (when (> len 0)
       (let ((new-len (+ (length current) len)))
         (when (> new-len (array-total-size current))
-          (adjust-array current (* new-len 2)))
-        (setf (fill-pointer current) new-len)
-        (replace current msg-bytes :start1 (- new-len len))))))
+          ;; CRITICAL: must capture adjust-array's return value — SBCL may
+          ;; return a new array (with displaced data) when adjusting a
+          ;; fill-pointer array. Without this, the fill-pointer is set on
+          ;; the old (now garbage) array and the new data is lost.
+          (setf (handshake-state-handshake-messages state)
+                (adjust-array current (* new-len 2))))
+        (setf (fill-pointer (handshake-state-handshake-messages state)) new-len)
+        (replace (handshake-state-handshake-messages state) msg-bytes
+                 :start1 (- new-len len))))))
 
 (defun tls13-apply-hrr-transcript (state hrr-payload &optional (hash-type :sha256))
   "Apply the RFC 8446 Section 4.4.1 HelloRetryRequest transcript rewrite.
