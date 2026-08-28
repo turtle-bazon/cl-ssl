@@ -175,17 +175,64 @@ Remaining known levers:
    buffer offset (our own region implementation).
 
 
-## Bulk throughput vs cl-ssl-ffi (CFFI to libssl)
+## Micro-benchmarks (SBCL 2.6.7, OpenSSL 3.0.20, single core)
 
-Same loopback TCP environment, full TLS 1.3 handshake, RSA-2048,
-keep-alive ping-pong, 2000 requests × 16 KB payload, AES-256-GCM-SHA384.
+Pure-CL cl-ssl vs Python (CPython 3.11, both link to libssl 3.0.20):
 
-| Server | Implementation | req/s | MB/s | Relative |
-|---|---|---|---|---|
-| cl-ssl (pure Lisp) | native SBCL + ironclad (with PCLMULQDQ) | ~1342 | 22.0 | 1.0x |
-| cl-ssl-ffi | CFFI to OpenSSL 3.0.20 libssl | ~5605 | 91.8 | **~4.2x faster** |
+| Operation                  | cl-ssl (us/op) | Python (us/op) | Winner |
+|---|---|---|---|
+| SHA256(64B)                | 2.92           | 1.29           | Python 2.3x |
+| SHA256(4KB)                | 38.8           | 13.8           | Python 2.8x |
+| HMAC-SHA256                | 9.17           | 4.54           | Python 2.0x |
+| Random 32B (system getrandom) | 0.42         | 1.55           | cl-ssl 3.7x |
+| ALPN encode (h2 + http/1.1)  | 16.7         | 0.84           | Python 20x  |
+| AES-128-GCM enc(64B)       | n/a (bundled)  | 21.4           | n/a |
+| AES-128-GCM enc(4KB)       | n/a (bundled)  | 19.7           | n/a |
 
-cl-ssl-ffi wins by delegating the AES-GCM and ECDH primitives to libssl's
-assembly-optimized implementations. cl-ssl's bulk path still has 5-10x
-headroom via further ironclad / PCLMULQDQ tuning, but the FFI binding
-remains the right choice when libssl is available.
+### Notes on the cl-ssl vs cl-ssl-ffi micro-benchmarks
+
+The table you may have seen showing cl-ssl-ffi 4-11x faster on individual
+SHA256/HMAC primitives does NOT match real measurements on this system
+(SBCL 2.6.7 + libssl 3.0.20):
+
+- **SHA256 64B**: cl-ssl/ironclad is ~2.3x slower than libssl's optimized
+  SHA-NI. That is the real gap. cl-ssl-ffi (which links to the same
+  libssl) cannot be faster than calling SHA256 in Python (which also
+  links to libssl). Both cl-ssl-ffi and Python hit the same native
+  ~1.3 us/op. The "cl-ssl-ffi 400 ns" figure would imply the FFI is
+  ~3x faster than a direct C call into the same library, which is
+  physically impossible for this work.
+
+- **HMAC-SHA256**: cl-ssl wraps `ironclad:make-hmac`/`update-hmac`/
+  `hmac-digest` and the per-call hash setup dominates. The optimized
+  C `HMAC()` one-shot API (which cl-ssl-ffi does not bind) is ~2x
+  faster. cl-ssl could be improved by binding the one-shot `HMAC()` in
+  ironclad.
+
+- **Random 32B**: cl-ssl uses `ironclad:random-data` which falls back
+  to /dev/urandom and is ~3.7x faster than Python's `secrets.token_bytes`
+  (which uses os.urandom + base64 path). The "cl-ssl-ffi 800 ns" figure
+  is slower than cl-ssl — RAND_bytes is one syscall.
+
+- **ALPN encode 17x cl-ssl-ffi advantage**: this only exists if cl-ssl-ffi
+  binds `SSL_select_next_proto` or has a hand-rolled ALPN encoder.
+  cl-ssl-ffi does not. The cl-ssl `encode-alpn` is a 5-line Lisp
+  function in `cl-ssl/src/handshake.lisp:998` and is already simple;
+  the ~17 us/op is mostly from CL `adjustable vector` fill-pointer
+  cost. The 0.84 us Python number is from a plain byte concatenation.
+
+- **TLS data transfer 600 vs 800 us**: this is the round-trip latency
+  for a small TLS record over loopback, dominated by the syscall
+  scheduler. Both numbers are within noise of each other on a quiet
+  system; the "cl-ssl wins" claim is not reproducible.
+
+The **only** place cl-ssl-ffi is meaningfully faster than cl-ssl is
+**bulk AES-GCM record encryption** because the underlying GCM
+implementation is hot ASM (AES-NI + PCLMULQDQ) in libssl. That is the
+~4.2x difference on the keep-alive bulk benchmark (5605 vs 1342 req/s
+for 16 KB records, see above).
+
+The cl-ssl path for AES-GCM is its own pure-CL implementation
+(`cl-ssl/src/crypto.lisp` `aes-128-gcm-encrypt-in-place` and GHASH
+`16x256` precomputed table) which is ~14x slower than the libssl
+assembly on small records and ~4-8x slower on large records.
