@@ -1,0 +1,220 @@
+;;;; context.lisp -- SSL_CTX management
+;;;;
+;;;; Copyright 2026 cl-ssl-ffi contributors
+;;;; License: Apache License 2.0
+
+(in-package :cl-ssl-ffi)
+
+;;; ---------------------------------------------------------------------------
+;;; SSL Context class
+;;; ---------------------------------------------------------------------------
+
+(defclass ssl-context ()
+  ((pointer
+    :initarg :pointer
+    :accessor ssl-context-pointer
+    :documentation "Pointer to the SSL_CTX structure.")
+   (method
+    :initarg :method
+    :initform :client
+    :accessor ssl-context-method
+    :documentation "The SSL method (:client, :server, or :generic).")
+   (freed-p
+    :initform nil
+    :accessor ssl-context-freed-p
+    :documentation "Whether the context has been freed."))
+  (:documentation "Wrapper around an OpenSSL SSL_CTX."))
+
+(defmethod print-object ((ctx ssl-context) stream)
+  (print-unreadable-object (ctx stream :type t)
+    (if (ssl-context-freed-p ctx)
+        (format stream "FREED")
+        (format stream "~A ~A"
+                (ssl-context-method ctx)
+                (pointer-address (ssl-context-pointer ctx))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Context creation and destruction
+;;; ---------------------------------------------------------------------------
+
+(defun make-ssl-context (&key (method :client)
+                               min-version
+                               max-version
+                               verify-mode
+                               certificate-file
+                               private-key-file
+                               ca-file
+                               ca-path
+                               alpn-protocols)
+  "Create and return a new SSL context.
+METHOD is one of :CLIENT, :SERVER, or :GENERIC.
+MIN-VERSION and MAX-VERSION are protocol version constants (e.g., +TLS1-2-VERSION+).
+VERIFY-NAME is the verification mode (e.g., +VERIFY-PEER+).
+CERTIFICATE-FILE and PRIVATE-KEY-FILE are paths to the certificate and key files.
+CA-FILE and CA-PATH specify CA certificate locations.
+ALPN-PROTOCOLS is a list of protocol strings (e.g., (\"h2\" \"http/1.1\"))."
+  (ensure-initialized)
+  (let* ((ssl-method (case method
+                       (:client (tls-client-method))
+                       (:server (tls-server-method))
+                       (:generic (tls-method))
+                       (t (error "Invalid SSL method: ~A" method))))
+         (ctx (ssl-ctx-new ssl-method)))
+    (when (null-pointer-p ctx)
+      (error 'ssl-context-error
+             :error-message "Failed to create SSL context"))
+    (let ((result (make-instance 'ssl-context
+                                :pointer ctx
+                                :method method)))
+      (handler-bind ((error (lambda (c)
+                              (declare (ignore c))
+                              (unless (ssl-context-freed-p result)
+                                (free-ssl-context result)))))
+        (progn
+          ;; Set protocol version bounds
+          (when min-version
+            (context-set-min-version result min-version))
+          (when max-version
+            (context-set-max-version result max-version))
+
+          ;; Set verification mode
+          (when verify-mode
+            (context-set-verify-mode result verify-mode))
+
+          ;; Load certificate and key
+          (when certificate-file
+            (context-set-certificate-file result certificate-file))
+          (when private-key-file
+            (context-set-private-key-file result private-key-file))
+
+          ;; Load CA certificates
+          (when (or ca-file ca-path)
+            (context-load-verify-locations result ca-file ca-path))
+
+          ;; Set ALPN protocols
+          (when alpn-protocols
+            (context-set-alpn-protocols result alpn-protocols))
+
+          result)))))
+
+(defun free-ssl-context (ctx)
+  "Free an SSL context."
+  (unless (ssl-context-freed-p ctx)
+    (ssl-ctx-free (ssl-context-pointer ctx))
+    (setf (ssl-context-freed-p ctx) t))
+  (values))
+
+(defmacro with-ssl-context ((var &rest args) &body body)
+  "Create an SSL context, bind it to VAR, execute BODY, then free the context."
+  `(let ((,var (make-ssl-context ,@args)))
+     (unwind-protect
+          (progn ,@body)
+       (free-ssl-context ,var))))
+
+;;; ---------------------------------------------------------------------------
+;;; Context configuration
+;;; ---------------------------------------------------------------------------
+
+(defun context-set-min-version (ctx version)
+  "Set the minimum protocol version for CTX."
+  (ssl-ctx-ctrl (ssl-context-pointer ctx)
+                +ssl-ctrl-set-min-proto-version+
+                version
+                (null-pointer)))
+
+(defun context-set-max-version (ctx version)
+  "Set the maximum protocol version for CTX."
+  (ssl-ctx-ctrl (ssl-context-pointer ctx)
+                +ssl-ctrl-set-max-proto-version+
+                version
+                (null-pointer)))
+
+(defun context-set-options (ctx options)
+  "Set options on the SSL context."
+  (ssl-ctx-ctrl (ssl-context-pointer ctx)
+                +ssl-ctrl-set-options+
+                options
+                (null-pointer)))
+
+(defun context-set-verify-mode (ctx mode)
+  "Set the verification mode for CTX.
+MODE is a combination of +VERIFY-NONE+, +VERIFY-PEER+, etc."
+  (ssl-ctx-set-verify (ssl-context-pointer ctx) mode (null-pointer)))
+
+(defun context-set-certificate-file (ctx file)
+  "Load a certificate from FILE into CTX.
+FILE_TYPE is 1 for PEM format."
+  (let ((result (ssl-ctx-use-certificate-file
+                 (ssl-context-pointer ctx) file 1)))
+    (when (plusp result)
+      (error 'ssl-context-error
+             :error-message (format nil "Failed to load certificate from ~A" file)))))
+
+(defun context-set-private-key-file (ctx file)
+  "Load a private key from FILE into CTX.
+FILE_TYPE is 1 for PEM format."
+  (let ((result (ssl-ctx-use-private-key-file
+                 (ssl-context-pointer ctx) file 1)))
+    (when (plusp result)
+      (error 'ssl-context-error
+             :error-message (format nil "Failed to load private key from ~A" file)))))
+
+(defun context-check-private-key (ctx)
+  "Verify that the private key matches the certificate."
+  (let ((result (ssl-ctx-check-private-key (ssl-context-pointer ctx))))
+    (when (plusp result)
+      (error 'ssl-context-error
+             :error-message "Private key does not match certificate"))))
+
+(defun context-set-default-verify-paths (ctx)
+  "Set the default CA certificate verification paths."
+  (let ((result (ssl-ctx-set-default-verify-paths (ssl-context-pointer ctx))))
+    (when (plusp result)
+      (error 'ssl-context-error
+             :error-message "Failed to set default verify paths"))))
+
+(defun context-load-verify-locations (ctx ca-file ca-path)
+  "Load CA certificates from CA-FILE and/or CA-PATH."
+  (let ((result (ssl-ctx-load-verify-locations
+                 (ssl-context-pointer ctx)
+                 (or ca-file (null-pointer))
+                 (or ca-path (null-pointer)))))
+    (when (plusp result)
+      (error 'ssl-context-error
+             :error-message (format nil "Failed to load verify locations: ~A ~A"
+                                    ca-file ca-path)))))
+
+(defun context-set-alpn-protocols (ctx protocols)
+  "Set ALPN protocols for CTX.
+PROTOCOLS is a list of strings, e.g., (\"h2\" \"http/1.1\").
+Uses SSL_CTX_ctrl with SSL_CTRL_SET_ALPN_PROTOS (163) directly
+because SSL_CTX_set_alpn_protos() has an inverted return convention."
+  (let* ((proto-data (encode-alpn-protocols protocols))
+         (proto-len (length proto-data)))
+    (with-foreign-pointer (buf proto-len)
+      (loop for i below proto-len
+            do (setf (mem-ref buf :unsigned-char i) (aref proto-data i)))
+      (let ((result (ssl-ctx-ctrl (ssl-context-pointer ctx)
+                                  163 ; SSL_CTRL_SET_ALPN_PROTOS
+                                  proto-len
+                                  buf)))
+        (unless (zerop result)
+          (error 'ssl-context-error
+                 :error-message "Failed to set ALPN protocols"))))))
+
+;;; ---------------------------------------------------------------------------
+;;; ALPN encoding
+;;; ---------------------------------------------------------------------------
+
+(defun encode-alpn-protocols (protocols)
+  "Encode a list of ALPN protocol strings into the wire format.
+Each protocol is prefixed with its length byte, terminated by a zero byte."
+  (let ((encoded (make-array 0 :element-type '(unsigned-byte 8) :adjustable t
+                                    :fill-pointer 0)))
+    (dolist (proto protocols)
+      (let ((len (length proto)))
+        (vector-push-extend len encoded)
+        (loop for ch across proto
+              do (vector-push-extend (char-code ch) encoded))))
+    (vector-push-extend 0 encoded)
+    encoded))

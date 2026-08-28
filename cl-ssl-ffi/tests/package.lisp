@@ -1,0 +1,15 @@
+;;;; package.lisp -- Test package for cl-ssl-ffi
+;;;;
+;;;; Copyright 2026 cl-ssl-ffi contributors
+;;;; License: Apache License 2.0
+
+(uiop:define-package :cl-ssl-ffi/test
+  (:use :cl :fiveam :cffi :cl-ssl-ffi)
+  (:documentation "Tests for cl-ssl-ffi."))
+
+(in-package :cl-ssl-ffi/test)
+
+(def-suite :cl-ssl-ffi
+  :description "All cl-ssl-ffi tests.")
+
+(in-suite :cl-ssl-ffi)
