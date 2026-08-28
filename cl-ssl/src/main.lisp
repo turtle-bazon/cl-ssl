@@ -843,6 +843,7 @@ When a resumption PSK was accepted (server) or offered-and-accepted
     ;; Debug: dump key derivation inputs (placeholder, actual values set after)
     (with-open-file (f "/tmp/key-derive-debug.txt" :direction :output
                        :if-exists :supersede)
+      (format f "client-random=~{~2,'0X~}~%" (coerce (cl-ssl.handshake::handshake-state-client-random hs-state) 'list))
       (format f "hash-type=~A~%" hash-type)
       (format f "shared-secret=~{~2,'0X~}~%" (coerce (cl-ssl.handshake::handshake-state-shared-secret hs-state) 'list))
       (format f "transcript-hash=~{~2,'0X~}~%" (coerce transcript 'list))
@@ -983,7 +984,14 @@ Skips compatibility ChangeCipherSpec records. Returns (values content-type plain
                       (cl-ssl.record::tls-record-payload record)
                       (tls13-suite-aead
                        (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
-                (unless ct (error "TLS 1.3 record decryption failed (bad auth tag) seq=~A suite=#x~4,'0X key=~{~2,'0X~} iv=~{~2,'0X~}"
+                (unless ct
+                  (with-open-file (f "/tmp/record-dump2.txt" :direction :output :if-exists :supersede)
+                    (format f "seq=~A suite=#x~4,'0X~%" seq-num (cl-ssl.handshake::handshake-state-cipher-suite hs-state))
+                    (format f "key=~{~2,'0X~}~%" (coerce key 'list))
+                    (format f "iv=~{~2,'0X~}~%" (coerce iv 'list))
+                    (format f "payload=~{~2,'0X~}~%" (coerce (cl-ssl.record::tls-record-payload record) 'list))
+                    (format f "outer-type=~A~%" outer-type))
+                  (error "TLS 1.3 record decryption failed (bad auth tag) seq=~A suite=#x~4,'0X key=~{~2,'0X~} iv=~{~2,'0X~}"
                                       seq-num
                                       (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
                                       (coerce key 'list) (coerce iv 'list)))
@@ -1530,6 +1538,7 @@ ClientHello has already been sent by the caller."
       ;; DEBUG: dump ECDH inputs
       (with-open-file (f "/tmp/ecdh-debug.txt" :direction :output
                          :if-exists :supersede)
+        (format f "client-random=~{~2,'0X~}~%" (coerce (cl-ssl.handshake::handshake-state-client-random hs-state) 'list))
         (format f "selected-group=0x~4,'0X~%" selected)
         (format f "curve=~A~%" curve)
         (format f "priv-entry-key-len=~A~%" (length (cdr priv-entry)))
