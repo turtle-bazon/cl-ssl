@@ -64,9 +64,10 @@ CTX should be an ssl-context object."
 ;;; ---------------------------------------------------------------------------
 
 (defun ssl-set-fd (conn fd)
-  "Associate an SSL connection with a file descriptor."
+  "Associate an SSL connection with a file descriptor.
+OpenSSL returns 1 on success, 0 on failure."
   (let ((result (ssl-set-fd-raw (ssl-connection-pointer conn) fd)))
-    (when (plusp result)
+    (when (zerop result)
       (error 'ssl-connection-error
              :error-message "Failed to set file descriptor"))))
 

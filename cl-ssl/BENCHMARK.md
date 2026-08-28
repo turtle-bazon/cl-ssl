@@ -173,3 +173,19 @@ Remaining known levers:
 2. Single-write send path: encrypting at a reserved header offset would
    remove the last per-record copy; needs CTR keystream at a non-zero
    buffer offset (our own region implementation).
+
+
+## Bulk throughput vs cl-ssl-ffi (CFFI to libssl)
+
+Same loopback TCP environment, full TLS 1.3 handshake, RSA-2048,
+keep-alive ping-pong, 2000 requests × 16 KB payload, AES-256-GCM-SHA384.
+
+| Server | Implementation | req/s | MB/s | Relative |
+|---|---|---|---|---|
+| cl-ssl (pure Lisp) | native SBCL + ironclad (with PCLMULQDQ) | ~1342 | 22.0 | 1.0x |
+| cl-ssl-ffi | CFFI to OpenSSL 3.0.20 libssl | ~5605 | 91.8 | **~4.2x faster** |
+
+cl-ssl-ffi wins by delegating the AES-GCM and ECDH primitives to libssl's
+assembly-optimized implementations. cl-ssl's bulk path still has 5-10x
+headroom via further ironclad / PCLMULQDQ tuning, but the FFI binding
+remains the right choice when libssl is available.

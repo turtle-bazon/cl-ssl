@@ -143,43 +143,46 @@ MODE is a combination of +VERIFY-NONE+, +VERIFY-PEER+, etc."
 
 (defun context-set-certificate-file (ctx file)
   "Load a certificate from FILE into CTX.
-FILE_TYPE is 1 for PEM format."
+FILE_TYPE is 1 for PEM format. OpenSSL returns 1 on success, 0 on failure."
   (let ((result (ssl-ctx-use-certificate-file
                  (ssl-context-pointer ctx) file 1)))
-    (when (plusp result)
+    (when (zerop result)
       (error 'ssl-context-error
              :error-message (format nil "Failed to load certificate from ~A" file)))))
 
 (defun context-set-private-key-file (ctx file)
   "Load a private key from FILE into CTX.
-FILE_TYPE is 1 for PEM format."
+FILE_TYPE is 1 for PEM format. OpenSSL returns 1 on success, 0 on failure."
   (let ((result (ssl-ctx-use-private-key-file
                  (ssl-context-pointer ctx) file 1)))
-    (when (plusp result)
+    (when (zerop result)
       (error 'ssl-context-error
              :error-message (format nil "Failed to load private key from ~A" file)))))
 
 (defun context-check-private-key (ctx)
-  "Verify that the private key matches the certificate."
+  "Verify that the private key matches the certificate.
+OpenSSL returns 1 on success, 0 on failure."
   (let ((result (ssl-ctx-check-private-key (ssl-context-pointer ctx))))
-    (when (plusp result)
+    (when (zerop result)
       (error 'ssl-context-error
              :error-message "Private key does not match certificate"))))
 
 (defun context-set-default-verify-paths (ctx)
-  "Set the default CA certificate verification paths."
+  "Set the default CA certificate verification paths.
+OpenSSL returns 1 on success, 0 on failure."
   (let ((result (ssl-ctx-set-default-verify-paths (ssl-context-pointer ctx))))
-    (when (plusp result)
+    (when (zerop result)
       (error 'ssl-context-error
              :error-message "Failed to set default verify paths"))))
 
 (defun context-load-verify-locations (ctx ca-file ca-path)
-  "Load CA certificates from CA-FILE and/or CA-PATH."
+  "Load CA certificates from CA-FILE and/or CA-PATH.
+OpenSSL returns 1 on success, 0 on failure."
   (let ((result (ssl-ctx-load-verify-locations
                  (ssl-context-pointer ctx)
                  (or ca-file (null-pointer))
                  (or ca-path (null-pointer)))))
-    (when (plusp result)
+    (when (zerop result)
       (error 'ssl-context-error
              :error-message (format nil "Failed to load verify locations: ~A ~A"
                                     ca-file ca-path)))))
