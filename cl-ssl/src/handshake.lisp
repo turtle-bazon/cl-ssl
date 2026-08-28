@@ -1095,94 +1095,110 @@ Returns (values entries-alist new-pos)."
                (incf pos proto-len)))
     (values (nreverse protocols) pos)))
 
+;; --- Extension parsers ---
+;; Each parser takes (payload pos ext-len result) and returns the new pos.
+;; All advance pos by ext-len unless they handle a sub-format.
+
+(defun %parse-ext-skip (payload pos ext-len result)
+  (declare (ignore payload result))
+  (+ pos ext-len))
+
+(defun %parse-status-request (payload pos ext-len result)
+  (declare (ignore pos ext-len))
+  (setf (getf result :status-request) t)
+  pos)
+
+(defun %parse-supported-versions (payload pos ext-len result)
+  (cond ((= ext-len 2)
+         (setf (getf result :supported-version) (%be16 payload pos))
+         (+ pos 2))
+        (t
+         (let* ((num-versions (ash (aref payload pos) -1))
+                (p (+ pos 1))
+                (versions nil))
+           (dotimes (i num-versions)
+             (push (logior (ash (aref payload p) 8) (aref payload (1+ p))) versions)
+             (incf p 2))
+           (setf (getf result :supported-versions) (nreverse versions))
+           p))))
+
+(defun %parse-key-share (payload pos ext-len result)
+  (if (= ext-len 2)
+      (progn
+        (setf (getf result :hrr-group)
+              (logior (ash (aref payload pos) 8) (aref payload (1+ pos))))
+        (+ pos 2))
+      (multiple-value-bind (entries new-pos)
+          (%parse-key-share-client-hello payload pos ext-len)
+        (setf (getf result :key-share) entries)
+        new-pos)))
+
+(defun %parse-sig-algs (payload pos ext-len result)
+  (declare (ignore ext-len))
+  (let* ((list-len (%be16 payload pos))
+         (p (+ pos 2))
+         (algos nil))
+    (dotimes (i (ash list-len -1))
+      (push (%be16 payload p) algos)
+      (incf p 2))
+    (setf (getf result :signature-algorithms) (nreverse algos))
+    p))
+
+(defun %parse-psk-modes (payload pos ext-len result)
+  (declare (ignore ext-len))
+  (let* ((modes-len (aref payload pos))
+         (p (+ pos 1))
+         (modes nil))
+    (dotimes (i modes-len)
+      (push (aref payload p) modes)
+      (incf p))
+    (setf (getf result :psk-modes) (nreverse modes))
+    p))
+
+(defun %parse-psk (payload pos ext-len result)
+  (if (= ext-len 2)
+      (progn
+        (setf (getf result :pre-shared-key-selected)
+              (logior (ash (aref payload pos) 8) (aref payload (1+ pos))))
+        (+ pos 2))
+      (progn
+        (setf (getf result :pre-shared-key)
+              (parse-pre-shared-key-client payload pos ext-len))
+        (+ pos ext-len))))
+
+(defun %parse-alpn (payload pos ext-len result)
+  (declare (ignore ext-len))
+  (let ((list-len (%be16 payload pos))
+        (p (+ pos 2)))
+    (multiple-value-bind (protocols new-pos)
+        (%parse-alpn-extension payload p list-len)
+      (setf (getf result :alpn) protocols)
+      new-pos)))
+
+(defvar *tls13-ext-parsers*
+  `((,+ext-status-request+ . ,#'%parse-status-request)
+    (,+ext-supported-versions+ . ,#'%parse-supported-versions)
+    (,+ext-key-share+ . ,#'%parse-key-share)
+    (,+ext-signature-algorithms+ . ,#'%parse-sig-algs)
+    (,+ext-psk-key-exchange-modes+ . ,#'%parse-psk-modes)
+    (,+ext-pre-shared-key+ . ,#'%parse-psk)
+    (,+ext-application-layer-protocol-negotiation+ . ,#'%parse-alpn)))
+
 (defun parse-tls13-extensions (payload pos &optional (end (length payload)))
   "Parse extensions from payload. Returns plist with :supported-versions, :key-share, :alpn, etc."
   (when (>= pos end) (return-from parse-tls13-extensions nil))
-  (let ((ext-total-len (%be16 payload pos)))
+  (let ((ext-total-len (%be16 payload pos))
+        (result nil))
     (incf pos 2)
-    (let ((ext-end (+ pos ext-total-len))
-          (result nil))
+    (let ((ext-end (+ pos ext-total-len)))
       (loop while (< pos ext-end)
             do (let ((ext-type (%be16 payload pos))
-                     (ext-len (logior (ash (aref payload (+ pos 2)) 8) (aref payload (+ pos 3)))))
+                     (ext-len (logior (ash (aref payload (+ pos 2)) 8)
+                                       (aref payload (+ pos 3)))))
                  (incf pos 4)
-                 (cond
-                   ;; status_request (RFC 8446 Section 4.4.2.1): in the
-                   ;; ClientHello it has empty extension_data; in EE the
-                   ;; server echoes it empty too; in a Certificate entry it
-                   ;; carries a CertificateStatus struct.
-                   ((= ext-type +ext-status-request+)
-                    (setf (getf result :status-request) t)
-                    (incf pos ext-len))
-                   ;; supported_versions: ServerHello carries a single 2-byte
-                   ;; version; ClientHello carries u8-length + version list
-                   ((= ext-type +ext-supported-versions+)
-                    (if (= ext-len 2)
-                        (progn
-                          (setf (getf result :supported-version)
-                                (%be16 payload pos))
-                          (incf pos 2))
-                        (let ((num-versions (ash (aref payload pos) -1)))
-                          (incf pos)
-                          (let ((versions nil))
-                            (dotimes (i num-versions)
-                              (let ((v (logior (ash (aref payload pos) 8)
-                                               (aref payload (1+ pos)))))
-                                (push v versions) (incf pos 2)))
-                            (setf (getf result :supported-versions)
-                                  (nreverse versions))))))
-                   ;; key_share: ServerHello carries one entry directly;
-                   ;; ClientHello wraps entries in a u16-length vector
-                   ((= ext-type +ext-key-share+)
-                    (if (= ext-len 2)
-                        (progn
-                          (setf (getf result :hrr-group)
-                                (logior (ash (aref payload pos) 8)
-                                        (aref payload (1+ pos))))
-                          (incf pos 2))
-                        (multiple-value-bind (entries new-pos)
-                            (%parse-key-share-client-hello payload pos ext-len)
-                          (setf (getf result :key-share) entries)
-                          (setf pos new-pos))))
-                    ;; signature_algorithms
-                   ((= ext-type +ext-signature-algorithms+)
-                    (let ((list-len (%be16 payload pos)))
-                      (incf pos 2)
-                      (let ((algos nil))
-                        (dotimes (i (ash list-len -1))
-                          (let ((a (%be16 payload pos)))
-                            (push a algos) (incf pos 2)))
-                        (setf (getf result :signature-algorithms) (nreverse algos)))))
-                   ;; psk_key_exchange_modes
-                   ((= ext-type +ext-psk-key-exchange-modes+)
-                    (let ((modes-len (aref payload pos))
-                          (modes nil))
-                      (incf pos)
-                      (dotimes (i modes-len)
-                        (push (aref payload pos) modes)
-                        (incf pos))
-                      (setf (getf result :psk-modes) (nreverse modes))))
-                   ;; pre_shared_key: ServerHello carries a 2-byte
-                   ;; selected_identity; ClientHello the full offer
-                   ((= ext-type +ext-pre-shared-key+)
-                    (if (= ext-len 2)
-                        (progn
-                          (setf (getf result :pre-shared-key-selected)
-                                (logior (ash (aref payload pos) 8)
-                                        (aref payload (1+ pos))))
-                          (incf pos 2))
-                        (setf (getf result :pre-shared-key)
-                              (parse-pre-shared-key-client payload pos ext-len))))
-                   ;; ALPN
-                   ((= ext-type +ext-application-layer-protocol-negotiation+)
-                    (let ((list-len (%be16 payload pos)))
-                      (incf pos 2)
-                      (multiple-value-bind (protocols new-pos)
-                          (%parse-alpn-extension payload pos list-len)
-                        (setf (getf result :alpn) protocols)
-                        (setf pos new-pos))))
-                   ;; session_ticket, psk_key_exchange_modes, etc: skip
-                   (t (incf pos ext-len)))))
+                 (let ((parser (or (cdr (assoc ext-type *tls13-ext-parsers*))
+                                  #'%parse-ext-skip)))
+                   (setf pos (funcall parser payload pos ext-len result)))))
       result)))
 
 (defun parse-tls13-key-share (payload group)
