@@ -1189,6 +1189,9 @@ the transcript and the key-share state from it."
                    (t :secp256r1))))))
     ;; 3. Send ServerHello in plaintext, update transcript
     ;; (pre_shared_key extension included iff we accepted a PSK binder)
+    (when (null (cl-ssl.handshake::handshake-state-server-random hs-state))
+      (setf (cl-ssl.handshake::handshake-state-server-random hs-state)
+            (cl-ssl.crypto:generate-random-bytes 32)))
     (when (cl-ssl.handshake::handshake-state-tls13-psk hs-state)
       (setf (cl-ssl.handshake::handshake-state-tls13-psk-accepted hs-state) t))
     (let ((sh-msg (cl-ssl.handshake::encode-server-hello hs-state)))

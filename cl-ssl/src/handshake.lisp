@@ -1096,22 +1096,26 @@ Returns (values entries-alist new-pos)."
     (values (nreverse protocols) pos)))
 
 ;; --- Extension parsers ---
-;; Each parser takes (payload pos ext-len result) and returns the new pos.
+;; Each parser takes (payload pos ext-len result) and returns (values new-pos new-result).
 ;; All advance pos by ext-len unless they handle a sub-format.
+;; NOTE: (setf (getf result :key) val) conses a new plist when the key is
+;; absent, so the parser must return the updated RESULT — the caller must
+;; capture it. Returning only POS loses the extension data (the regression in
+;; rev 118).
 
 (defun %parse-ext-skip (payload pos ext-len result)
-  (declare (ignore payload result))
-  (+ pos ext-len))
+  (declare (ignore payload))
+  (values (+ pos ext-len) result))
 
 (defun %parse-status-request (payload pos ext-len result)
-  (declare (ignore pos ext-len))
+  (declare (ignore payload))
   (setf (getf result :status-request) t)
-  pos)
+  (values (+ pos ext-len) result))
 
 (defun %parse-supported-versions (payload pos ext-len result)
   (cond ((= ext-len 2)
          (setf (getf result :supported-version) (%be16 payload pos))
-         (+ pos 2))
+         (values (+ pos 2) result))
         (t
          (let* ((num-versions (ash (aref payload pos) -1))
                 (p (+ pos 1))
@@ -1120,18 +1124,18 @@ Returns (values entries-alist new-pos)."
              (push (logior (ash (aref payload p) 8) (aref payload (1+ p))) versions)
              (incf p 2))
            (setf (getf result :supported-versions) (nreverse versions))
-           p))))
+           (values p result)))))
 
 (defun %parse-key-share (payload pos ext-len result)
   (if (= ext-len 2)
       (progn
         (setf (getf result :hrr-group)
               (logior (ash (aref payload pos) 8) (aref payload (1+ pos))))
-        (+ pos 2))
+        (values (+ pos 2) result))
       (multiple-value-bind (entries new-pos)
           (%parse-key-share-client-hello payload pos ext-len)
         (setf (getf result :key-share) entries)
-        new-pos)))
+        (values new-pos result))))
 
 (defun %parse-sig-algs (payload pos ext-len result)
   (declare (ignore ext-len))
@@ -1142,7 +1146,7 @@ Returns (values entries-alist new-pos)."
       (push (%be16 payload p) algos)
       (incf p 2))
     (setf (getf result :signature-algorithms) (nreverse algos))
-    p))
+    (values p result)))
 
 (defun %parse-psk-modes (payload pos ext-len result)
   (declare (ignore ext-len))
@@ -1153,18 +1157,18 @@ Returns (values entries-alist new-pos)."
       (push (aref payload p) modes)
       (incf p))
     (setf (getf result :psk-modes) (nreverse modes))
-    p))
+    (values p result)))
 
 (defun %parse-psk (payload pos ext-len result)
   (if (= ext-len 2)
       (progn
         (setf (getf result :pre-shared-key-selected)
               (logior (ash (aref payload pos) 8) (aref payload (1+ pos))))
-        (+ pos 2))
+        (values (+ pos 2) result))
       (progn
         (setf (getf result :pre-shared-key)
               (parse-pre-shared-key-client payload pos ext-len))
-        (+ pos ext-len))))
+        (values (+ pos ext-len) result))))
 
 (defun %parse-alpn (payload pos ext-len result)
   (declare (ignore ext-len))
@@ -1173,7 +1177,7 @@ Returns (values entries-alist new-pos)."
     (multiple-value-bind (protocols new-pos)
         (%parse-alpn-extension payload p list-len)
       (setf (getf result :alpn) protocols)
-      new-pos)))
+      (values new-pos result))))
 
 (defvar *tls13-ext-parsers*
   `((,+ext-status-request+ . ,#'%parse-status-request)
@@ -1198,7 +1202,10 @@ Returns (values entries-alist new-pos)."
                  (incf pos 4)
                  (let ((parser (or (cdr (assoc ext-type *tls13-ext-parsers*))
                                   #'%parse-ext-skip)))
-                   (setf pos (funcall parser payload pos ext-len result)))))
+                   (multiple-value-bind (new-pos new-result)
+                       (funcall parser payload pos ext-len result)
+                     (setf pos new-pos
+                           result new-result)))))
       result)))
 
 (defun parse-tls13-key-share (payload group)
