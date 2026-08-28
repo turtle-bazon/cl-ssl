@@ -825,16 +825,25 @@ LENGTH defaults to the hash output length when not supplied."
 
 (defun tls13-derive-secret (secret label handshake-messages &optional (hash-type :sha256))
   "TLS 1.3 Derive-Secret(secret, label, Transcript-Hash(Messages)).
-Derive-Secret = Expand-Label(Derive, Label, Transcript-Hash(Messages), L)"
+Expand-Label(secret, Label, Transcript-Hash(Messages), L).
+OpenSSL 3.0.20's tls13_generate_secret (ssl/tls13_enc.c) for handshake/master
+and prov_tls13_hkdf_expand (providers/implementations/kdfs/hkdf.c) for
+traffic both call tls13_hkdf_expand which already bakes the "derived"
+pre-extract step into the EXTRACT_ONLY path — so the caller does NOT add
+an extra Derive(secret). This matches draft-ietf-tls-tls13-vectors-06
+handshake_secret 5b4f… and wire SERVER_HANDSHAKE_TRAFFIC_SECRET e.g.
+A331…/6803… for 0x1301; rev 114's added Derive(secret) here double-derives
+and yields 3D04…/3196… which fails interop."
   (let ((transcript-hash (ecase hash-type
-                           (:sha256 (sha256 handshake-messages))
-                           (:sha384 (sha384 handshake-messages)))))
+                            (:sha256 (sha256 handshake-messages))
+                            (:sha384 (sha384 handshake-messages)))))
     (tls13-expand-secret secret label transcript-hash hash-type)))
 
 (defun tls13-derive-traffic-secret (secret label transcript-hash &optional (hash-type :sha256))
-  "TLS 1.3 Derive-Secret for traffic secrets.
-LABEL is e.g. \"c hs traffic\", \"s hs traffic\", \"c ap traffic\", \"s ap traffic\".
-TRANSCRIPT-HASH is the transcript hash at the point of derivation."
+  "TLS 1.3 traffic Derive-Secret: c/s hs traffic, c/s ap traffic.
+Expand-Label(secret, label, transcript-hash, L). See tls13-derive-secret
+for why no extra Derive(secret) step — it is already inside the input
+secret (handshake_secret/master_secret) per OpenSSL 3.0.20."
   (tls13-expand-secret secret label transcript-hash hash-type))
 
 (defun tls13-derive-traffic-key (secret &optional (hash-type :sha256) key-length)
