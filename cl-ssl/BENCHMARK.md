@@ -186,8 +186,8 @@ Pure-CL cl-ssl vs Python (CPython 3.11, both link to libssl 3.0.20):
 | HMAC-SHA256                | 9.17           | 4.54           | Python 2.0x |
 | Random 32B (system getrandom) | 0.42         | 1.55           | cl-ssl 3.7x |
 | ALPN encode (h2 + http/1.1)  | 16.7         | 0.84           | Python 20x  |
-| AES-128-GCM enc(64B)       | n/a (bundled)  | 21.4           | n/a |
-| AES-128-GCM enc(4KB)       | n/a (bundled)  | 19.7           | n/a |
+| AES-128-GCM enc(64B)       | 7.50           | 21.4           | Python 2.9x |
+| AES-128-GCM enc(4KB)       | 47.3           | 19.7           | cl-ssl 2.4x |
 
 ### Notes on the cl-ssl vs cl-ssl-ffi micro-benchmarks
 
