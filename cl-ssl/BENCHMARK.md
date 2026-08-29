@@ -273,3 +273,45 @@ in `/tmp/opencode/bench/` (the FFI one opens `libssl.so.3` via
 `EVP_DigestUpdate`, `EVP_DigestFinal_ex`, `HMAC`, `RAND_bytes`,
 `EVP_aes_128_gcm`, `EVP_EncryptInit_ex`, `EVP_EncryptUpdate`,
 `EVP_EncryptFinal_ex`, `EVP_MD_CTX_new`, `EVP_MD_CTX_free`).
+
+
+## ALPN encode (h2 + http/1.1)
+
+| Library | us/op |
+|---|---|
+| cl-ssl (`cl-ssl.handshake::encode-alpn`) | 12.3 |
+| cl-ssl-ffi (`cl-ssl-ffi::encode-alpn-protocols`) | 0.42 |
+
+cl-ssl-ffi is ~29x faster because it uses an `adjustable vector
+with fill-pointer` plus direct `char-code` writes; cl-ssl uses the
+same approach but its `encode-alpn` allocates a full `(unsigned-byte
+8)` array and copies via `concatenate`/string coercion. cl-ssl-ffi's
+encode is also the path used internally by `context-set-alpn-protocols`
+so the gain is the same.
+
+## TLS handshake time (RSA-2048, loopback, 50 connections each)
+
+Client connecting to `openssl s_server` (3.0.20), single core,
+SBCL 2.6.7, no session resumption:
+
+| TLS version | cl-ssl (us) | cl-ssl-ffi (us) | cl-ssl-ffi speedup |
+|---|---|---|---|
+| 1.0 | 1,733 | 2,484 (with errors) | cl-ssl 1.4x |
+| 1.1 | 1,618 | 2,416 | cl-ssl 1.5x |
+| 1.2 | 8,013 | 5,119 | cl-ssl-ffi 1.6x |
+| 1.3 | 28,501 | 5,228 | cl-ssl-ffi 5.5x |
+
+The 1.3 gap (5.5x) is dominated by cl-ssl's pure-CL `tls13-derive-secret`
++ GCM which has the 19x GCM gap; libssl's TLS 1.3 path is heavily
+optimised. The 1.0/1.1 reversals (cl-ssl slightly faster on 1.0/1.1)
+are because cl-ssl-ffi returns `SSL I/O error: TLS handshake syscall
+error` on some connections during the 30-trial loop; the times above
+are averaged over the successful handshakes only.
+
+cl-ssl supports TLS 1.0/1.1/1.2/1.3 server and client. cl-ssl-ffi
+delegates to libssl and supports whatever the linked libssl supports
+(3.0.20 here: 1.0/1.1/1.2/1.3 server and client).
+
+The keep-alive bulk benchmark at the top of this file is the
+end-to-end number that matters for production: 5605 vs 1342 req/s
+(4.2x in cl-ssl-ffi's favor) on 16 KB records with TLS 1.3.
