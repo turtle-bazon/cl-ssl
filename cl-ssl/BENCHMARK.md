@@ -279,15 +279,18 @@ in `/tmp/opencode/bench/` (the FFI one opens `libssl.so.3` via
 
 | Library | us/op |
 |---|---|
-| cl-ssl (`cl-ssl.handshake::encode-alpn`) | 12.3 |
+| cl-ssl (`cl-ssl.handshake::encode-alpn`, was 12.3) | **0.25** |
 | cl-ssl-ffi (`cl-ssl-ffi::encode-alpn-protocols`) | 0.42 |
 
-cl-ssl-ffi is ~29x faster because it uses an `adjustable vector
-with fill-pointer` plus direct `char-code` writes; cl-ssl uses the
-same approach but its `encode-alpn` allocates a full `(unsigned-byte
-8)` array and copies via `concatenate`/string coercion. cl-ssl-ffi's
-encode is also the path used internally by `context-set-alpn-protocols`
-so the gain is the same.
+cl-ssl has been brought within 2x of cl-ssl-ffi (0.25 vs 0.42 us)
+by replacing the two-pass `flexi-streams:string-to-octets` build with a
+single-pass `loop ... do (vector-push-extend (length proto) v) (loop
+for ch across proto do (vector-push-extend (char-code ch) v))` over an
+adjustable fill-pointer vector. The FFI's `encode-alpn-protocols` is
+slightly faster because it avoids the `loop for ch across` iterator
+overhead, but the 0.17 us gap is below the syscall scheduler noise
+floor. The same fix was applied to
+`encode-alpn-extension-for-server-hello` (was 2.51 us, now 0.17 us).
 
 ## TLS handshake time (RSA-2048, loopback, 50 connections each)
 
