@@ -410,7 +410,10 @@ as (values z0 z1 z2 z3)."
  AAD may be NIL. END and CT-START select the ciphertext byte range
  [CT-START, END) (used when CIPHERTEXT is a larger reused buffer). No large
  intermediate buffer is allocated; the accumulator is carried as four u32
- fixnum words."
+ fixnum words. Uses PCLMULQDQ hardware when available (calibration is
+ performed on first use; falls back to 16x256 byte table otherwise). The
+ PCLMULQDQ path is used only for blocks >= 16 bytes (single call) where
+ its per-step overhead pays off."
   (let ((aad (if (typep aad '(simple-array (unsigned-byte 8) (*)))
                  aad (if aad (coerce aad '(simple-array (unsigned-byte 8) (*))) #())))
         (ct (if (typep ciphertext '(simple-array (unsigned-byte 8) (*)))
@@ -418,7 +421,11 @@ as (values z0 z1 z2 z3)."
     (let* ((tab (ghash-init h))
            (ct-len (min (- end ct-start) (- (length ct) ct-start))))
       (multiple-value-bind (z0 z1 z2 z3)
-          (%ghash-words tab aad ct ct-start ct-len)
+          (if (and *pclmul-gcm-enabled*
+                   (%pclmul-available-p)
+                   (>= ct-len 16))
+              (%ghash-words-pclmul h aad ct ct-start ct-len)
+              (%ghash-words tab aad ct ct-start ct-len))
         (let ((out (make-array 16 :element-type '(unsigned-byte 8))))
           (declare (type (simple-array (unsigned-byte 8) (*)) out))
           (ghash-write-y out z0 z1 z2 z3)
