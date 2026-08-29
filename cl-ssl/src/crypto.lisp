@@ -896,6 +896,21 @@ RIGHTMOST 8 bytes of the 12-byte block)."
 
 (defvar *ghash-hw-key-cache* (%make-sync-cache :test #'equal))
 
+;;; Pre-allocated scratch buffers for the PCLMULQDQ GHASH path used by
+;;; ghash() and gcm-compute-tag. Mirrors the *tls13-scratch* pattern from
+;;; main.lisp. Each thread gets its own copy (SBCL special variables are
+;;; thread-local). Bound lazily on first call - the per-call cost is just
+;;; the symbol lookup plus the PCLMULQDQ hardware ops.
+(defvar *ghash-acc* nil
+  "16-byte scratch for the GHASH accumulator; lazy-allocated on first use.")
+(defvar *ghash-pad* nil
+  "16-byte scratch for the GHASH padding block.")
+(defvar *ghash-lo*  nil "16-byte scratch for the PCLMULQDQ low 128 bits.")
+(defvar *ghash-hi*  nil "16-byte scratch for the PCLMULQDQ high 128 bits.")
+(defvar *ghash-w*   nil "8-word scratch for the GHASH reduction (32-bit words).")
+(defvar *ghash-tmp* nil "16-byte scratch for the GHASH untransform step.")
+(defvar *ghash-lb*  nil "16-byte scratch for the GHASH length block.")
+
 (declaim (inline %ghash-revb))
 (defun %ghash-revb (b)
   "Reverse the 8 bits of B."
@@ -1120,22 +1135,35 @@ tail zero-padded through PAD.  LO/HI/W/TMP are caller-owned scratch."
 (defun %ghash-words-pclmul (h aad ct ct-start ct-len &optional
                             (aad-len (length aad)) (aad-start 0))
   "GHASH over AAD || CT || length-block using PCLMULQDQ hardware.
-Returns the accumulator as (values z0 z1 z2 z3), u32 big-endian words."
+Returns the accumulator as (values z0 z1 z2 z3), u32 big-endian words.
+Uses the special variables *ghash-acc*, *ghash-pad*, *ghash-lo*, *ghash-hi*,
+*ghash-w*, *ghash-tmp*, *ghash-lb* as scratch; these are bound lazily on
+first use to a single set of arrays reused across all calls from the
+same thread (the per-call allocation cost was what made the naive
+version slower than the 16x256 byte table for small inputs)."
   (declare (type (simple-array (unsigned-byte 8) (*)) aad ct)
            (type fixnum ct-start ct-len aad-len aad-start)
            (optimize (speed 3) (safety 0)))
   (when (< (length aad) (+ aad-start aad-len))
     (error "AAD slice out of bounds"))
-  (let* ((acc   (make-array 16 :element-type '(unsigned-byte 8)))
-         (pad   (make-array 16 :element-type '(unsigned-byte 8)))
-         (lo    (make-array 16 :element-type '(unsigned-byte 8)))
-         (hi    (make-array 16 :element-type '(unsigned-byte 8)))
-         (w     (make-array 8  :element-type '(unsigned-byte 32)))
-         (tmp   (make-array 16 :element-type '(unsigned-byte 8)))
-         (lb    (make-array 16 :element-type '(unsigned-byte 8)))
-         (hprep (%hw-hprep-for-key h)))
+  (let* ((hprep (%hw-hprep-for-key h))
+         (acc (or *ghash-acc*
+                  (setf *ghash-acc* (make-array 16 :element-type '(unsigned-byte 8)))))
+         (pad (or *ghash-pad*
+                  (setf *ghash-pad* (make-array 16 :element-type '(unsigned-byte 8)))))
+         (lo (or *ghash-lo*
+                 (setf *ghash-lo* (make-array 16 :element-type '(unsigned-byte 8)))))
+         (hi (or *ghash-hi*
+                 (setf *ghash-hi* (make-array 16 :element-type '(unsigned-byte 8)))))
+         (w (or *ghash-w*
+                (setf *ghash-w* (make-array 8 :element-type '(unsigned-byte 32)))))
+         (tmp (or *ghash-tmp*
+                  (setf *ghash-tmp* (make-array 16 :element-type '(unsigned-byte 8)))))
+         (lb (or *ghash-lb*
+                 (setf *ghash-lb* (make-array 16 :element-type '(unsigned-byte 8))))))
     (declare (type (simple-array (unsigned-byte 8) (16)) acc pad lo hi tmp lb)
              (type (simple-array (unsigned-byte 32) (*)) w))
+    (dotimes (i 16) (setf (aref acc i) 0))
     (%ghash-feed-bytes! acc aad aad-start aad-len hprep pad lo hi w tmp)
     (%ghash-feed-bytes! acc ct ct-start ct-len   hprep pad lo hi w tmp)
     (%ghash-length-block! lb aad-len ct-len)
