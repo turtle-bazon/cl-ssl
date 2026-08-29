@@ -1,4 +1,4 @@
-(in-package #:cl-ssl-tests)
+(in-package #:cl-ssl-lisp-tests)
 
 (def-suite asn1-suite
   :description "ASN.1 parser tests")

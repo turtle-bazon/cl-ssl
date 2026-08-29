@@ -1,4 +1,4 @@
-(in-package #:cl-ssl-tests)
+(in-package #:cl-ssl-lisp-tests)
 
 (def-suite x509-suite
   :description "X.509 certificate parsing tests")

@@ -1,4 +1,4 @@
-(in-package #:cl-ssl-tests)
+(in-package #:cl-ssl-lisp-tests)
 
 (defun make-test-runner ()
   (let ((passed 0) (failed 0))

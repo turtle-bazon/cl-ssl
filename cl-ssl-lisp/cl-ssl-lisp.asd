@@ -6,7 +6,7 @@
 #+(and sbcl x86-64)
 (pushnew :ironclad-assembly *features*)
 
-(defsystem #:cl-ssl
+(defsystem #:cl-ssl-lisp
   :description "Pure Common Lisp TLS 1.0-1.3 implementation (client and server)"
   :author "Azamat S. Kalimoulline"
   :license "MIT"

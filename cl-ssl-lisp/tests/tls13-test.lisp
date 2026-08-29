@@ -1,4 +1,4 @@
-(in-package #:cl-ssl-tests)
+(in-package #:cl-ssl-lisp-tests)
 
 ;;; TLS 1.3 tests (RFC 8446)
 
@@ -369,7 +369,7 @@
     (lambda ()
       (let* ((cert (cl-ssl.x509:parse-certificate
                     (cl-ssl.x509:pem-decode
-                     (cl-ssl-tests::slurp-file "/home/turtle/pesekey/cl-ssl/tests/certs/server-cert.pem")))))
+                     (cl-ssl-lisp-tests::slurp-file "/home/turtle/pesekey/cl-ssl-lisp/tests/certs/server-cert.pem")))))
         (or (null (cl-ssl.x509:key-usage-bits cert))
             (listp (cl-ssl.x509:key-usage-bits cert))))))
 
@@ -377,14 +377,14 @@
     (lambda ()
       (let* ((cert (cl-ssl.x509:parse-certificate
                     (cl-ssl.x509:pem-decode
-                     (cl-ssl-tests::slurp-file "/home/turtle/pesekey/cl-ssl/tests/certs/server-cert.pem")))))
+                     (cl-ssl-lisp-tests::slurp-file "/home/turtle/pesekey/cl-ssl-lisp/tests/certs/server-cert.pem")))))
         (= (cl-ssl.x509:rsa-public-key-size cert) 2048))))
 
   (funcall check "Public key type detection"
     (lambda ()
       (let* ((cert (cl-ssl.x509:parse-certificate
                     (cl-ssl.x509:pem-decode
-                     (cl-ssl-tests::slurp-file "/home/turtle/pesekey/cl-ssl/tests/certs/server-cert.pem"))))
+                     (cl-ssl-lisp-tests::slurp-file "/home/turtle/pesekey/cl-ssl-lisp/tests/certs/server-cert.pem"))))
              (pub-info (cl-ssl.x509:x509-certificate-public-key cert)))
         (eq (cl-ssl.x509:public-key-type pub-info) :rsa)))))
 

@@ -1,5 +1,5 @@
-(defsystem #:cl-ssl-tests
-  :description "Tests for cl-ssl"
+(defsystem #:cl-ssl-lisp-tests
+  :description "Tests for cl-ssl-lisp"
   :author "Azamat S. Kalimoulline"
   :license "MIT"
   :depends-on (#:cl-ssl #:fiveam #:ironclad)

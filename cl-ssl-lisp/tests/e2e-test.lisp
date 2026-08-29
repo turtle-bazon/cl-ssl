@@ -1,10 +1,10 @@
-(in-package #:cl-ssl-tests)
+(in-package #:cl-ssl-lisp-tests)
 
 ;;; End-to-end TLS tests over in-memory duplex stream pairs.
 ;;; No sockets: cl-ssl operates on binary streams, and these tests
 ;;; feed it two cross-connected in-memory streams.
 
-(defparameter *cert-dir* #p"/home/turtle/pesekey/cl-ssl/tests/certs/")
+(defparameter *cert-dir* #p"/home/turtle/pesekey/cl-ssl-lisp/tests/certs/")
 
 (defun cert-file (name)
   (merge-pathnames name *cert-dir*))

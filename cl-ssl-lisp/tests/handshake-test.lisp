@@ -1,4 +1,4 @@
-(in-package #:cl-ssl-tests)
+(in-package #:cl-ssl-lisp-tests)
 
 (def-suite handshake-suite
   :description "TLS handshake tests")
