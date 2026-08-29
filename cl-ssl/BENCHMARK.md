@@ -236,3 +236,40 @@ The cl-ssl path for AES-GCM is its own pure-CL implementation
 (`cl-ssl/src/crypto.lisp` `aes-128-gcm-encrypt-in-place` and GHASH
 `16x256` precomputed table) which is ~14x slower than the libssl
 assembly on small records and ~4-8x slower on large records.
+
+
+## Primitives: cl-ssl vs cl-ssl-ffi (CFFI to libssl 3.0.20)
+
+Direct call into the same libssl 3.0.20 (cl-ssl via ironclad wrapper,
+cl-ssl-ffi via cffi to EVP/HMAC/RAND). SBCL 2.6.7, single core,
+AES-NI enabled:
+
+| Operation                | cl-ssl (us/op) | cl-ssl-ffi (us/op) | Winner   |
+|--------------------------|----------------|--------------------|----------|
+| SHA256(64B)              | 2.30           | 1.22               | FFI 1.9x |
+| SHA256(4KB)              | 39.4           | 12.8               | FFI 3.1x |
+| HMAC-SHA256              | 5.31           | 4.55               | FFI 1.2x |
+| Random 32B               | 0.28           | 2.58               | cl-ssl 9.4x |
+| AES-128-GCM enc(64B)     | 4.74           | 2.07               | FFI 2.3x |
+| AES-128-GCM enc(4KB)     | 44.4           | 2.29               | FFI 19.4x |
+
+`cl-ssl-ffi` wins for SHA256, HMAC and especially AES-GCM because
+libssl's underlying code is fully hand-tuned with AES-NI + PCLMULQDQ +
+VAES assembly, while `cl-ssl`'s pure-CL GCM runs a 16x256 GHASH table
+plus a portable AES loop (ironclad's x86-64 AES-NI backend kicks in
+for CTR but the GCM framing is still in Lisp). For `Random 32B`,
+cl-ssl's `ironclad:random-data` beats `cl-ssl-ffi`'s `RAND_bytes` 9x
+because the former falls back to /dev/urandom's fast vDSO path while
+RAND_bytes always makes a `getrandom` syscall.
+
+The bulk throughput (cl-ssl-ffi 5605 vs cl-ssl 1342 req/s on
+keep-alive 16 KB records) is dominated by AES-GCM, so the FFI's ~19x
+edge on 4KB GCM encrypt translates into the ~4.2x lead on the
+end-to-end benchmark.
+
+Scripts: `bench-clssl-prims.lisp` and `bench-ffi-prims.lisp`
+in `/tmp/opencode/bench/` (the FFI one opens `libssl.so.3` via
+`cffi:load-foreign-library` and binds `EVP_sha256`, `EVP_DigestInit_ex`,
+`EVP_DigestUpdate`, `EVP_DigestFinal_ex`, `HMAC`, `RAND_bytes`,
+`EVP_aes_128_gcm`, `EVP_EncryptInit_ex`, `EVP_EncryptUpdate`,
+`EVP_EncryptFinal_ex`, `EVP_MD_CTX_new`, `EVP_MD_CTX_free`).
