@@ -61,16 +61,38 @@
 (defun %ensure-ffi-ctx (ctx &key (method :client))
   (unless (tls-context-ffi-ctx ctx)
     (let* ((verify (%ffi-verify-mode (tls-context-verify-mode ctx)))
+           (ca-file (or (tls-context-ca-file ctx)
+                        (when (and (tls-context-ca-certificates ctx)
+                                   (stringp (tls-context-ca-certificates ctx)))
+                          (namestring (tls-context-ca-certificates ctx)))))
+           (ca-path (tls-context-ca-path ctx))
            (ffi-ctx (cl-ssl-ffi:make-ssl-context
                      :method method
                      :verify-mode verify
                      :alpn-protocols (tls-context-alpn-protocols ctx)
-                     :ca-file (or (tls-context-ca-file ctx)
-                                  (when (and (tls-context-ca-certificates ctx)
-                                             (stringp (tls-context-ca-certificates ctx)))
-                                    (namestring (tls-context-ca-certificates ctx))))
-                     :ca-path (tls-context-ca-path ctx))))
+                     :ca-file ca-file
+                     :ca-path ca-path)))
       (setf (tls-context-ffi-ctx ctx) ffi-ctx)
+      ;; Apply stored cert/key if they were set before ffi-ctx creation
+      (when (tls-context-certificate ctx)
+        (ignore-errors
+          (cl-ssl-ffi:context-set-certificate-file ffi-ctx (namestring (tls-context-certificate ctx)))))
+      (when (tls-context-private-key ctx)
+        (ignore-errors
+          (cl-ssl-ffi:context-set-private-key-file ffi-ctx (namestring (tls-context-private-key ctx)))))
+      ;; Apply protocol bounds
+      (when (tls-context-protocols ctx)
+        (multiple-value-bind (min max) (protocols->min-max-version (tls-context-protocols ctx))
+          (ignore-errors (cl-ssl-ffi:context-set-min-version ffi-ctx min))
+          (ignore-errors (cl-ssl-ffi:context-set-max-version ffi-ctx max))))
+      ;; Apply cipher suites (best effort; ffi may not expose setter for TLS1.3 ciphersuites)
+      (when (tls-context-cipher-suites ctx)
+        (let ((str (cipher-suites->openssl-string (tls-context-cipher-suites ctx))))
+          (when str
+            ;; Try generic cipher list setter if available; ignore errors
+            (ignore-errors
+              (let ((fn (find-symbol "SSL_CTX_SET_CIPHER_LIST" :cl-ssl-ffi)))
+                (when fn (funcall fn (cl-ssl-ffi:ssl-context-pointer ffi-ctx) str)))))))
       ffi-ctx))
   (tls-context-ffi-ctx ctx))
 
@@ -137,10 +159,14 @@
           (let ((rbio (cl-ssl-ffi:bio-new stream (function cl-ssl-ffi::lisp-bio-read) (function cl-ssl-ffi::lisp-bio-write)))
                 (wbio (cl-ssl-ffi:bio-new stream (function cl-ssl-ffi::lisp-bio-read) (function cl-ssl-ffi::lisp-bio-write))))
             (cl-ssl-ffi::ssl-set-bio conn rbio wbio))))
-    (when (tls-context-hostname ctx) nil)
-    (ecase role
-      (:client (cl-ssl-ffi:ssl-connect conn))
-      (:server (cl-ssl-ffi:ssl-accept conn)))
+    (handler-case
+        (ecase role
+          (:client (cl-ssl-ffi:ssl-connect conn))
+          (:server (cl-ssl-ffi:ssl-accept conn)))
+      (cl-ssl-ffi:ssl-error (e)
+        (error 'tls-handshake-error :message (format nil "~A" e)))
+      (error (e)
+        (error 'tls-handshake-error :message (format nil "~A" e))))
     (setf (tls-context-negotiated-alpn ctx) (cl-ssl-ffi:ssl-get-alpn-selected conn))
     (setf (tls-context-negotiated-version ctx)
           (let ((v (cl-ssl-ffi:ssl-get-version conn)))
@@ -149,7 +175,9 @@
                   ((search "1.1" v) :tls-1.1)
                   ((search "1.0" v) :tls-1.0)
                   (t v))))
-    (setf (tls-context-negotiated-cipher ctx) (cl-ssl-ffi:ssl-get-cipher conn))
+    (let ((cipher-str (cl-ssl-ffi:ssl-get-cipher conn)))
+      (setf (tls-context-negotiated-cipher ctx)
+            (or (cipher-suite-id cipher-str) cipher-str)))
     ctx))
 
 (defun tls-close (ctx)
@@ -170,28 +198,36 @@
   (or (tls-context-negotiated-version ctx) :tls-1.2))
 
 (defun tls-negotiated-cipher-suite (ctx)
-  (or (tls-context-negotiated-cipher ctx) 0))
+  (let ((v (tls-context-negotiated-cipher ctx)))
+    (cond ((integerp v) v)
+          ((stringp v) (or (cipher-suite-id v) 0))
+          (t 0))))
 
 (defun tls-send-application-data (ctx data &key (start 0) (end (length data)))
   (let ((conn (tls-context-ffi-conn ctx)))
-    (unless conn (error "TLS not handshaked"))
+    (unless conn (error 'tls-io-error :message "TLS not handshaked"))
     (let ((len (- end start)))
       (cffi:with-foreign-object (buf :unsigned-char len)
         (dotimes (i len)
           (setf (cffi:mem-aref buf :unsigned-char i) (aref data (+ start i))))
-        (cl-ssl-ffi:ssl-write conn buf len)))))
+        (handler-case (cl-ssl-ffi:ssl-write conn buf len)
+          (cl-ssl-ffi:ssl-error (e) (error 'tls-io-error :message (format nil "~A" e)))
+          (error (e) (error 'tls-io-error :message (format nil "~A" e))))))))
 
 (defun tls-receive-application-data (ctx &optional (max-size 16384))
   (let ((conn (tls-context-ffi-conn ctx)))
     (unless conn (return-from tls-receive-application-data nil))
     (cffi:with-foreign-object (buf :unsigned-char max-size)
-      (let ((n (ignore-errors (cl-ssl-ffi:ssl-read conn buf max-size))))
-        (cond
-          ((and n (plusp n))
-           (let ((out (make-array n :element-type (quote (unsigned-byte 8)))))
-             (dotimes (i n) (setf (aref out i) (cffi:mem-aref buf :unsigned-char i)))
-             out))
-          (t nil))))))
+      (handler-case
+          (let ((n (cl-ssl-ffi:ssl-read conn buf max-size)))
+            (cond
+              ((and n (plusp n))
+               (let ((out (make-array n :element-type (quote (unsigned-byte 8)))))
+                 (dotimes (i n) (setf (aref out i) (cffi:mem-aref buf :unsigned-char i)))
+                 out))
+              (t nil)))
+        (cl-ssl-ffi:ssl-error (e) (error 'tls-io-error :message (format nil "~A" e)))
+        (error (e) nil)))))
 
 (defun tls-encrypt (ctx data &key (start 0) (end (length data)))
   (tls-send-application-data ctx data :start start :end end))

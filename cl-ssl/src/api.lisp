@@ -65,20 +65,100 @@
 ;;;  - Direct slot access via cl-ssl::tls-context-* is deprecated; use the
 ;;;    exported accessors (setf-able) instead.
 
+;; -- Backend variable (feature-conditional value)
+#+ssl-backend-ffi
+(defvar *ssl-backend* :ffi
+  "Current TLS backend. :ffi when feature :ssl-backend-ffi is set.")
+#-ssl-backend-ffi
+(defvar *ssl-backend* :lisp
+  "Current TLS backend. :lisp when feature :ssl-backend-ffi is absent.")
+
+(defmacro with-ssl-backend ((backend) &body body)
+  "Temporarily bind *SSL-BACKEND* for tests. BACKEND is :lisp or :ffi."
+  `(let ((*ssl-backend* ,backend)) ,@body))
+
+;; -- Unified error conditions
+(define-condition tls-error (error)
+  ((message :initarg :message :reader tls-error-message :initform nil))
+  (:report (lambda (c s) (format s "TLS error: ~A" (tls-error-message c)))))
+
+(define-condition tls-handshake-error (tls-error) ())
+(define-condition tls-io-error (tls-error) ())
+(define-condition tls-certificate-error (tls-error) ())
+
+;; -- Cipher suite table (integer ID <-> OpenSSL name)
+;; Integer IDs are the IANA code points used by cl-ssl-lisp.
+(defparameter *cipher-suite-table*
+  '((#x002F "AES128-SHA" "TLS_RSA_WITH_AES_128_CBC_SHA")
+    (#x0035 "AES256-SHA" "TLS_RSA_WITH_AES_256_CBC_SHA")
+    (#x003C "AES128-SHA256" "TLS_RSA_WITH_AES_128_CBC_SHA256")
+    (#x009C "AES128-GCM-SHA256" "TLS_RSA_WITH_AES_128_GCM_SHA256")
+    (#x009D "AES256-GCM-SHA384" "TLS_RSA_WITH_AES_256_GCM_SHA384")
+    (#xC013 "ECDHE-RSA-AES128-SHA" "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA")
+    (#xC014 "ECDHE-RSA-AES256-SHA" "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA")
+    (#xC027 "ECDHE-RSA-AES128-SHA256" "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256")
+    (#xC028 "ECDHE-RSA-AES256-SHA384" "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384")
+    (#xC02F "ECDHE-RSA-AES128-GCM-SHA256" "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256")
+    (#xC030 "ECDHE-RSA-AES256-GCM-SHA384" "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384")
+    (#xC02B "ECDHE-ECDSA-AES128-GCM-SHA256" "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256")
+    (#xC02C "ECDHE-ECDSA-AES256-GCM-SHA384" "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384")
+    (#x1301 "TLS_AES_128_GCM_SHA256")
+    (#x1302 "TLS_AES_256_GCM_SHA384")
+    (#x1303 "TLS_CHACHA20_POLY1305_SHA256")
+    (#x1304 "TLS_AES_128_CCM_SHA256")
+    (#x1305 "TLS_AES_128_CCM_8_SHA256"))
+  "Mapping from integer suite ID to list of OpenSSL name variants.")
+
+(defun cipher-suite-name (id)
+  "Return primary OpenSSL name for integer suite ID, or NIL."
+  (second (assoc id *cipher-suite-table*)))
+
+(defun cipher-suite-id (name)
+  "Return integer ID for OpenSSL cipher name, or NIL."
+  (loop for (id . names) in *cipher-suite-table*
+        when (member name names :test #'string-equal)
+          return id))
+
+(defun cipher-suites->openssl-string (ids)
+  "Convert list of integer suite IDs to OpenSSL cipher string (colon-separated)."
+  (when ids
+    (format nil "~{~A~^:~}" (mapcar (lambda (id) (or (cipher-suite-name id) (format nil "~X" id))) ids))))
+
+;; -- Protocol helpers
+(defun protocols->min-max-version (protocols)
+  "Convert list of keywords (:tls-1.0 ...) to (values min-version max-version) as in ffi constants."
+  (let ((versions (mapcar (lambda (p)
+                            (case p
+                              (:tls-1.0 #x0301) (:tls-1.1 #x0302)
+                              (:tls-1.2 #x0303) (:tls-1.3 #x0304)
+                              (:ssl-3.0 #x0300) (t #x0303)))
+                          protocols)))
+    (values (reduce #'min versions) (reduce #'max versions))))
+
+(defun versions->protocols (min max)
+  "Convert min/max version integers to list of keyword protocols."
+  (loop for (kw ver) in '((:tls-1.0 #x0301) (:tls-1.1 #x0302) (:tls-1.2 #x0303) (:tls-1.3 #x0304))
+        when (and (>= ver min) (<= ver max))
+          collect kw))
+
+;; -- Ensure unified constants are present for ffi (when handshake not loaded)
 #+ssl-backend-ffi
 (progn
-  (defvar *ssl-backend* :ffi
-    "Current TLS backend. :ffi when feature :ssl-backend-ffi is set.")
-  (defmacro with-ssl-backend ((backend) &body body)
-    "Temporarily bind *SSL-BACKEND*. BACKEND must be :ffi (only :ffi is valid when compiled with :ssl-backend-ffi)."
-    `(let ((*ssl-backend* ,backend))
-       ,@body)))
+  (unless (boundp '+tls-version-1-0+) (defconstant +tls-version-1-0+ #x0301))
+  (unless (boundp '+tls-version-1-1+) (defconstant +tls-version-1-1+ #x0302))
+  (unless (boundp '+tls-version-1-2+) (defconstant +tls-version-1-2+ #x0303))
+  (unless (boundp '+tls-version-1-3+) (defconstant +tls-version-1-3+ #x0304))
+  (unless (boundp '+tls-rsa-with-aes-128-cbc-sha+) (defconstant +tls-rsa-with-aes-128-cbc-sha+ #x002F))
+  (unless (boundp '+tls-rsa-with-aes-256-cbc-sha+) (defconstant +tls-rsa-with-aes-256-cbc-sha+ #x0035))
+  (unless (boundp '+tls-ecdhe-rsa-with-aes-128-gcm-sha256+) (defconstant +tls-ecdhe-rsa-with-aes-128-gcm-sha256+ #xC02F))
+  (unless (boundp '+tls-ecdhe-rsa-with-aes-256-gcm-sha384+) (defconstant +tls-ecdhe-rsa-with-aes-256-gcm-sha384+ #xC030))
+  (unless (boundp '+tls13-aes-128-gcm-sha256+) (defconstant +tls13-aes-128-gcm-sha256+ #x1301))
+  (unless (boundp '+tls13-aes-256-gcm-sha384+) (defconstant +tls13-aes-256-gcm-sha384+ #x1302))
+  (unless (boundp '+tls13-chacha20-poly1305-sha256+) (defconstant +tls13-chacha20-poly1305-sha256+ #x1303)))
 
-#-ssl-backend-ffi
-(progn
-  (defvar *ssl-backend* :lisp
-    "Current TLS backend. :lisp when feature :ssl-backend-ffi is absent.")
-  (defmacro with-ssl-backend ((backend) &body body)
-    "Temporarily bind *SSL-BACKEND*. BACKEND must be :lisp (only :lisp is valid when compiled without :ssl-backend-ffi)."
-    `(let ((*ssl-backend* ,backend))
-       ,@body)))
+;; Export new symbols for lisp backend (cl-ssl-lisp's package already exists)
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(tls-error tls-error-message tls-handshake-error tls-io-error tls-certificate-error
+            cipher-suite-name cipher-suite-id cipher-suites->openssl-string
+            protocols->min-max-version versions->protocols)
+          :cl-ssl))

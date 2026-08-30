@@ -1,38 +1,66 @@
 (in-package #:cl-ssl)
 
 ;;; backend-lisp.lisp -- Pure-CL backend (cl-ssl-lisp) for unified cl-ssl
-;;; This file is only compiled when feature :ssl-backend-ffi is absent.
-;;; It augments the existing CL-SSL package (defined by cl-ssl-lisp) with
-;;; backend introspection and FFI-compat aliases so code written against
-;;; the unified API works unchanged.
+;;; Only compiled when :ssl-backend-ffi is absent. Wraps cl-ssl-lisp's
+;;; make-tls-context to accept the unified superset of keys (ca-file,
+;;; ca-path, method, etc.) and translates them.
 
-;; *ssl-backend* and with-ssl-backend already defined in api.lisp.
+;; Ensure handshake constants are external in CL-SSL (original package
+;; imports them as internal; re-export for unified API)
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (dolist (name '("+TLS-VERSION-1-0+" "+TLS-VERSION-1-1+" "+TLS-VERSION-1-2+" "+TLS-VERSION-1-3+"
+                  "+TLS-RSA-WITH-AES-128-CBC-SHA+" "+TLS-RSA-WITH-AES-256-CBC-SHA+"
+                  "+TLS-RSA-WITH-AES-128-CBC-SHA256+" "+TLS-RSA-WITH-AES-128-GCM-SHA256+" "+TLS-RSA-WITH-AES-256-GCM-SHA384+"
+                  "+TLS-ECDHE-RSA-WITH-AES-128-CBC-SHA+" "+TLS-ECDHE-RSA-WITH-AES-256-CBC-SHA+"
+                  "+TLS-ECDHE-RSA-WITH-AES-128-CBC-SHA256+" "+TLS-ECDHE-RSA-WITH-AES-256-CBC-SHA384+"
+                  "+TLS-ECDHE-RSA-WITH-AES-128-GCM-SHA256+" "+TLS-ECDHE-RSA-WITH-AES-256-GCM-SHA384+"
+                  "+TLS-ECDHE-ECDSA-WITH-AES-128-GCM-SHA256+" "+TLS-ECDHE-ECDSA-WITH-AES-256-GCM-SHA384+"
+                  "+TLS-ECDHE-ECDSA-WITH-AES-128-CBC-SHA+" "+TLS-ECDHE-ECDSA-WITH-AES-256-CBC-SHA+"
+                  "+TLS13-AES-128-GCM-SHA256+" "+TLS13-AES-256-GCM-SHA384+" "+TLS13-CHACHA20-POLY1305-SHA256+"
+                  "+TLS13-AES-128-CCM-SHA256+" "+TLS13-AES-128-CCM-8-SHA256+"))
+    (let ((sym (find-symbol name :cl-ssl)))
+      (when sym (export sym :cl-ssl)))))
 
-;; Ensure unified aliases exist for FFI compat names that some callers
-;; might use. The pure-CL backend does not have cl-ssl-ffi symbols, but
-;; we provide thin wrappers that signal a meaningful error if called.
+;; Save original lisp make-tls-context before wrapping
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (unless (fboundp 'cl-ssl::%orig-make-tls-context)
+    (setf (symbol-function 'cl-ssl::%orig-make-tls-context)
+          (symbol-function 'cl-ssl:make-tls-context))))
 
-(defun tls-context-load-ca-certificates (ctx path)
-  "Unified alias for cl-ssl:tls-context-load-ca-certificates (pure CL)."
-  (cl-ssl::tls-context-load-ca-certificates ctx path))
+(defun make-tls-context (&key certificate private-key
+                              (protocols '(:tls-1.2 :tls-1.3))
+                              cipher-suites alpn-protocols hostname
+                              verify-mode ca-certificates ca-file ca-path
+                              session-cache method)
+  "Unified make-tls-context for lisp backend. Accepts superset of keys
+from both backends; extra keys (ca-file, ca-path, method) are mapped."
+  (declare (ignore method))
+  (let ((ctx (cl-ssl::%orig-make-tls-context
+              :certificate certificate :private-key private-key
+              :protocols protocols :cipher-suites cipher-suites
+              :alpn-protocols alpn-protocols :hostname hostname
+              :verify-mode verify-mode :ca-certificates ca-certificates
+              :session-cache session-cache)))
+    ;; FFI compat: ca-file / ca-path as additional CA locations
+    (when ca-file
+      (when (probe-file ca-file)
+        (cl-ssl:tls-context-load-ca-certificates ctx ca-file)))
+    (when ca-path
+      (when (probe-file ca-path)
+        (cl-ssl:tls-context-load-ca-certificates ctx ca-path)))
+    ctx))
 
-;; The following functions are already defined by cl-ssl-lisp with the
-;; unified names, so no wrappers are needed:
-;;  make-tls-context, make-default-context,
-;;  tls-context-load-certificate, tls-context-load-private-key,
-;;  tls-context-set-verify-mode, tls-context-set-hostname,
-;;  tls-context-set-alpn, tls-handshake, tls-close, tls-get-alpn,
-;;  tls-negotiated-version, tls-negotiated-cipher-suite,
-;;  tls-send-application-data, tls-receive-application-data,
-;;  tls-encrypt, tls-decrypt, make-tls-stream, with-tls-stream,
-;; and the tls-context struct accessors.
+;; ca-certificates loader already exists; ensure ca-file/ca-path aliases exist
+(defun tls-context-load-ca-certificates-ffi-compat (ctx path)
+  (cl-ssl:tls-context-load-ca-certificates ctx path))
 
-;; Provide a unified predicate alias (cl-ssl-lisp defines tls-context as defstruct,
-;; so its predicate is tls-context-p).
-#+nil (defun tls-context-p (obj) (typep obj 'tls-context))
+;; For lisp backend, tls-context is the original defstruct; no extra fields needed.
+;; Provide wrappers for unified handshake error translation (pass through)
+;; All other functions (tls-handshake, tls-send/receive, etc.) are already
+;; defined by cl-ssl-lisp and satisfy the unified API.
 
-;; Export the backend symbol for introspection (already exported via packages.lisp
-;; when ffi is not selected, but ensure it is).
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '*ssl-backend* :cl-ssl)
-  (export 'with-ssl-backend :cl-ssl))
+  (export 'with-ssl-backend :cl-ssl)
+  (export 'tls-error :cl-ssl)
+  (export 'tls-handshake-error :cl-ssl))

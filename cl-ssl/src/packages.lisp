@@ -8,6 +8,13 @@
   (:use #:cl)
   (:export #:*ssl-backend*
            #:with-ssl-backend
+           #:ssl-backend
+           ;; conditions
+           #:tls-error
+           #:tls-error-message
+           #:tls-handshake-error
+           #:tls-io-error
+           #:tls-certificate-error
            ;; context
            #:make-tls-context
            #:make-default-context
@@ -73,7 +80,11 @@
            #:+tls13-aes-128-ccm-8-sha256+
            ;; x509 helpers (re-exported for convenience)
            #:ca-store
-           #:make-ca-store))
+           #:make-ca-store
+           ;; cipher/protocol helpers
+           #:cipher-suite-name
+           #:cipher-suite-id
+           #:protocols->versions))
 
 #-ssl-backend-ffi
 (progn

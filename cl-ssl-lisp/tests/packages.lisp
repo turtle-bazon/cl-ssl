@@ -1,3 +1,3 @@
 (defpackage #:cl-ssl-lisp-tests
-  (:use #:cl)
+  (:use #:cl #:fiveam)
   (:export #:run-tests))
