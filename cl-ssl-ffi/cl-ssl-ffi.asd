@@ -6,7 +6,7 @@
 (asdf:defsystem :cl-ssl-ffi
   :description "Modern Common Lisp FFI bindings to libssl/libcrypto."
   :version "0.0.1.0"
-  :license "Apache-2.0"
+  :license "GPL-3.0"
   :author "cl-ssl-ffi contributors"
   :depends-on (:cffi
                :trivial-gray-streams)
@@ -25,7 +25,7 @@
 (asdf:defsystem :cl-ssl-ffi/test
   :description "Tests for cl-ssl-ffi."
   :version "0.0.1.0"
-  :license "Apache-2.0"
+  :license "GPL-3.0"
   :depends-on (:cl-ssl-ffi :fiveam)
   :serial t
   :components ((:module "tests"

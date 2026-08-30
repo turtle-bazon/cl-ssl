@@ -9,7 +9,8 @@
 (defsystem #:cl-ssl-lisp
   :description "Pure Common Lisp TLS 1.0-1.3 implementation (client and server)"
   :author "Azamat S. Kalimoulline"
-  :license "MIT"
+  :version "0.0.1.0"
+  :license "GPL-3.0"
   :depends-on (#:ironclad #:flexi-streams #:bordeaux-threads #:cl-base64
                #:trivial-gray-streams)
   :serial t

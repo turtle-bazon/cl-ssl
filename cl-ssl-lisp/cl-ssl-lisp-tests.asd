@@ -1,7 +1,8 @@
 (defsystem #:cl-ssl-lisp-tests
   :description "Tests for cl-ssl-lisp"
   :author "Azamat S. Kalimoulline"
-  :license "MIT"
+  :version "0.0.1.0"
+  :license "GPL-3.0"
   :depends-on (#:cl-ssl #:fiveam #:ironclad)
   :serial t
   :components ((:module "tests"
