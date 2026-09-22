@@ -901,6 +901,12 @@ RIGHTMOST 8 bytes of the 12-byte block)."
 ;;; main.lisp. Each thread gets its own copy (SBCL special variables are
 ;;; thread-local). Bound lazily on first call - the per-call cost is just
 ;;; the symbol lookup plus the PCLMULQDQ hardware ops.
+;;; NOTE: the "thread-local" claim above is FALSE for plain defvar globals
+;;; (SBCL shares the global value across threads), and sharing these
+;;; mutable scratch arrays corrupted concurrent GHASH computations
+;;; (intermittent GCM auth failures under multithreaded use).
+;;; %ghash-words-pclmul now allocates fresh per-call scratch instead;
+;;; these variables are retained only to avoid breaking external references.
 (defvar *ghash-acc* nil
   "16-byte scratch for the GHASH accumulator; lazy-allocated on first use.")
 (defvar *ghash-pad* nil
@@ -1266,31 +1272,21 @@ tail zero-padded through PAD.  LO/HI/W/TMP are caller-owned scratch."
                             (aad-len (length aad)) (aad-start 0))
   "GHASH over AAD || CT || length-block using PCLMULQDQ hardware.
 Returns the accumulator as (values z0 z1 z2 z3), u32 big-endian words.
-Uses the special variables *ghash-acc*, *ghash-pad*, *ghash-lo*, *ghash-hi*,
-*ghash-w*, *ghash-tmp*, *ghash-lb* as scratch; these are bound lazily on
-first use to a single set of arrays reused across all calls from the
-same thread (the per-call allocation cost was what made the naive
-version slower than the 16x256 byte table for small inputs)."
+Uses fresh per-call scratch arrays: the old lazy-global cache shared one
+set of arrays across all threads, corrupting concurrent GHASH computations."
   (declare (type (simple-array (unsigned-byte 8) (*)) aad ct)
            (type fixnum ct-start ct-len aad-len aad-start)
            (optimize (speed 3) (safety 0)))
   (when (< (length aad) (+ aad-start aad-len))
     (error "AAD slice out of bounds"))
   (let* ((hprep (%hw-hprep-for-key h))
-         (acc (or *ghash-acc*
-                  (setf *ghash-acc* (make-array 16 :element-type '(unsigned-byte 8)))))
-         (pad (or *ghash-pad*
-                  (setf *ghash-pad* (make-array 16 :element-type '(unsigned-byte 8)))))
-         (lo (or *ghash-lo*
-                 (setf *ghash-lo* (make-array 16 :element-type '(unsigned-byte 8)))))
-         (hi (or *ghash-hi*
-                 (setf *ghash-hi* (make-array 16 :element-type '(unsigned-byte 8)))))
-         (w (or *ghash-w*
-                (setf *ghash-w* (make-array 8 :element-type '(unsigned-byte 32)))))
-         (tmp (or *ghash-tmp*
-                  (setf *ghash-tmp* (make-array 16 :element-type '(unsigned-byte 8)))))
-         (lb (or *ghash-lb*
-                 (setf *ghash-lb* (make-array 16 :element-type '(unsigned-byte 8))))))
+         (acc (make-array 16 :element-type '(unsigned-byte 8)))
+         (pad (make-array 16 :element-type '(unsigned-byte 8)))
+         (lo (make-array 16 :element-type '(unsigned-byte 8)))
+         (hi (make-array 16 :element-type '(unsigned-byte 8)))
+         (w (make-array 8 :element-type '(unsigned-byte 32)))
+         (tmp (make-array 16 :element-type '(unsigned-byte 8)))
+         (lb (make-array 16 :element-type '(unsigned-byte 8))))
     (declare (type (simple-array (unsigned-byte 8) (16)) acc pad lo hi tmp lb)
              (type (simple-array (unsigned-byte 32) (*)) w))
     (dotimes (i 16) (setf (aref acc i) 0))
