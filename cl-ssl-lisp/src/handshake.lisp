@@ -1008,8 +1008,7 @@ the previous two-pass version with flexi-streams:string-to-octets."
                  do (vector-push-extend (length proto) v)
                     (loop for ch across proto
                           do (vector-push-extend (char-code ch) v))
-                 finally (vector-push-extend 0 v)
-                 return v))
+                 finally (return v)))
          (proto-data-len (fill-pointer proto-data))
          (ext-data-len (+ 2 proto-data-len))
          (payload (make-array (+ 2 2 ext-data-len) :element-type (quote (unsigned-byte 8)))))
