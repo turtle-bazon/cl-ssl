@@ -869,13 +869,15 @@ REQUEST-UPDATE is +key-update-not-sent+ (0) or +key-update-requested+ (1)."
   "Decode KeyUpdate payload. Returns :not-sent or :requested."
   (if (= (aref payload 0) 1) :requested :not-sent))
 
-(defun encode-new-session-ticket (ticket lifetime age-add nonce)
+(defun encode-new-session-ticket (ticket lifetime age-add nonce &optional extensions)
   "Encode NewSessionTicket message (RFC 8446 Section 4.6.1).
 TICKET is the opaque identity bytes, LIFETIME in seconds,
-AGE-ADD is a 4-byte obfuscation value, NONCE is ticket_nonce bytes."
+AGE-ADD is a 4-byte obfuscation value, NONCE is ticket_nonce bytes.
+EXTENSIONS (default none) are appended as the extensions block."
   (let* ((nonce-len (length nonce))
          (ticket-len (length ticket))
-         (payload (make-array (+ 4 4 1 nonce-len 2 ticket-len 2)
+         (ext-len (length (or extensions #())))
+         (payload (make-array (+ 4 4 1 nonce-len 2 ticket-len 2 ext-len)
                               :element-type '(unsigned-byte 8)))
          (pos 0))
     ;; ticket_lifetime (uint32)
@@ -893,9 +895,11 @@ AGE-ADD is a 4-byte obfuscation value, NONCE is ticket_nonce bytes."
     (setf (aref payload pos) (ldb (byte 8 8) ticket-len)) (incf pos)
     (setf (aref payload pos) (ldb (byte 8 0) ticket-len)) (incf pos)
     (replace payload ticket :start1 pos) (incf pos ticket-len)
-    ;; extensions <0..2^16-1> (empty)
-    (setf (aref payload pos) #x00) (incf pos)
-    (setf (aref payload pos) #x00) (incf pos)
+    ;; extensions <0..2^16-1>
+    (let ((exts (or extensions #())))
+      (setf (aref payload pos) (ldb (byte 8 8) (length exts))) (incf pos)
+      (setf (aref payload pos) (ldb (byte 8 0) (length exts))) (incf pos)
+      (replace payload exts :start1 pos))
     (encode-handshake +handshake-new-session-ticket+ payload)))
 
 (defun decode-new-session-ticket (payload)
