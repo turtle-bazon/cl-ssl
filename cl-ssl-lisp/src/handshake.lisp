@@ -478,9 +478,10 @@ are carried in the supported_versions extension along with key_share."
                          state cipher-suites compression
                          all-extensions total-ext-len))
                (full-msg-len (+ 4 (length payload)))
-               ;; Binder transcript prefix: full message minus binder VALUES
-               ;; (the binders length field stays in the prefix)
-               (prefix-len (- full-msg-len hash-len)))
+               ;; Binder transcript prefix: RFC 8446 §4.2.11.2 covers up to
+               ;; and including identities, excluding binders length (2) +
+               ;; binder length prefix (1) + binder value.
+               (prefix-len (- full-msg-len hash-len 3)))
           (let ((full-msg (encode-handshake +handshake-client-hello+ payload)))
             ;; Patch legacy version
             (setf (aref full-msg 4) #x03 (aref full-msg 5) #x03)

@@ -1634,8 +1634,11 @@ KEY 32 bytes, NONCE 12 bytes."
 
 (defun tls13-resumption-master-secret (master-secret transcript-hash
                                        &optional (hash-type :sha256))
-  "Derive-Secret(master_secret, \"res master\", transcript-hash)."
-  (tls13-derive-secret master-secret "res master" transcript-hash hash-type))
+  "Derive-Secret(master_secret, \"res master\", transcript-hash).
+TRANSCRIPT-HASH is already a digest: expand directly instead of
+tls13-derive-secret, which would hash it a second time."
+  (tls13-derive-traffic-secret master-secret "res master" transcript-hash
+                               hash-type))
 
 (defun tls13-resumption-psk (resumption-master-secret ticket-nonce
                              &optional (hash-type :sha256))
