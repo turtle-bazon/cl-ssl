@@ -189,9 +189,10 @@
           (hour (parse-integer (subseq str 6 8)))
           (min (parse-integer (subseq str 8 10)))
           (sec (parse-integer (subseq str 10 12))))
-      ;; UTCTime years < 50 are 2000+, >= 50 are 1900+
-      (when (< year 50) (incf year 2000))
-      (when (>= year 50) (incf year 1900))
+      ;; UTCTime carries two digits: 00-49 mean 2000-2049, 50-99 mean
+      ;; 1950-1999. Adding 1900 with INCF put every certificate a century
+      ;; and a quarter in the past, so no certificate ever looked valid.
+      (setf year (if (< year 50) (+ year 2000) (+ year 1900)))
       (encode-universal-time sec min hour day month year 0))))
 
 (defun asn1-generalized-time (element)
