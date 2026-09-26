@@ -275,6 +275,7 @@
            #:verify-server-key-exchange-signature
             #:make-rsa-private-key
             #:make-rsa-public-key
+            #:rsa-pss-verify #:rsa-pss-sign #:rsa-pss-mgf1
             #:rsa-decrypt
             #:rsa-encrypt
             #:rsa-verify

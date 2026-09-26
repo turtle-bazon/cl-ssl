@@ -1675,30 +1675,130 @@ Algorithm is ecdsa_secp256r1_sha256 (#x0403) or rsa_pss_rsae_sha256 (#x0804)."
         (key-type (getf private-key-plist :type)))
     (case key-type
       (:rsa
-       ;; RSA-PSS with SHA-256 via ironclad
+       ;; RSA-PSS with SHA-256, signed by our own RFC 8017 encoder: the one
+       ;; in ironclad corrupts the padding half the time.
        (let ((key (make-rsa-private-key (getf private-key-plist :n)
                                         (getf private-key-plist :e)
                                         (getf private-key-plist :d)
                                         (getf private-key-plist :p)
                                         (getf private-key-plist :q))))
          (values +tls13-sig-algo-rsa-pss-rsae-sha256+
-                 (ironclad:sign-message key content :pss :sha256))))
+                 (rsa-pss-sign key :sha256 content))))
       ((:ecdsa :ec)
        ;; ECDSA with SHA-256
-       #+sbcl (with-open-file (f "/tmp/opencode/cv-dbg.txt"
-                                 :direction :output :if-exists :supersede)
-                (format f "content=~A~%"
-                        (ironclad:byte-array-to-hex-string content)))
        (multiple-value-bind (r s)
            (sign-ecdsa (getf private-key-plist :private-key-x) content)
-         #+sbcl (with-open-file (f "/tmp/opencode/cv-dbg.txt"
-                                   :direction :output :if-exists :append)
-                  (format f "r=~A~%s=~A~%"
-                          (ironclad:byte-array-to-hex-string r)
-                          (ironclad:byte-array-to-hex-string s)))
          (values +tls13-sig-algo-ecdsa-secp256r1-sha256+
                  (encode-ecdsa-signature r s))))
       (t (error "Unsupported key type for CertificateVerify: ~A" key-type)))))
+
+(defun rsa-pss-mgf1 (digest-name seed length)
+  "MGF1 mask generation (RFC 8017 section 9.1.1), on ironclad's digest."
+  (let* ((digest-len (ironclad:digest-length digest-name))
+         (out (make-array length :element-type '(unsigned-byte 8)
+                          :adjustable t :fill-pointer 0)))
+    (loop for counter from 0 below (ceiling length digest-len)
+          for block = (ironclad:digest-sequence
+                       digest-name
+                       (concatenate '(vector (unsigned-byte 8)) seed
+                                    (ironclad:integer-to-octets counter :n-bits 32)))
+          do (loop for b across block
+                   while (< (fill-pointer out) length)
+                   do (vector-push-extend b out)))
+    out))
+
+(defun rsa-pss-sign (private-key digest-name message &optional salt)
+  "Produce an RSASSA-PSS signature (RFC 8017 section 9.1.1) over MESSAGE.
+PRIVATE-KEY is an ironclad rsa-private-key. SALT defaults to a random value
+of the digest's length.
+
+Ironclad's pss-encode clears the top bit of maskedDB whatever the modulus
+size, which for a modulus that fills its top byte throws away a bit of the
+padding: half the signatures it produces are invalid, and openssl rejects
+them. Only the bits above the modulus may be cleared, and only when there are
+any."
+  (let* ((modulus (ironclad:rsa-key-modulus private-key))
+         (bits (integer-length modulus))
+         (digest-len (ironclad:digest-length digest-name))
+         (salt (or salt (ironclad:random-data digest-len)))
+         (em-len (ceiling bits 8))
+         ;; RFC 8017 9.1.1: emBits is modBits - 1, so the encoded message has
+         ;; one spare bit in its first byte that has to be cleared. Using
+         ;; modBits instead leaves that bit as data and corrupts the padding.
+         (unused (max 0 (- (* 8 em-len) (1- bits))))
+         (ps-len (- em-len digest-len (length salt) 2))
+         (db-len (- em-len digest-len 1))
+         (ps (make-array ps-len :element-type '(unsigned-byte 8)
+                         :initial-element 0))
+         (db (concatenate '(vector (unsigned-byte 8)) ps (vector 1) salt))
+         (h (ironclad:digest-sequence
+             digest-name
+             (concatenate '(vector (unsigned-byte 8))
+                          (vector 0 0 0 0 0 0 0 0)
+                          (ironclad:digest-sequence digest-name message)
+                          salt)))
+         (masked-db (map '(vector (unsigned-byte 8)) #'logxor db
+                         (rsa-pss-mgf1 digest-name h db-len))))
+    (when (plusp unused)
+      (setf (aref masked-db 0)
+            (logand (aref masked-db 0) (1- (ash 1 (- 8 unused))))))
+    (let ((em (concatenate '(vector (unsigned-byte 8)) masked-db h (vector #xbc))))
+      (ironclad:make-signature
+       :rsa
+       :s (ironclad:expt-mod (ironclad:octets-to-integer em)
+                            (ironclad:rsa-key-exponent private-key)
+                            modulus)
+       :n-bits bits))))
+
+(defun rsa-pss-verify (public-key digest-name message signature)
+  "Verify an RSASSA-PSS signature (RFC 8017 section 9.1.2) over MESSAGE.
+PUBLIC-KEY is an ironclad rsa-public-key; SIGNATURE is the raw signature.
+Returns T when the signature is valid.
+
+Ironclad's own pss-verify rejects signatures that its pss-encode produces -
+reproducible in one process, sign then verify - so the recovery and the
+checks are done here. Both halves it needs are ironclad's public API: the raw
+public operation (expt-mod) and the digest. What was missing was the padding
+that joins them, and a peer that signs correctly would otherwise be turned
+away as an impostor."
+  (handler-case
+      (let* ((modulus (ironclad:rsa-key-modulus public-key))
+             (exponent (ironclad:rsa-key-exponent public-key))
+             (bits (integer-length modulus))
+             (digest-len (ironclad:digest-length digest-name))
+             (em-len (ceiling bits 8))
+             (em (ironclad:integer-to-octets
+                  (ironclad:expt-mod (ironclad:octets-to-integer signature)
+                                      exponent modulus)
+                  :n-bits (* 8 em-len)))
+             (db-len (- em-len digest-len 1))
+             ;; Bits of the first byte above emBits, which RFC 8017 puts at
+             ;; modBits - 1, not modBits.
+             (unused (max 0 (- (* 8 em-len) (1- bits))))
+             (spare-mask (if (zerop unused)
+                             0
+                             (logand #xFF (ash -1 (- 8 unused))))))
+        (and (>= em-len (+ digest-len 2))
+             (= (aref em (1- em-len)) #xbc)
+             (zerop (logand (aref em 0) spare-mask))
+             (let* ((h (subseq em db-len (1- em-len)))
+                    (mask (rsa-pss-mgf1 digest-name h db-len))
+                    (db (map '(vector (unsigned-byte 8)) #'logxor
+                             (subseq em 0 db-len) mask))
+                    (ps-len (- db-len digest-len 1)))
+               (setf (aref db 0)
+                     (logand (aref db 0) (1- (ash 1 (- 8 unused)))))
+               (and (loop for i below ps-len always (zerop (aref db i)))
+                    (= (aref db ps-len) #x01)
+                    (let ((salt (subseq db (1+ ps-len) db-len)))
+                      (equalp h
+                              (ironclad:digest-sequence
+                               digest-name
+                               (concatenate '(vector (unsigned-byte 8))
+                                            (vector 0 0 0 0 0 0 0 0)
+                                            (ironclad:digest-sequence digest-name message)
+                                            salt))))))))
+    (error () nil)))
 
 (defun tls13-verify-certificate-verify (public-key algorithm context-string transcript-hash signature)
   "Verify TLS 1.3 CertificateVerify signature.
@@ -1707,10 +1807,8 @@ Returns T if valid, NIL otherwise."
   (let ((content (tls13-certificate-verify-content context-string transcript-hash)))
     (cond
       ((= algorithm +tls13-sig-algo-rsa-pss-rsae-sha256+)
-       (handler-case
-           (let ((key (make-rsa-public-key (getf public-key :n) (getf public-key :e))))
-             (ironclad:verify-signature key content signature :pss :sha256))
-         (error () nil)))
+       (rsa-pss-verify (make-rsa-public-key (getf public-key :n) (getf public-key :e))
+                       :sha256 content signature))
       ((= algorithm +tls13-sig-algo-ecdsa-secp256r1-sha256+)
        (handler-case
            (multiple-value-bind (r s)
