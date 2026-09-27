@@ -320,6 +320,179 @@ Skipped during HRR retry (the replacement share is already stored)."
             (list (cons +group-x25519+ x25519-pub)
                   (cons +group-secp256r1+ p256-pub))))))
 
+(defun client-hello-cipher-suites (state tls13-p legacy-version)
+  "The cipher suite list to offer, in preference order. A suite the state has
+already chosen wins; otherwise the list depends on the version."
+  (cond ((handshake-state-cipher-suite state)
+         (handshake-state-cipher-suite state))
+        (tls13-p
+         ;; TLS 1.3 suites plus TLS 1.2 fallbacks
+         #(#x13 #x01 #x13 #x02 #x13 #x03
+           #xC0 #x2F #xC0 #x30
+           #x00 #x9C #x00 #x9D))
+        ((>= legacy-version #x0303)
+         ;; TLS 1.2+: prefer GCM suites
+         #(#x00 #x2F #x00 #x35 #x00 #x3C
+           #xC0 #x13 #xC0 #x14
+           #xC0 #x27 #xC0 #x2F #xC0 #x30))
+        (t
+         ;; TLS 1.0/1.1: CBC suites only (no GCM)
+         #(#x00 #x2F #x00 #x35
+           #xC0 #x13 #xC0 #x14))))
+
+(defun client-hello-legacy-extensions (state tls13-p)
+  "The extensions every ClientHello needs, in wire order.
+
+Secure renegotiation is unconditional. For TLS <= 1.2 we must also advertise
+supported_groups, ec_point_formats and signature_algorithms ourselves; the
+TLS 1.3 path adds its own alongside key_share, and duplicates are illegal."
+  (declare (ignore state))
+  (let ((exts (list (encode-extension #xff01 (vector 0 0)))))
+    (unless tls13-p
+      ;; supported_groups (RFC 8422): x25519, secp256r1, secp384r1
+      (setf exts (append exts
+                      (list (encode-extension
+                             #x000a
+                             (vector #x00 #x06   ; list length
+                                     #x00 #x1d   ; x25519
+                                     #x00 #x17   ; secp256r1
+                                     #x00 #x18))  ; secp384r1
+                            ;; ec_point_formats: uncompressed only
+                            (encode-extension #x000b (vector #x01 #x00))
+                            ;; RFC 5246: advertise RSA & ECDSA over
+                            ;; sha256/sha384/sha1 so servers can pick
+                            ;; CBC/SHA1 suites too
+                            (encode-extension
+                             #x000d
+                             (vector #x00 #x06   ; list length
+                                     #x04 #x01   ; sha256+rsa
+                                     #x05 #x01   ; sha384+rsa
+                                     #x02 #x01)))))) ; sha1+rsa
+    exts))
+
+(defun client-hello-tls13-extensions (state tls13-p)
+  "The TLS 1.3-only ClientHello extensions, in wire order. NIL before TLS 1.3.
+
+pre_shared_key is deliberately absent: it has to come last, after the
+payload is built, because the binders hash the message that precedes them."
+  (when tls13-p
+    (let ((exts (list (encode-supported-versions-extension
+                       (list +tls-version-1-3+ +tls-version-1-2+)))))
+      ;; key_share: offer x25519 + secp256r1. Post-HRR the public alist
+      ;; holds just the share for the group the server asked for.
+      (%generate-ch-key-shares state)
+      (setf exts
+            (append exts
+                    (list (encode-key-share-extension
+                           (handshake-state-tls13-key-share-public state))
+                          ;; supported_groups is required alongside key_share.
+                          ;; Shares go out for the first two only, so a server
+                          ;; picking secp384r1 triggers HelloRetryRequest.
+                          (encode-supported-groups-extension
+                           (list +group-x25519+ +group-secp256r1+
+                                 +group-secp384r1+))
+                          (encode-signature-algorithms-extension
+                           (list +sig-algo-ecdsa-secp256r1-sha256+
+                                 +sig-algo-rsa-pss-rsae-sha256+
+                                 #x0401            ; rsa_pkcs1_sha256
+                                 #x0201))          ; rsa_pkcs1_sha1, CBC/SHA
+                          ;; RFC 8446 4.3.2 status_request wants an empty
+                          ;; CertificateStatusList: two zero bytes.
+                          (encode-extension +ext-status-request+
+                                             (vector #x00 #x00)))))
+      (when (handshake-state-tls13-psk state)
+        (setf exts (append exts
+                        (list (encode-psk-key-exchange-modes-extension
+                               '(#x01))))))
+      exts)))
+
+(defun psk-obfuscated-ticket-age (state)
+  "RFC 8446 4.2.11: ticket_age plus the per-ticket age_add, in milliseconds."
+  (let* ((age-add (handshake-state-tls13-psk-age-add state))
+         (age-add-int (if (= (length age-add) 4)
+                          (logior (ash (aref age-add 0) 24)
+                                  (ash (aref age-add 1) 16)
+                                  (ash (aref age-add 2) 8)
+                                  (aref age-add 3))
+                          0)))
+    (ldb (byte 32 0)
+         (+ (* (- (get-universal-time)
+                  (or (handshake-state-tls13-psk-issue-time state)
+                      (get-universal-time)))
+                1000)
+            age-add-int))))
+
+(defun encode-client-hello-psk (state cipher-suites compression
+                                   extensions ext-len)
+  "Encode a ClientHello carrying a PSK offer, in the two stages RFC 8446 needs.
+
+The pre_shared_key extension must be the last extension and its binders are
+computed over the partial message up to the binder values, so we encode once
+with placeholder binders to fix every length field, then patch the binders in."
+  (let* ((psk (handshake-state-tls13-psk state))
+         (hash-type (handshake-state-tls13-hash-type state))
+         (hash-len (ecase hash-type (:sha256 32) (:sha384 48)))
+         (psk-ext-placeholder
+          (encode-pre-shared-key-extension-client
+           (list (list (handshake-state-tls13-psk-ticket state)
+                       (psk-obfuscated-ticket-age state)))
+           (list (make-array hash-len :element-type '(unsigned-byte 8)
+                             :initial-element 0))))
+         (total-ext-len (+ ext-len (length psk-ext-placeholder)))
+         (payload (encode-client-hello-payload
+                   state cipher-suites compression
+                   (append (nreverse extensions) (list psk-ext-placeholder))
+                   total-ext-len))
+         (full-msg-len (+ 4 (length payload)))
+         ;; The transcript covers the message up to and including the
+         ;; identities, excluding the binders length (2), the binder length
+         ;; prefix (1) and the binder itself.
+         (prefix-len (- full-msg-len hash-len 3)))
+    (let ((full-msg (encode-handshake +handshake-client-hello+ payload)))
+      ;; TLS 1.3 ClientHello must carry legacy_version 0x0303
+      (setf (aref full-msg 4) #x03 (aref full-msg 5) #x03)
+      (replace full-msg (psk-binder psk (subseq full-msg 0 prefix-len)
+                                    hash-type hash-len)
+               :start1 (- full-msg-len hash-len))
+      full-msg)))
+
+(defun psk-binder (psk prefix hash-type hash-len)
+  "The PSK binder over PREFIX, the partial ClientHello (RFC 8446 4.2.11.2).
+The PSK is the only secret available before the handshake keys exist, so the
+binder comes from the early secret and its finished key."
+  (let* ((zeros (make-array hash-len :element-type '(unsigned-byte 8)
+                            :initial-element 0))
+         (early-secret (cl-ssl.crypto:tls13-extract-secret
+                        zeros psk hash-type))
+         (finished-key (cl-ssl.crypto:tls13-compute-finished-key
+                        early-secret hash-type)))
+    (ecase hash-type
+      (:sha256 (cl-ssl.crypto:hmac-sha256
+                finished-key (cl-ssl.crypto:sha256 prefix)))
+      (:sha384 (cl-ssl.crypto:hmac-sha384
+                finished-key (cl-ssl.crypto:sha384 prefix))))))
+
+(defun client-hello-sni-alpn-extensions (state)
+  "SNI and ALPN, in wire order, each present only when it applies."
+  (let ((exts nil))
+    (when (handshake-state-hostname state)
+      (push (encode-sni (handshake-state-hostname state)) exts))
+    (when (handshake-state-negotiated-alpn state)
+      (push (encode-alpn (list (handshake-state-negotiated-alpn state))) exts))
+    (nreverse exts)))
+
+(defun encode-client-hello-simple (state tls13-p cipher-suites compression
+                                  extensions ext-len)
+  "Encode a ClientHello with no PSK offer, from the finished extension list."
+  (let ((payload (encode-client-hello-payload
+                  state cipher-suites compression
+                  (nreverse extensions) ext-len)))
+    (when tls13-p
+      ;; A TLS 1.3 ClientHello carries legacy_version 0x0303; the real
+      ;; versions live in supported_versions.
+      (setf (aref payload 0) #x03 (aref payload 1) #x03))
+    (encode-handshake +handshake-client-hello+ payload)))
+
 (defun encode-client-hello (state)
   "Encode ClientHello message. Includes SNI if hostname is set.
 For TLS 1.3 offers, legacy_version is always #x0303 and the real versions
@@ -328,23 +501,7 @@ are carried in the supported_versions extension along with key_share."
          (tls13-p (>= version +tls-version-1-3+))
          ;; TLS 1.3 ClientHello must use legacy_version 0x0303
          (legacy-version (if tls13-p +tls-version-1-2+ version))
-         (cipher-suites (cond
-                          ((handshake-state-cipher-suite state)
-                           (handshake-state-cipher-suite state))
-                          (tls13-p
-                           ;; TLS 1.3 suites plus TLS 1.2 fallbacks
-                           #(#x13 #x01 #x13 #x02 #x13 #x03
-                             #xC0 #x2F #xC0 #x30
-                             #x00 #x9C #x00 #x9D))
-                          ((>= legacy-version #x0303)
-                           ;; TLS 1.2+: prefer GCM suites
-                           #(#x00 #x2F #x00 #x35 #x00 #x3C
-                             #xC0 #x13 #xC0 #x14
-                             #xC0 #x27 #xC0 #x2F #xC0 #x30))
-                          (t
-                           ;; TLS 1.0/1.1: CBC suites only (no GCM)
-                           #(#x00 #x2F #x00 #x35
-                             #xC0 #x13 #xC0 #x14))))
+         (cipher-suites (client-hello-cipher-suites state tls13-p legacy-version))
          (compression #(#x00))
          ;; TLS 1.3 compatibility mode requires a non-empty legacy_session_id
          (session-id (or (handshake-state-session-id state)
@@ -354,163 +511,19 @@ are carried in the supported_versions extension along with key_share."
          (extensions nil)
          (ext-len 0))
     (setf (handshake-state-session-id state) session-id)
-    ;; RFC 5746 secure renegotiation in ClientHello: extension_data is
-    ;; a zero-length renegotiated_connection vector => 2-byte 0x0000
-    (let ((ri-ext (encode-extension #xff01 (vector 0 0))))
-      (push ri-ext extensions)
-      (incf ext-len (length ri-ext)))
-    ;; For TLS <= 1.2 we must add supported_groups, ec_point_formats and
-    ;; signature_algorithms ourselves. The TLS 1.3 path adds its own below
-    ;; (with key_share); duplicates are illegal.
-    (unless tls13-p
-      ;; supported_groups (RFC 8422): x25519, secp256r1, secp384r1
-      (let ((sg-ext (encode-extension #x000a
-                                      (vector #x00 #x06   ; list length
-                                              #x00 #x1d   ; x25519
-                                              #x00 #x17   ; secp256r1
-                                              #x00 #x18   ; secp384r1
-                                              ))))
-        (push sg-ext extensions)
-        (incf ext-len (length sg-ext)))
-      ;; ec_point_formats: uncompressed only
-      (let ((pf-ext (encode-extension #x000b
-                                      (vector #x01 #x00))))
-        (push pf-ext extensions)
-        (incf ext-len (length pf-ext)))
-      ;; signature_algorithms (RFC 5246): advertise RSA & ECDSA over
-      ;; sha256/sha384/sha1 so servers can pick CBC/SHA1 suites too
-      (let ((sa-ext (encode-extension #x000d
-                                      (vector #x00 #x06   ; list length
-                                              #x04 #x01   ; sha256+rsa
-                                              #x05 #x01   ; sha384+rsa
-                                              #x02 #x01   ; sha1+rsa
-                                              ))))
-        (push sa-ext extensions)
-        (incf ext-len (length sa-ext))))
-    ;; Add SNI extension if hostname is set
-    (when (handshake-state-hostname state)
-      (let ((sni-ext (encode-sni (handshake-state-hostname state))))
-        (push sni-ext extensions)
-        (incf ext-len (length sni-ext))))
-    ;; Add ALPN extension if negotiated
-    (when (handshake-state-negotiated-alpn state)
-      (let ((alpn-ext (encode-alpn (list (handshake-state-negotiated-alpn state)))))
-        (push alpn-ext extensions)
-        (incf ext-len (length alpn-ext))))
-    ;; TLS 1.3 extensions
-    (when tls13-p
-      ;; supported_versions: offer 1.3 and 1.2
-      (let ((sv-ext (encode-supported-versions-extension
-                     (list +tls-version-1-3+ +tls-version-1-2+))))
-        (push sv-ext extensions)
-        (incf ext-len (length sv-ext)))
-      ;; key_share: offer shares for x25519 + secp256r1.
-      (let ((hrr-pending (handshake-state-tls13-hrr state)))
-        (%generate-ch-key-shares state)
-        ;; build the extension from the current public alist (post-HRR it
-        ;; holds just the requested group's share)
-        (let ((ks-ext (encode-key-share-extension
-                       (handshake-state-tls13-key-share-public state))))
-          (push ks-ext extensions)
-          (incf ext-len (length ks-ext))))
-      ;; supported_groups (required when key_share present):
-      ;; prefer x25519, then secp256r1, then secp384r1. Shares are sent
-      ;; only for the first two; a server choosing secp384r1 triggers HRR.
-      (let ((sg-ext (encode-supported-groups-extension
-                     (list +group-x25519+ +group-secp256r1+ +group-secp384r1+))))
-        (push sg-ext extensions)
-        (incf ext-len (length sg-ext)))
-      ;; signature_algorithms
-      (let ((sa-ext (encode-signature-algorithms-extension
-                     (list +sig-algo-ecdsa-secp256r1-sha256+
-                           +sig-algo-rsa-pss-rsae-sha256+
-                           #x0401   ; rsa_pkcs1_sha256
-                           #x0201   ; rsa_pkcs1_sha1 (CBC/SHA suites)
-                           ))))
-        (push sa-ext extensions)
-        (incf ext-len (length sa-ext)))
-      ;; status_request (RFC 8446 §4.3.2): CertificateStatusList which is
-      ;; an empty vector here — encoded as two zero bytes.
-      (let ((sr-ext (encode-extension +ext-status-request+
-                                      (vector #x00 #x00))))
-        (push sr-ext extensions)
-        (incf ext-len (length sr-ext)))
-      ;; PSK resumption offer: psk_key_exchange_modes now, pre_shared_key
-      ;; appended AFTER the payload is built (it must be the LAST extension
-      ;; and its binders depend on the transcript of the partial CH).
-      (when (handshake-state-tls13-psk state)
-        (let ((modes-ext (encode-psk-key-exchange-modes-extension '(#x01))))
-          (push modes-ext extensions)
-          (incf ext-len (length modes-ext)))))
-    ;; Use legacy version in payload for TLS 1.3
+    ;; Extensions in wire order. pre_shared_key is missing on purpose: it has
+    ;; to be appended after the payload is built, so its binders can hash the
+    ;; message that precedes them.
+    (dolist (ext (append (client-hello-legacy-extensions state tls13-p)
+                         (client-hello-sni-alpn-extensions state)
+                         (client-hello-tls13-extensions state tls13-p)))
+      (push ext extensions)
+      (incf ext-len (length ext)))
     (if (and tls13-p (handshake-state-tls13-psk state))
-        ;; PSK resumption: build the CH in two stages so the binder can be
-        ;; computed over the partial message (everything up to the binder
-        ;; values, including the binders length field).
-        (let* ((psk (handshake-state-tls13-psk state))
-               (ticket (handshake-state-tls13-psk-ticket state))
-               (age-add (handshake-state-tls13-psk-age-add state))
-               (hash-type (handshake-state-tls13-hash-type state))
-               (hash-len (ecase hash-type (:sha256 32) (:sha384 48)))
-               (age-add-int (if (= (length age-add) 4)
-                                (logior (ash (aref age-add 0) 24)
-                                        (ash (aref age-add 1) 16)
-                                        (ash (aref age-add 2) 8)
-                                        (aref age-add 3))
-                                0))
-               (obf-age (ldb (byte 32 0)
-                             (+ (* (- (get-universal-time)
-                                      (or (handshake-state-tls13-psk-issue-time state)
-                                          (get-universal-time)))
-                                   1000)
-                                age-add-int)))
-               ;; PSK ext with placeholder binders so all length fields are
-               ;; final; it MUST be the last extension in the ClientHello
-               (psk-ext-placeholder
-                (encode-pre-shared-key-extension-client
-                 (list (list ticket obf-age))
-                 (list (make-array hash-len :element-type '(unsigned-byte 8)
-                                   :initial-element 0))))
-               (all-extensions (append (nreverse extensions)
-                                       (list psk-ext-placeholder)))
-               (total-ext-len (+ ext-len (length psk-ext-placeholder)))
-               ;; Payload with placeholder binders (correct length fields)
-               (payload (encode-client-hello-payload
-                         state cipher-suites compression
-                         all-extensions total-ext-len))
-               (full-msg-len (+ 4 (length payload)))
-               ;; Binder transcript prefix: RFC 8446 §4.2.11.2 covers up to
-               ;; and including identities, excluding binders length (2) +
-               ;; binder length prefix (1) + binder value.
-               (prefix-len (- full-msg-len hash-len 3)))
-          (let ((full-msg (encode-handshake +handshake-client-hello+ payload)))
-            ;; Patch legacy version
-            (setf (aref full-msg 4) #x03 (aref full-msg 5) #x03)
-            ;; Compute binder over partial CH
-            (let* ((prefix (subseq full-msg 0 prefix-len))
-                   (early-secret (cl-ssl.crypto:tls13-extract-secret
-                                  (make-array hash-len :element-type '(unsigned-byte 8)
-                                              :initial-element 0)
-                                  psk hash-type))
-                   (finished-key (cl-ssl.crypto:tls13-compute-finished-key
-                                  early-secret hash-type))
-                   (th (ecase hash-type
-                         (:sha256 (cl-ssl.crypto:sha256 prefix))
-                         (:sha384 (cl-ssl.crypto:sha384 prefix))))
-                   (binder (ecase hash-type
-                             (:sha256 (cl-ssl.crypto:hmac-sha256 finished-key th))
-                             (:sha384 (cl-ssl.crypto:hmac-sha384 finished-key th)))))
-              ;; Overwrite placeholder binders with real ones
-              (replace full-msg binder :start1 (- full-msg-len hash-len))
-              full-msg)))
-        ;; Normal path (no PSK offer)
-        (let ((payload (encode-client-hello-payload state cipher-suites compression
-                                                    (nreverse extensions) ext-len)))
-          (when tls13-p
-            ;; Patch legacy_version to 0x0303
-            (setf (aref payload 0) #x03)
-            (setf (aref payload 1) #x03))
-          (encode-handshake +handshake-client-hello+ payload)))))
+        (encode-client-hello-psk state cipher-suites compression
+                                 extensions ext-len)
+        (encode-client-hello-simple state tls13-p cipher-suites compression
+                                    extensions ext-len))))
 
 (defun encode-server-hello (state)
   "Encode ServerHello message. Uses negotiated-alpn from state if set.
