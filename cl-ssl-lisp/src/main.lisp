@@ -492,18 +492,15 @@ also offered, filtered by negotiated version. Errors if none match."
                             (cl-ssl.crypto:tls13-compute-finished-key early-secret hash-type))
                            ;; The binder transcript is the partial ClientHello
                            ;; up to but not including the binders field
-                           ;; (RFC 8446 section 4.2.11.2), which means the
-                           ;; handshake header is part of it and the trailing
-                           ;; binders length, binder length prefix and binder
-                           ;; value are not. Hashing the message body instead
-                           ;; never matches what a client computed, so no
-                           ;; resumption offer from any real client was ever
-                           ;; accepted.
+                           ;; (RFC 8446 section 4.2.11.2). PAYLOAD is the whole
+                           ;; handshake message, header included, so what has
+                           ;; to come off the end is the binders length, the
+                           ;; binder length prefix and the binder value - three
+                           ;; bytes and the binder. Dropping only the binder
+                           ;; left those three in the hash, which is why no
+                           ;; resumption offer was ever accepted.
                            (binder-len (length (first binders)))
-                           (full-ch (cl-ssl.handshake::encode-handshake
-                                     cl-ssl.handshake::+handshake-client-hello+
-                                     payload))
-                           (prefix (subseq full-ch 0 (- (length full-ch)
+                           (prefix (subseq payload 0 (- (length payload)
                                                         binder-len 3)))
                            (th (ecase hash-type
                                  (:sha256 (cl-ssl.crypto:sha256 prefix))
