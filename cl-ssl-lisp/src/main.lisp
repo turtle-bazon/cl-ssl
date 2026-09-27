@@ -1587,149 +1587,157 @@ was refused reads as T here and nil in tls13-resumption-accepted-p."
   (not (null (cl-ssl.handshake::handshake-state-tls13-psk-accepted
               (tls-context-handshake-state ctx)))))
 
+(defun tls13-client-key-agreement (hs-state)
+  "Agree the shared secret with our private key for the group the server
+selected. Fails if the server picked a group we offered no share for."
+  (let* ((selected (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state))
+         (curve (tls13-group-keyword selected))
+         (priv-entry (assoc selected
+                            (cl-ssl.handshake::handshake-state-tls13-key-share-private
+                             hs-state)
+                            :test #'=))
+         (peer-share (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)))
+    (unless priv-entry
+      (error "Server selected group ~A for which we sent no share" selected))
+    (setf (cl-ssl.handshake::handshake-state-shared-secret hs-state)
+          (cl-ssl.crypto:ecdh-agree (cdr priv-entry) peer-share curve)))
+)
+
+(defun tls13-client-read-encrypted-extensions (stream hs-state ctx)
+  "EncryptedExtensions, which may carry the ALPN selection."
+  (let ((ee-payload (tls13-recv-handshake-message stream hs-state
+                                                  cl-ssl.handshake::+handshake-encrypted-extensions+)))
+    ;; EE body: extensions_length(2) + extension TLVs; parse-tls13-extensions
+    ;; reads the outer length itself when invoked at position 0
+    (when (>= (length ee-payload) 2)
+      (let ((exts (cl-ssl.handshake::parse-tls13-extensions ee-payload 0)))
+        (when (getf exts :alpn)
+          (setf (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state)
+                (first (getf exts :alpn)))
+          (setf (tls-context-negotiated-alpn ctx)
+                (first (getf exts :alpn)))))))
+)
+
+(defun tls13-client-maybe-read-cert-request (stream hs-state)
+  "Read an optional CertificateRequest. It arrives right after
+EncryptedExtensions, so we read ahead one message and push back anything
+that is not a request."
+  (multiple-value-bind (next-type next-payload)
+      (tls13-peek-or-read-handshake stream hs-state)
+    (if (= next-type cl-ssl.handshake::+handshake-certificate-request+)
+        (progn
+          (cl-ssl.handshake:append-handshake-message hs-state next-payload)
+          (tls13-recompute-transcript hs-state)
+          (setf (cl-ssl.handshake::handshake-state-tls13-cert-request-context
+                 hs-state)
+                (cl-ssl.handshake::decode-certificate-request
+                 (subseq next-payload 4))))
+        ;; not a request: push back for the regular flow
+        (tls13-pending-message-push hs-state next-type next-payload)))
+)
+
+(defun tls13-client-verify-certificate-verify (stream hs-state)
+  "Check the server CertificateVerify. Its signature covers the transcript
+NOT including this message, so the hash is captured before receiving it."
+  (let* ((transcript-before-cv (copy-seq
+                                (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state)))
+         (cv-payload (tls13-recv-handshake-message
+                      stream hs-state cl-ssl.handshake::+handshake-certificate-verify+))
+         (algo (logior (ash (aref cv-payload 0) 8) (aref cv-payload 1)))
+         (sig-len (logior (ash (aref cv-payload 2) 8) (aref cv-payload 3)))
+         (signature (subseq cv-payload 4 (+ 4 sig-len))))
+    (unless (cl-ssl.crypto:tls13-verify-certificate-verify
+             (cl-ssl.handshake::handshake-state-server-key-pub hs-state)
+             algo
+             cl-ssl.crypto:+tls13-cert-verify-context-server+
+             transcript-before-cv
+             signature)
+      (error "TLS 1.3 CertificateVerify verification failed")))
+)
+
+(defun tls13-client-verify-server-finished (stream hs-state)
+  "Check server Finished before the transcript is updated with it."
+  (let* ((transcript-before-fin (copy-seq
+                                 (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state)))
+         (expected (cl-ssl.crypto:tls13-compute-finished-verify-data
+                    (cl-ssl.handshake::handshake-state-tls13-s-hs-traffic-secret hs-state)
+                    transcript-before-fin
+                    (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))))
+    (let ((fin-payload (tls13-recv-handshake-message
+                        stream hs-state cl-ssl.handshake::+handshake-finished+)))
+      (unless (equalp fin-payload expected)
+        (error "TLS 1.3 server Finished verification failed"))))
+)
+
+(defun tls13-client-send-certificate (stream hs-state ctx)
+  "Answer a CertificateRequest with our Certificate and CertificateVerify
+before our Finished. The signature uses the CLIENT context string and
+covers the transcript through our Certificate."
+    (when (cl-ssl.handshake::handshake-state-tls13-cert-request-context hs-state)
+      (unless (tls-context-certificate ctx)
+        (error "Server requested a certificate but none is loaded"))
+      ;; Certificate with echoed request context
+      (tls13-send-handshake-message
+       stream hs-state
+       (cl-ssl.handshake::encode-tls13-certificate
+        (list (tls-context-certificate ctx))
+        (cl-ssl.handshake::handshake-state-tls13-cert-request-context hs-state)))
+      ;; CertificateVerify over transcript through our Certificate,
+      ;; signed with the CLIENT context string
+      (multiple-value-bind (cv-algo cv-sig)
+          (cl-ssl.crypto:tls13-sign-certificate-verify
+           (tls-context-private-key-plist ctx)
+           cl-ssl.crypto:+tls13-cert-verify-context-client+
+           (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state))
+        (declare (ignore cv-algo))
+        (tls13-send-handshake-message
+         stream hs-state
+         (cl-ssl.handshake::encode-certificate-verify
+          cl-ssl.crypto:+tls13-sig-algo-rsa-pss-rsae-sha256+
+          cv-sig))))
+)
+
+(defun tls13-client-send-finished (stream hs-state)
+  "Finished under the client handshake traffic secret."
+    (let ((verify-data (tls13-compute-finished
+                        hs-state
+                        (cl-ssl.handshake::handshake-state-tls13-c-hs-traffic-secret hs-state))))
+      (tls13-send-handshake-message stream hs-state
+                                    (cl-ssl.handshake::encode-finished verify-data)))
+)
+
 (defun tls13-client-handshake (ctx stream)
-  "Perform client-side TLS 1.3 handshake (RFC 8446).
-ClientHello has already been sent by the caller."
+  "Perform client-side TLS 1.3 handshake (RFC 8446). One step per flight.
+On entry the transcript already holds our ClientHello and the server hello
+has been read and appended."
   (let ((hs-state (tls-context-handshake-state ctx)))
     (setf (cl-ssl.handshake::handshake-state-tls13-is-server hs-state) nil)
-    ;; Hash type comes from the negotiated cipher suite
     (setf (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)
           (tls13-suite-hash-type (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
-    ;; Transcript covers ClientHello..ServerHello (appended by earlier steps)
     (tls13-recompute-transcript hs-state)
-    ;; 1. Compute shared secret using the private key for the group the
-    ;; server selected in its key_share
-    (let* ((selected (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state))
-           (curve (cond ((= selected cl-ssl.handshake::+group-x25519+) :x25519)
-                        ((= selected cl-ssl.handshake::+group-secp384r1+) :secp384r1)
-                        (t :secp256r1)))
-           (priv-entry (assoc selected
-                              (cl-ssl.handshake::handshake-state-tls13-key-share-private
-                               hs-state)
-                              :test #'=))
-           (peer-share (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)))
-      (unless priv-entry
-        (error "Server selected group ~A for which we sent no share" selected))
-      ;; DEBUG: dump ECDH inputs
-      (with-open-file (f "/tmp/ecdh-debug.txt" :direction :output
-                         :if-exists :supersede)
-        (format f "client-random=~{~2,'0X~}~%" (coerce (cl-ssl.handshake::handshake-state-client-random hs-state) 'list))
-        (format f "selected-group=0x~4,'0X~%" selected)
-        (format f "curve=~A~%" curve)
-        (format f "priv-entry-key-len=~A~%" (length (cdr priv-entry)))
-        (format f "priv-key=~{~2,'0X~}~%" (coerce (cdr priv-entry) 'list))
-        (format f "peer-key-len=~A~%" (length peer-share))
-        (format f "peer-key=~{~2,'0X~}~%" (coerce peer-share 'list)))
-      (setf (cl-ssl.handshake::handshake-state-shared-secret hs-state)
-            (cl-ssl.crypto:ecdh-agree
-             (cdr priv-entry)
-             peer-share
-             curve))
-      ;; DEBUG: dump ECDH result
-      (with-open-file (f "/tmp/ecdh-debug.txt" :direction :output
-                         :if-exists :append)
-        (format f "shared-secret=~{~2,'0X~}~%" (coerce (cl-ssl.handshake::handshake-state-shared-secret hs-state) 'list))))
-    ;; 2. Derive handshake traffic keys (transcript is CH..SH)
+    (tls13-client-key-agreement hs-state)
+    ;; Handshake traffic keys protect everything the server sends from here on.
     (tls13-derive-handshake-keys hs-state)
-    ;; 3. EncryptedExtensions (may carry ALPN selection)
-    (let ((ee-payload (tls13-recv-handshake-message stream hs-state
-                                                    cl-ssl.handshake::+handshake-encrypted-extensions+)))
-      ;; EE body: extensions_length(2) + extension TLVs; parse-tls13-extensions
-      ;; reads the outer length itself when invoked at position 0
-      (when (>= (length ee-payload) 2)
-        (let ((exts (cl-ssl.handshake::parse-tls13-extensions ee-payload 0)))
-          (when (getf exts :alpn)
-            (setf (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state)
-                  (first (getf exts :alpn)))
-            (setf (tls-context-negotiated-alpn ctx)
-                  (first (getf exts :alpn)))))))
-    ;; 3b. Optional CertificateRequest from server (client auth).
-    ;; It arrives right after EncryptedExtensions, before the server's own
-    ;; Certificate. Read ahead one message; stash non-CR messages back.
-    (multiple-value-bind (next-type next-payload)
-        (tls13-peek-or-read-handshake stream hs-state)
-      (if (= next-type cl-ssl.handshake::+handshake-certificate-request+)
-          (progn
-            (cl-ssl.handshake:append-handshake-message hs-state next-payload)
-            (tls13-recompute-transcript hs-state)
-            (setf (cl-ssl.handshake::handshake-state-tls13-cert-request-context
-                   hs-state)
-                  (cl-ssl.handshake::decode-certificate-request
-                   (subseq next-payload 4))))
-          ;; not a request: push back for the regular flow
-          (tls13-pending-message-push hs-state next-type next-payload)))
-    ;; 4. Certificate - parse and verify like TLS 1.2
-    (let ((cert-payload (tls13-recv-handshake-message
-                         stream hs-state cl-ssl.handshake::+handshake-certificate+)))
-      (process-tls13-certificate cert-payload hs-state ctx))
-    ;; 5. CertificateVerify - signature covers transcript NOT including this message,
-    ;; so capture the hash before receiving it
-    (let* ((transcript-before-cv (copy-seq
-                                  (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state)))
-           (cv-payload (tls13-recv-handshake-message
-                        stream hs-state cl-ssl.handshake::+handshake-certificate-verify+))
-           (algo (logior (ash (aref cv-payload 0) 8) (aref cv-payload 1)))
-           (sig-len (logior (ash (aref cv-payload 2) 8) (aref cv-payload 3)))
-           (signature (subseq cv-payload 4 (+ 4 sig-len))))
-      (unless (cl-ssl.crypto:tls13-verify-certificate-verify
-               (cl-ssl.handshake::handshake-state-server-key-pub hs-state)
-               algo
-               cl-ssl.crypto:+tls13-cert-verify-context-server+
-               transcript-before-cv
-               signature)
-        (error "TLS 1.3 CertificateVerify verification failed")))
-    ;; 6. Server Finished - verify BEFORE updating transcript with it
-    (let* ((transcript-before-fin (copy-seq
-                                   (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state)))
-           (expected (cl-ssl.crypto:tls13-compute-finished-verify-data
-                      (cl-ssl.handshake::handshake-state-tls13-s-hs-traffic-secret hs-state)
-                      transcript-before-fin
-                      (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))))
-      (let ((fin-payload (tls13-recv-handshake-message
-                          stream hs-state cl-ssl.handshake::+handshake-finished+)))
-        (unless (equalp fin-payload expected)
-          (error "TLS 1.3 server Finished verification failed"))))
-    ;; Capture transcript through server Finished for app secrets
-    ;; (must NOT include our own Finished per RFC 8446 Section 7.1)
+    (tls13-client-read-encrypted-extensions stream hs-state ctx)
+    (tls13-client-maybe-read-cert-request stream hs-state)
+    ;; The server Certificate and CertificateVerify are verified like TLS 1.2.
+    (process-tls13-certificate
+     (tls13-recv-handshake-message stream hs-state
+                                   cl-ssl.handshake::+handshake-certificate+)
+     hs-state ctx)
+    (tls13-client-verify-certificate-verify stream hs-state)
+    (tls13-client-verify-server-finished stream hs-state)
+    ;; Application secrets are derived from the transcript through the server
+    ;; Finished, which must NOT include our own Finished (RFC 8446 7.1).
     (let ((th-after-sfin (copy-seq
                           (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state))))
       (setf (cl-ssl.handshake::handshake-state-tls13-th-after-server-fin hs-state)
             th-after-sfin)
-      ;; 6b. Client authentication: respond to a CertificateRequest with our
-      ;; Certificate + CertificateVerify before the Finished.
-      (when (cl-ssl.handshake::handshake-state-tls13-cert-request-context hs-state)
-        (unless (tls-context-certificate ctx)
-          (error "Server requested a certificate but none is loaded"))
-        ;; Certificate with echoed request context
-        (tls13-send-handshake-message
-         stream hs-state
-         (cl-ssl.handshake::encode-tls13-certificate
-          (list (tls-context-certificate ctx))
-          (cl-ssl.handshake::handshake-state-tls13-cert-request-context hs-state)))
-        ;; CertificateVerify over transcript through our Certificate,
-        ;; signed with the CLIENT context string
-        (multiple-value-bind (cv-algo cv-sig)
-            (cl-ssl.crypto:tls13-sign-certificate-verify
-             (tls-context-private-key-plist ctx)
-             cl-ssl.crypto:+tls13-cert-verify-context-client+
-             (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state))
-          (declare (ignore cv-algo))
-          (tls13-send-handshake-message
-           stream hs-state
-           (cl-ssl.handshake::encode-certificate-verify
-            cl-ssl.crypto:+tls13-sig-algo-rsa-pss-rsae-sha256+
-            cv-sig))))
-      ;; 7. Send client Finished (client handshake write keys)
-      (let ((verify-data (tls13-compute-finished
-                          hs-state
-                          (cl-ssl.handshake::handshake-state-tls13-c-hs-traffic-secret hs-state))))
-        (tls13-send-handshake-message stream hs-state
-                                      (cl-ssl.handshake::encode-finished verify-data)))
-      ;; 8. Derive application keys (ClientHello...server Finished)
+      (tls13-client-send-certificate stream hs-state ctx)
+      (tls13-client-send-finished stream hs-state)
       (tls13-switch-to-app-keys hs-state th-after-sfin))
     (setf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state) 0)
     (setf (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state) 0)
-    ;; Mark encryption active for tls-encrypt/tls-decrypt
     (setf (tls-context-write-state ctx) :tls13)
     (setf (tls-context-read-state ctx) :tls13)
     ctx))
