@@ -112,6 +112,36 @@ binary DER input never trips the UTF-8 decoder."
           (setf (x509-certificate-extensions cert)
                 (cl-ssl.asn1:asn1-sequence inner)))))))
 
+(defun der-length-octets (n)
+  "DER length encoding of N: short form below 128, otherwise a long form with
+the count of length octets in the top bit."
+  (if (< n 128)
+      (vector n)
+      (let (bytes)
+        (loop while (plusp n)
+              do (push (logand n #xFF) bytes)
+                 (setf n (ash n -8)))
+        (let ((out (make-array (1+ (length bytes)) :element-type '(unsigned-byte 8))))
+          (setf (aref out 0) (+ 128 (length bytes)))
+          (loop for i below (length bytes)
+                do (setf (aref out (1+ i)) (nth i bytes)))
+          out))))
+
+(defun der-sequence-element (contents)
+  "CONTENTS with its SEQUENCE tag and length in front, i.e. the complete DER
+element. A certificate's signature is computed over the whole tbsCertificate
+element, tag and length included (RFC 5280 section 4.1.1.2), so the bytes we
+keep for verification have to be the element and not just its contents -
+keeping the contents made every signature check fail, and with it every
+CA-signed chain."
+  (let* ((len-bytes (der-length-octets (length contents)))
+         (out (make-array (+ 1 (length len-bytes) (length contents))
+                          :element-type '(unsigned-byte 8))))
+    (setf (aref out 0) #x30)
+    (replace out len-bytes :start1 1)
+    (replace out contents :start1 (1+ (length len-bytes)))
+    out))
+
 (defun parse-certificate (der-bytes)
   "Parse X.509 certificate from DER bytes."
   (let ((cert (make-x509-certificate)))
@@ -122,7 +152,8 @@ binary DER input never trips the UTF-8 decoder."
         (unless (>= (length outer-children) 3)
           (error "Invalid certificate: expected 3 elements in outer sequence"))
         (setf (x509-certificate-raw-tbs cert)
-              (cl-ssl.asn1:asn1-element-value (first outer-children)))
+              (der-sequence-element
+               (cl-ssl.asn1:asn1-element-value (first outer-children))))
         ;; Parse signature algorithm (2nd element)
         (setf (x509-certificate-signature-algorithm cert)
               (parse-algorithm-identifier (second outer-children)))
@@ -474,9 +505,16 @@ RSAPublicKey DER (the BIT STRING content). Returns plist with :n :e or NIL."
                                (parse-rsa-public-key key-bytes))))
              (unless rsa-pub
                (return-from verify-certificate-signature nil))
+             ;; PKCS#1 v1.5: the recovered value is the padded block, not the
+             ;; bare digest. ironclad's verify-signature without :pss compares
+             ;; the message to what it recovers, so it has to be handed the
+             ;; encoded block - which is what rsa-verify-pkcs1-v15 builds. It
+             ;; was being given the digest here, so no RSA certificate
+             ;; signature ever verified and no CA-signed chain was accepted.
              (let ((pub-key (cl-ssl.crypto:make-rsa-public-key
                              (getf rsa-pub :n) (getf rsa-pub :e))))
-               (ironclad:verify-signature pub-key digest sig-bytes))))
+               (cl-ssl.crypto::rsa-verify-pkcs1-v15
+                pub-key hash-type tbs-bytes sig-bytes))))
           (:ecdsa
            (multiple-value-bind (r s)
                (cl-ssl.crypto:decode-ecdsa-signature sig-bytes)
