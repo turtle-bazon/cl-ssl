@@ -546,6 +546,19 @@ are carried in the supported_versions extension along with key_share."
         (encode-client-hello-simple state tls13-p cipher-suites compression
                                     extensions ext-len))))
 
+(defun server-hello-extension-bytes (state tls13-p)
+  "The extension block for this ServerHello, or NIL when it has none."
+  (encode-server-hello-extensions
+   (handshake-state-negotiated-alpn state)
+   (when tls13-p
+     ;; selected group plus our public share for it
+     (cons (or (handshake-state-tls13-selected-group state)
+               +group-secp256r1+)
+           (handshake-state-tls13-key-share-public state)))
+   (and tls13-p
+        (handshake-state-tls13-psk state)
+        (handshake-state-tls13-psk-accepted state))))
+
 (defun encode-server-hello (state)
   "Encode ServerHello message. Uses negotiated-alpn from state if set.
 For TLS 1.3, legacy_version is #x0303 and supported_versions + key_share
@@ -553,46 +566,28 @@ extensions carry the negotiated version and server key exchange."
   (let* ((tls13-p (= (handshake-state-version state) +tls-version-1-3+))
          (session-id (or (handshake-state-session-id state)
                          (cl-ssl.crypto:generate-random-bytes 32)))
-         (cipher-suite-bytes (encode-cipher-suite (handshake-state-cipher-suite state)))
-         (extensions-bytes (encode-server-hello-extensions
-                            (handshake-state-negotiated-alpn state)
-                            (when tls13-p
-                              ;; selected group + our public share for it
-                              (cons (or (handshake-state-tls13-selected-group state)
-                                        +group-secp256r1+)
-                                    (handshake-state-tls13-key-share-public state)))
-                            (and tls13-p
-                                 (handshake-state-tls13-psk state)
-                                 (handshake-state-tls13-psk-accepted state))))
          (version (if tls13-p +tls-version-1-2+
-                      (or (handshake-state-version state) #x0303))))
-    (let ((payload (make-array (+ 2         ;; version
-                                   32        ;; server random
-                                   1         ;; session ID length
-                                   (length session-id)
-                                   2         ;; cipher suite
-                                   1         ;; compression method
-                                   (if extensions-bytes
-                                       (+ 2 (length extensions-bytes))
-                                       0))
-                                :element-type '(unsigned-byte 8)))
-          (pos 0))
-      (setf (aref payload pos) (logand (ash version -8) #xFF)) (incf pos)
-      (setf (aref payload pos) (logand version #xFF)) (incf pos)
-      (replace payload (handshake-state-server-random state) :start1 pos)
-      (incf pos 32)
-      (setf (aref payload pos) (length session-id))
-      (incf pos)
-      (replace payload session-id :start1 pos)
-      (incf pos (length session-id))
-      (replace payload cipher-suite-bytes :start1 pos)
-      (incf pos 2)
-      (setf (aref payload pos) #x00) (incf pos)
-      (when extensions-bytes
-        (setf (aref payload pos) (logand (ash (length extensions-bytes) -8) #xFF)) (incf pos)
-        (setf (aref payload pos) (logand (length extensions-bytes) #xFF)) (incf pos)
-        (replace payload extensions-bytes :start1 pos))
-      (encode-handshake +handshake-server-hello+ payload))))
+                      (or (handshake-state-version state) #x0303)))
+         (extensions-bytes (server-hello-extension-bytes state tls13-p))
+         (ext-field-len (if extensions-bytes
+                            (+ 2 (length extensions-bytes))
+                            0))
+         (payload (make-array (+ 2 32 1 (length session-id) 2 1 ext-field-len)
+                              :element-type '(unsigned-byte 8)))
+         (pos (%put-be16 payload 0 version)))
+    (replace payload (handshake-state-server-random state) :start1 pos)
+    (incf pos 32)
+    (setf (aref payload pos) (length session-id))
+    (replace payload session-id :start1 (1+ pos))
+    (incf pos (+ 1 (length session-id)))
+    (replace payload (encode-cipher-suite (handshake-state-cipher-suite state))
+             :start1 pos)
+    (setf (aref payload (+ pos 2)) #x00)   ; compression method: null
+    (incf pos 3)
+    (when extensions-bytes
+      (setf pos (%put-be16 payload pos (length extensions-bytes)))
+      (replace payload extensions-bytes :start1 pos))
+    (encode-handshake +handshake-server-hello+ payload)))
 
 (defun encode-cipher-suite (suite)
   "Encode cipher suite to 2 bytes."
@@ -734,14 +729,16 @@ means we are requesting a ticket; non-empty data contains a ticket to resume."
     (encode-handshake +handshake-encrypted-extensions+ payload)))
 
 (defun %ub8-vector (values)
-  "VECTORS as one (unsigned-byte 8) vector, whatever their element type."
+  "VECTORS concatenated into one (unsigned-byte 8) vector, in order.
+The running offset has to be a plain binding: a LOOP `for` variable is
+reassigned by the loop on every iteration, so incrementing one there silently
+overwrites each chunk at position 0, 1, 2, ... instead of after the last one."
   (let ((out (make-array (reduce #'+ values :key #'length :initial-value 0)
-                         :element-type '(unsigned-byte 8))))
-    (loop for value in values
-          for pos from 0
-          do (replace out value :start1 pos)
-             (incf pos (length value)))
-    out))
+                         :element-type '(unsigned-byte 8)))
+        (pos 0))
+    (dolist (value values out)
+      (replace out value :start1 pos)
+      (incf pos (length value)))))
 
 (defun tls13-cert-entry-extensions (ocsp)
   "The per-certificate extension block, optionally stapling an OCSP response.
@@ -1213,13 +1210,18 @@ Returns (values entries-alist new-pos)."
         (values (+ pos ext-len) result))))
 
 (defun %parse-alpn (payload pos ext-len result)
-  (declare (ignore ext-len))
-  (let ((list-len (%be16 payload pos))
-        (p (+ pos 2)))
-    (multiple-value-bind (protocols new-pos)
+  "Parse an ALPN extension body. Returns (values new-pos new-result).
+Always advances exactly EXT-LEN bytes: the loop in parse-tls13-extensions
+relies on that, and re-deriving the end from the inner list length let a
+mismatched length field shift every following extension."
+  (let* ((has-list-len (>= ext-len 2))
+         (list-len (if has-list-len (%be16 payload pos) 0))
+         (p (if has-list-len (+ pos 2) pos)))
+    (multiple-value-bind (protocols ignored)
         (%parse-alpn-extension payload p list-len)
+      (declare (ignore ignored))
       (setf (getf result :alpn) protocols)
-      (values new-pos result))))
+      (values (+ pos ext-len) result))))
 
 (defvar *tls13-ext-parsers*
   `((,+ext-status-request+ . ,#'%parse-status-request)
@@ -1395,70 +1397,49 @@ Returns (values entries-alist new-pos)."
 
 ;;; ServerHello extensions
 
-(defun encode-server-hello-extensions (alpn-protocol &optional tls13-key-share psk-accepted)
-  "Encode ServerHello extensions. Returns raw extension TLVs without length prefix.
+(defun server-hello-key-share-extension (tls13-key-share)
+  "server key_share in ServerHello form. For HRR the key is empty and we
+emit just the 2-byte selected group, as OpenSSL does."
+  (if (zerop (length (cdr tls13-key-share)))
+      (encode-extension +ext-key-share+
+                        (vector (ldb (byte 8 8) (car tls13-key-share))
+                                (ldb (byte 8 0) (car tls13-key-share))))
+      (encode-key-share-extension (list tls13-key-share) t)))
+
+(defun server-hello-common-extensions (alpn-protocol psk-accepted tls13-p)
+  "The ServerHello extensions that are not TLS 1.3 specific, in wire order."
+  (let ((exts nil))
+    ;; RFC 5746 secure renegotiation, server hello form: one zero byte.
+    ;; Not permitted in a TLS 1.3 ServerHello.
+    (unless tls13-p
+      (push (encode-extension #xff01 (vector 0)) exts))
+    (when alpn-protocol
+      (push (encode-alpn-extension-for-server-hello alpn-protocol) exts))
+    (when psk-accepted
+      (push (encode-pre-shared-key-extension-server 0) exts))
+    (nreverse exts)))
+
+(defun server-hello-tls13-extensions (tls13-key-share)
+  "supported_versions confirming TLS 1.3, then the server key share."
+  (list (encode-extension +ext-supported-versions+ (vector #x03 #x04))
+        (server-hello-key-share-extension tls13-key-share)))
+
+(defun encode-server-hello-extensions (alpn-protocol &optional tls13-key-share
+                                                              psk-accepted)
+  "Encode ServerHello extensions. Returns raw extension TLVs without length prefix,
+or NIL when there are none.
+ALPN-PROTOCOL is the selected protocol, if any.
 TLS13-KEY-SHARE is (group . key-exchange) for TLS 1.3.
 PSK-ACCEPTED adds the pre_shared_key extension selecting identity 0."
-  (let ((extensions nil)
-        (total-len 0))
-    ;; RFC 5746 secure renegotiation (server hello form, one zero byte).
-    ;; Only for TLS <= 1.2; not permitted in a TLS 1.3 ServerHello.
-    (unless tls13-key-share
-      (let ((ri-ext (encode-extension #xff01 (vector 0))))
-        (push ri-ext extensions)
-        (incf total-len (length ri-ext))))
-    (when alpn-protocol
-      (let ((alpn-ext (encode-alpn-extension-for-server-hello alpn-protocol)))
-        (push alpn-ext extensions)
-        (incf total-len (length alpn-ext))))
-    (when psk-accepted
-      (let ((psk-ext (encode-pre-shared-key-extension-server 0)))
-        (push psk-ext extensions)
-        (incf total-len (length psk-ext))))
-    (when tls13-key-share
-      ;; supported_versions confirming TLS 1.3
-      (let ((sv-ext (encode-extension +ext-supported-versions+
-                                      (vector #x03 #x04))))
-        (push sv-ext extensions)
-        (incf total-len (length sv-ext)))
-      ;; server key_share (ServerHello form). For HRR (empty key) emit
-      ;; just the 2-byte selected group like OpenSSL does.
-      (let ((ks-ext (if (zerop (length (cdr tls13-key-share)))
-                        (encode-extension +ext-key-share+
-                                          (vector (ldb (byte 8 8) (car tls13-key-share))
-                                                  (ldb (byte 8 0) (car tls13-key-share))))
-                        (encode-key-share-extension
-                         (list tls13-key-share)
-                         t))))
-        (push ks-ext extensions)
-        (incf total-len (length ks-ext))))
-    (when extensions
-      (let ((result (make-array total-len :element-type '(unsigned-byte 8)))
-            (pos 0))
-        (dolist (ext extensions)
-          (replace result ext :start1 pos)
-          (incf pos (length ext)))
-        result))))
+  (let ((exts (append (server-hello-common-extensions
+                       alpn-protocol psk-accepted (and tls13-key-share t))
+                      (when tls13-key-share
+                        (server-hello-tls13-extensions tls13-key-share)))))
+    (when exts (%ub8-vector exts))))
 
 (defun encode-alpn-extension-for-server-hello (protocol)
-  "Encode ALPN extension for ServerHello (with selected protocol).
-Uses fill-pointer + char-code loop to avoid flexi-streams:string-to-octets
-allocation, matching the speed of cl-ssl-ffi's encode-alpn-protocols."
-  (let* ((proto-data
-           (loop with v = (make-array 0 :element-type (quote (unsigned-byte 8))
-                                            :adjustable t :fill-pointer 0)
-                 for ch across protocol
-                 do (vector-push-extend (char-code ch) v)
-                 finally (vector-push-extend (length protocol) v)
-                 return v))
-         (proto-data-len (fill-pointer proto-data))
-         (ext-len (+ 2 proto-data-len))
-         (payload (make-array (+ 2 2 ext-len) :element-type (quote (unsigned-byte 8)))))
-    (setf (aref payload 0) #x00
-          (aref payload 1) #x10
-          (aref payload 2) (logand (ash ext-len -8) #xFF)
-          (aref payload 3) (logand ext-len #xFF)
-          (aref payload 4) (logand (ash proto-data-len -8) #xFF)
-          (aref payload 5) (logand proto-data-len #xFF))
-    (replace payload proto-data :start1 6)
-    payload))
+  "Encode ALPN extension for ServerHello with the single selected protocol.
+The ClientHello encoder already builds the wire form correctly, and a
+ServerHello list is the same shape with a single entry, so share it rather
+than hand-rolling the length fields a second time."
+  (encode-alpn (list protocol)))
