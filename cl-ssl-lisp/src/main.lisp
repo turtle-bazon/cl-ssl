@@ -637,142 +637,150 @@ Skips compatibility ChangeCipherSpec records (sent by OpenSSL around HRR)."
       (when (and payload (= (aref payload 0) cl-ssl.handshake::+handshake-server-hello-done+))
         (cl-ssl.handshake:append-handshake-message hs-state payload)))))
 
+(defun tls-client-init-state (ctx hs-state)
+  "Fill in the client handshake state we know before the ClientHello goes out:\nhighest version we offer, our random, the first ALPN protocol, the SNI\nhostname, and any pending PSK resumption offer. The PSK has to be set\nbefore the ClientHello is encoded: the binder needs the hash type, which on\nresumption comes from the cached session's cipher suite."
+  (let ((max-version (loop for p in (tls-context-protocols ctx)
+                           maximize (case p
+                                      (:tls-1.0 #x0301)
+                                      (:tls-1.1 #x0302)
+                                      (:tls-1.2 #x0303)
+                                      (:tls-1.3 #x0304)
+                                      (otherwise 0)))))
+    (setf (cl-ssl.handshake::handshake-state-version hs-state)
+          (or (and (plusp max-version) max-version) #x0303)))
+  (setf (cl-ssl.handshake::handshake-state-client-random hs-state)
+        (cl-ssl.crypto:generate-random-bytes 32))
+  (when (tls-context-alpn-protocols ctx)
+    (setf (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state)
+          (first (tls-context-alpn-protocols ctx))))
+  (when (tls-context-hostname ctx)
+    (setf (cl-ssl.handshake::handshake-state-hostname hs-state)
+          (tls-context-hostname ctx)))
+  ;; Pending PSK resumption offer: populate state BEFORE the CH is built
+  ;; (the binder computation inside encode-client-hello needs the hash
+  ;; type, which on resumption comes from the cached session's suite).
+  (let ((pending (tls-context-pending-psk ctx)))
+    (when pending
+      ;; Record the offer on its own. The PSK itself is cleared below if the
+      ;; server does not select it, so asking about it afterwards reports the
+      ;; outcome rather than whether we offered.
+      (setf (cl-ssl.handshake::handshake-state-tls13-psk-offered hs-state) t)
+      (setf (cl-ssl.handshake::handshake-state-tls13-psk hs-state)
+            (getf pending :psk)
+            (cl-ssl.handshake::handshake-state-tls13-psk-ticket hs-state)
+            (ironclad:hex-string-to-byte-array (getf pending :ticket-hex))
+            (cl-ssl.handshake::handshake-state-tls13-psk-age-add hs-state)
+            (or (getf pending :age-add) #(0 0 0 0))
+            (cl-ssl.handshake::handshake-state-tls13-psk-issue-time hs-state)
+            (or (getf pending :issue-time) (get-universal-time)))
+      (when (getf pending :cipher-suite)
+        (setf (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)
+              (tls13-suite-hash-type (getf pending :cipher-suite)))))
+    (setf (tls-context-pending-psk ctx) nil))
+)
+
+(defun tls-client-maybe-hello-retry-request (ctx stream hs-state)
+  "Handle a TLS 1.3 HelloRetryRequest, if the server sent one."
+  (when (and (= (cl-ssl.handshake::handshake-state-version hs-state) #x0304)
+             (cl-ssl.handshake::handshake-state-tls13-hrr hs-state))
+    ;; RFC 8446 Section 4.4.1: replace CH1 in the transcript with the
+    ;; synthetic message_hash entry before appending CH2.
+    (let* ((msgs (cl-ssl.handshake::handshake-state-handshake-messages hs-state))
+           (vec (make-array (length msgs) :element-type '(unsigned-byte 8))))
+      (dotimes (i (length vec)) (setf (aref vec i) (aref msgs i)))
+      ;; locate the HelloRetryRequest (the last server_hello message)
+      (let ((pos 0) (hrr-start nil))
+        (loop while (< pos (length vec))
+              do (let* ((htype (aref vec pos))
+                        (hlen (+ (* 256 (aref vec (+ pos 1)))
+                                 (* 256 (aref vec (+ pos 2)))
+                                 (aref vec (+ pos 3)))))
+                   (when (= htype 2) (setf hrr-start pos))
+                   (incf pos (+ 4 hlen))))
+        (when hrr-start
+          (cl-ssl.handshake::tls13-apply-hrr-transcript
+           hs-state (subseq vec hrr-start)
+           (cl-ssl.crypto:cipher-suite-prf-hash
+            (or (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+                #xC02F))))))
+    (let* ((group (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state))
+           (curve (tls13-group-keyword group)))
+      (multiple-value-bind (priv pub)
+          (cl-ssl.crypto:ecdh-generate-key curve)
+        ;; replace ALL shares with just the requested group; also clear
+        ;; the negotiated suite so the resent CH offers the full list
+        ;; again (RFC 8446 requires CH#2 suites to include the shared one)
+        (setf (cl-ssl.handshake::handshake-state-tls13-key-share-private hs-state)
+              (list (cons group priv))
+              (cl-ssl.handshake::handshake-state-tls13-key-share-public hs-state)
+              (list (cons group pub))
+              (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
+              group
+              (cl-ssl.handshake::handshake-state-tls13-hrr hs-state)
+              t
+              (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+              nil)
+        ;; send CH#2 and read the real ServerHello
+        (send-handshake-record stream hs-state
+                               (cl-ssl.handshake::encode-client-hello hs-state))
+        (read-server-hello-for-client stream hs-state ctx)
+        ;; CH#2 done; clear the HRR flag
+        (setf (cl-ssl.handshake::handshake-state-tls13-hrr hs-state) nil))))
+)
+
+(defun tls-client-finish-pre13 (ctx stream hs-state)
+  "The TLS 1.2 and earlier flow once the ServerHello has been read."
+        (process-server-certificate stream hs-state ctx)
+        (let ((negotiated-suite (cl-ssl.handshake::handshake-state-cipher-suite hs-state))
+              (version (cl-ssl.handshake::handshake-state-version hs-state)))
+          ;; ServerKeyExchange is only sent for ECDHE suites, not for RSA
+          (when (ecdhe-cipher-suite-p negotiated-suite)
+            (process-server-key-exchange stream hs-state))
+          (read-server-hello-done stream hs-state)
+          (cond
+            ((rsa-cipher-suite-p negotiated-suite)
+             ;; RSA key exchange: encrypt pre-master secret with server's RSA public key
+             (let* ((pre-master-secret (cl-ssl.crypto:generate-pre-master-secret version))
+                    (server-pub (cl-ssl.handshake::handshake-state-server-key-pub hs-state))
+                    (encrypted-pms (cl-ssl.crypto:rsa-encrypt-pre-master-secret
+                                    server-pub pre-master-secret))
+                    (master-secret (derive-keys
+                                    hs-state negotiated-suite pre-master-secret ctx version)))
+               (send-client-key-exchange-rsa stream hs-state encrypted-pms)
+               (send-client-finished stream hs-state ctx master-secret version)
+               (read-server-changespec-and-finished stream hs-state ctx master-secret version)))
+            ((ecdhe-cipher-suite-p negotiated-suite)
+             ;; ECDHE key exchange: generate ECDH key pair and perform key agreement
+             (let ((group (curve-id-to-group
+                           (or (cl-ssl.handshake::handshake-state-server-curve hs-state)
+                               #x0017))))
+             (multiple-value-bind (private-key-x public-key-bytes)
+                 (cl-ssl.crypto:ecdh-generate-key group)
+               (setf (cl-ssl.handshake::handshake-state-private-key hs-state) private-key-x)
+               (let* ((pre-master-secret (cl-ssl.crypto:ecdh-agree
+                                          private-key-x
+                                          (cl-ssl.handshake::handshake-state-shared-secret hs-state)
+                                          group))
+                      (master-secret (derive-keys
+                                       hs-state negotiated-suite pre-master-secret ctx version)))
+                 (send-client-key-exchange stream hs-state public-key-bytes)
+                 (send-client-finished stream hs-state ctx master-secret version)
+                 (read-server-changespec-and-finished stream hs-state ctx master-secret version)))))
+            (t (error "Unsupported cipher suite: ~A" negotiated-suite))))
+)
+
 (defun tls-client-handshake (ctx stream)
   "Perform client-side TLS handshake."
   (let ((hs-state (tls-context-handshake-state ctx)))
-    ;; Set max supported version (highest in context protocols)
-    (let ((max-version (loop for p in (tls-context-protocols ctx)
-                             maximize (case p
-                                        (:tls-1.0 #x0301)
-                                        (:tls-1.1 #x0302)
-                                        (:tls-1.2 #x0303)
-                                        (:tls-1.3 #x0304)
-                                        (otherwise 0)))))
-      (setf (cl-ssl.handshake::handshake-state-version hs-state)
-            (or (and (plusp max-version) max-version) #x0303)))
-    (setf (cl-ssl.handshake::handshake-state-client-random hs-state)
-          (cl-ssl.crypto:generate-random-bytes 32))
-    (when (tls-context-alpn-protocols ctx)
-      (setf (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state)
-            (first (tls-context-alpn-protocols ctx))))
-    (when (tls-context-hostname ctx)
-      (setf (cl-ssl.handshake::handshake-state-hostname hs-state)
-            (tls-context-hostname ctx)))
-    ;; Pending PSK resumption offer: populate state BEFORE the CH is built
-    ;; (the binder computation inside encode-client-hello needs the hash
-    ;; type, which on resumption comes from the cached session's suite).
-    (let ((pending (tls-context-pending-psk ctx)))
-      (when pending
-        ;; Record the offer on its own. The PSK itself is cleared below if the
-        ;; server does not select it, so asking about it afterwards reports the
-        ;; outcome rather than whether we offered.
-        (setf (cl-ssl.handshake::handshake-state-tls13-psk-offered hs-state) t)
-        (setf (cl-ssl.handshake::handshake-state-tls13-psk hs-state)
-              (getf pending :psk)
-              (cl-ssl.handshake::handshake-state-tls13-psk-ticket hs-state)
-              (ironclad:hex-string-to-byte-array (getf pending :ticket-hex))
-              (cl-ssl.handshake::handshake-state-tls13-psk-age-add hs-state)
-              (or (getf pending :age-add) #(0 0 0 0))
-              (cl-ssl.handshake::handshake-state-tls13-psk-issue-time hs-state)
-              (or (getf pending :issue-time) (get-universal-time)))
-        (when (getf pending :cipher-suite)
-          (setf (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)
-                (tls13-suite-hash-type (getf pending :cipher-suite)))))
-      (setf (tls-context-pending-psk ctx) nil))
+    (tls-client-init-state ctx hs-state)
     (send-handshake-record stream hs-state
                            (cl-ssl.handshake::encode-client-hello hs-state))
     (read-server-hello-for-client stream hs-state ctx)
-    ;; TLS 1.3 HelloRetryRequest: the server picked a group we did not
-    ;; offer a share for. Replace our key shares with one for that group,
-    ;; resend the ClientHello, and read the real ServerHello.
-    (when (and (= (cl-ssl.handshake::handshake-state-version hs-state) #x0304)
-               (cl-ssl.handshake::handshake-state-tls13-hrr hs-state))
-      ;; RFC 8446 Section 4.4.1: replace CH1 in the transcript with the
-      ;; synthetic message_hash entry before appending CH2.
-      (let* ((msgs (cl-ssl.handshake::handshake-state-handshake-messages hs-state))
-             (vec (make-array (length msgs) :element-type '(unsigned-byte 8))))
-        (dotimes (i (length vec)) (setf (aref vec i) (aref msgs i)))
-        ;; locate the HelloRetryRequest (the last server_hello message)
-        (let ((pos 0) (hrr-start nil))
-          (loop while (< pos (length vec))
-                do (let* ((htype (aref vec pos))
-                          (hlen (+ (* 256 (aref vec (+ pos 1)))
-                                   (* 256 (aref vec (+ pos 2)))
-                                   (aref vec (+ pos 3)))))
-                     (when (= htype 2) (setf hrr-start pos))
-                     (incf pos (+ 4 hlen))))
-          (when hrr-start
-            (cl-ssl.handshake::tls13-apply-hrr-transcript
-             hs-state (subseq vec hrr-start)
-             (cl-ssl.crypto:cipher-suite-prf-hash
-              (or (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
-                  #xC02F))))))
-      (let* ((group (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state))
-             (curve (cond ((= group cl-ssl.handshake::+group-x25519+) :x25519)
-                          ((= group cl-ssl.handshake::+group-secp384r1+) :secp384r1)
-                          (t :secp256r1))))
-        (multiple-value-bind (priv pub)
-            (cl-ssl.crypto:ecdh-generate-key curve)
-          ;; replace ALL shares with just the requested group; also clear
-          ;; the negotiated suite so the resent CH offers the full list
-          ;; again (RFC 8446 requires CH#2 suites to include the shared one)
-          (setf (cl-ssl.handshake::handshake-state-tls13-key-share-private hs-state)
-                (list (cons group priv))
-                (cl-ssl.handshake::handshake-state-tls13-key-share-public hs-state)
-                (list (cons group pub))
-                (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
-                group
-                (cl-ssl.handshake::handshake-state-tls13-hrr hs-state)
-                t
-                (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
-                nil)
-          ;; send CH#2 and read the real ServerHello
-          (send-handshake-record stream hs-state
-                                 (cl-ssl.handshake::encode-client-hello hs-state))
-          (read-server-hello-for-client stream hs-state ctx)
-          ;; CH#2 done; clear the HRR flag
-          (setf (cl-ssl.handshake::handshake-state-tls13-hrr hs-state) nil))))
-    ;; TLS 1.3 has a completely different flow after ServerHello
+    (tls-client-maybe-hello-retry-request ctx stream hs-state)
+    ;; TLS 1.3 has a completely different flow after ServerHello.
     (if (= (cl-ssl.handshake::handshake-state-version hs-state) #x0304)
         (tls13-client-handshake ctx stream)
-        (progn
-          (process-server-certificate stream hs-state ctx)
-          (let ((negotiated-suite (cl-ssl.handshake::handshake-state-cipher-suite hs-state))
-                (version (cl-ssl.handshake::handshake-state-version hs-state)))
-            ;; ServerKeyExchange is only sent for ECDHE suites, not for RSA
-            (when (ecdhe-cipher-suite-p negotiated-suite)
-              (process-server-key-exchange stream hs-state))
-            (read-server-hello-done stream hs-state)
-            (cond
-              ((rsa-cipher-suite-p negotiated-suite)
-               ;; RSA key exchange: encrypt pre-master secret with server's RSA public key
-               (let* ((pre-master-secret (cl-ssl.crypto:generate-pre-master-secret version))
-                      (server-pub (cl-ssl.handshake::handshake-state-server-key-pub hs-state))
-                      (encrypted-pms (cl-ssl.crypto:rsa-encrypt-pre-master-secret
-                                      server-pub pre-master-secret))
-                      (master-secret (derive-keys
-                                      hs-state negotiated-suite pre-master-secret ctx version)))
-                 (send-client-key-exchange-rsa stream hs-state encrypted-pms)
-                 (send-client-finished stream hs-state ctx master-secret version)
-                 (read-server-changespec-and-finished stream hs-state ctx master-secret version)))
-              ((ecdhe-cipher-suite-p negotiated-suite)
-               ;; ECDHE key exchange: generate ECDH key pair and perform key agreement
-               (let ((group (curve-id-to-group
-                             (or (cl-ssl.handshake::handshake-state-server-curve hs-state)
-                                 #x0017))))
-               (multiple-value-bind (private-key-x public-key-bytes)
-                   (cl-ssl.crypto:ecdh-generate-key group)
-                 (setf (cl-ssl.handshake::handshake-state-private-key hs-state) private-key-x)
-                 (let* ((pre-master-secret (cl-ssl.crypto:ecdh-agree
-                                            private-key-x
-                                            (cl-ssl.handshake::handshake-state-shared-secret hs-state)
-                                            group))
-                        (master-secret (derive-keys
-                                         hs-state negotiated-suite pre-master-secret ctx version)))
-                   (send-client-key-exchange stream hs-state public-key-bytes)
-                   (send-client-finished stream hs-state ctx master-secret version)
-                   (read-server-changespec-and-finished stream hs-state ctx master-secret version)))))
-              (t (error "Unsupported cipher suite: ~A" negotiated-suite))))))
+        (tls-client-finish-pre13 ctx stream hs-state))
     ctx))
 
 ;;; TLS 1.3 handshake (RFC 8446)
