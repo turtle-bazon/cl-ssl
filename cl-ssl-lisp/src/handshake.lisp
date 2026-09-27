@@ -255,6 +255,27 @@ BUFFER must be at least (+ 4 (length payload)) long."
       (replace bytes payload :start1 4)
       bytes)))
 
+(declaim (inline %be16 %be24 %put-be16 %put-be24))
+
+(defun %put-be16 (vec pos n)
+  "Write N as unsigned 16-bit big-endian into VEC at POS. Returns the new POS."
+  (declare (type (simple-array (unsigned-byte 8) (*)) vec)
+           (type fixnum pos)
+           (optimize (speed 3) (safety 0)))
+  (setf (aref vec pos) (logand (ash n -8) #xFF)
+        (aref vec (1+ pos)) (logand n #xFF))
+  (+ pos 2))
+
+(defun %put-be24 (vec pos n)
+  "Write N as unsigned 24-bit big-endian into VEC at POS. Returns the new POS."
+  (declare (type (simple-array (unsigned-byte 8) (*)) vec)
+           (type fixnum pos)
+           (optimize (speed 3) (safety 0)))
+  (setf (aref vec pos) (logand (ash n -16) #xFF)
+        (aref vec (1+ pos)) (logand (ash n -8) #xFF)
+        (aref vec (+ pos 2)) (logand n #xFF))
+  (+ pos 3))
+
 (declaim (inline %be16 %be24))
 (defun %be16 (vec pos)
   "Read unsigned 16-bit big-endian integer from VEC at POS."
@@ -712,68 +733,65 @@ means we are requesting a ticket; non-empty data contains a ticket to resume."
       (replace payload ext-data :start1 2))
     (encode-handshake +handshake-encrypted-extensions+ payload)))
 
+(defun %ub8-vector (values)
+  "VECTORS as one (unsigned-byte 8) vector, whatever their element type."
+  (let ((out (make-array (reduce #'+ values :key #'length :initial-value 0)
+                         :element-type '(unsigned-byte 8))))
+    (loop for value in values
+          for pos from 0
+          do (replace out value :start1 pos)
+             (incf pos (length value)))
+    out))
+
+(defun tls13-cert-entry-extensions (ocsp)
+  "The per-certificate extension block, optionally stapling an OCSP response.
+An entry with no OCSP is the two zero bytes of an empty extension list."
+  (if ocsp
+      ;; RFC 8446 4.4.2.1: the extension carries CertificateStatus directly,
+      ;; so the response sits in an OCSPResponse vector of its own.
+      (let ((ext (encode-extension +ext-status-request+
+                                   (%ub8-vector (list (vector 1) ocsp)))))
+        (%put-be16-prefix ext))
+      (make-array 2 :element-type '(unsigned-byte 8))))
+
+(defun %put-be16-prefix (bytes)
+  "BYTES preceded by their length as an unsigned 16-bit vector."
+  (%ub8-vector (list (vector (ldb (byte 8 8) (length bytes))
+                            (ldb (byte 8 0) (length bytes)))
+                     bytes)))
+
+(defun tls13-cert-entry (cert)
+  "One CertificateEntry: the DER, then the per-certificate extensions.
+CERT is a bare DER vector or a plist (:der bytes :ocsp response)."
+  (let* ((der (if (consp cert) (getf cert :der) cert))
+         (ocsp (when (consp cert) (getf cert :ocsp)))
+         (exts (tls13-cert-entry-extensions ocsp))
+         (entry-len (+ 3 (length der) (length exts)))
+         (entry (make-array entry-len :element-type '(unsigned-byte 8)))
+         (pos (%put-be24 entry 0 (length der))))
+    (replace entry der :start1 pos)
+    (replace entry exts :start1 (+ pos (length der)))
+    entry))
+
 (defun encode-tls13-certificate (cert-list &optional (context #()))
   "Encode TLS 1.3 Certificate message.
-CERT-LIST is a list of DER-encoded certificates.
+CERT-LIST is a list of DER-encoded certificates, or plists
+(:der bytes :ocsp response) to staple a per-certificate status.
 CONTEXT is the request_context (empty for now)."
-  (let ((certs-data nil)
-        (total-len 0))
-    ;; Build certificate entries. An entry may be a bare DER vector or a
-    ;; plist (:der bytes :ocsp ocsp-response); the latter staples the OCSP
-    ;; response as a status_request per-certificate extension
-    ;; (RFC 8446 Section 4.4.2.1).
-    (dolist (cert cert-list)
-      (let* ((cert-bytes (if (and (consp cert) (getf cert :der))
-                             (getf cert :der)
-                             cert))
-             (ocsp (when (and (consp cert) (listp cert)) (getf cert :ocsp)))
-             (status-ext
-               (when ocsp
-                 (let* ((status (concatenate '(vector (unsigned-byte 8))
-                                             (vector 1)
-                                             (vector (ldb (byte 8 16) (length ocsp))
-                                                     (ldb (byte 8 8) (length ocsp))
-                                                     (ldb (byte 8 0) (length ocsp)))
-                                             ocsp))
-                        ;; per-cert ext carries CertificateStatus directly
-                        (data status))
-                   (encode-extension +ext-status-request+ data))))
-             (exts (if status-ext
-                       (concatenate '(vector (unsigned-byte 8))
-                                    (vector (ldb (byte 8 8) (length status-ext))
-                                            (ldb (byte 8 0) (length status-ext)))
-                                    status-ext)
-                       (make-array 2 :element-type '(unsigned-byte 8))))
-             (entry-len (+ 3 (length cert-bytes) (length exts))))
-        (let ((entry (make-array entry-len :element-type '(unsigned-byte 8)))
-              (pos 0))
-          ;; Certificate length (3 bytes)
-          (setf (aref entry pos) (logand (ash (length cert-bytes) -16) #xFF)) (incf pos)
-          (setf (aref entry pos) (logand (ash (length cert-bytes) -8) #xFF)) (incf pos)
-          (setf (aref entry pos) (logand (length cert-bytes) #xFF)) (incf pos)
-          ;; Certificate
-          (replace entry cert-bytes :start1 pos) (incf pos (length cert-bytes))
-          ;; Per-certificate extensions (may carry stapled OCSP)
-          (replace entry exts :start1 pos) (incf pos (length exts))
-          (push entry certs-data)
-          (incf total-len entry-len))))
-    ;; Build payload: request_context_len(1) + context + certs_len(3) + entries
-    (let ((payload (make-array (+ 1 (length context) 3 total-len)
-                               :element-type '(unsigned-byte 8)))
-          (pos 0))
-      ;; Request context length
-      (setf (aref payload pos) (length context)) (incf pos)
-      ;; Context
-      (when (> (length context) 0)
-        (replace payload context :start1 pos) (incf pos (length context)))
-      ;; Certificate list length (3 bytes)
-      (setf (aref payload pos) (logand (ash total-len -16) #xFF)) (incf pos)
-      (setf (aref payload pos) (logand (ash total-len -8) #xFF)) (incf pos)
-      (setf (aref payload pos) (logand total-len #xFF)) (incf pos)
-      ;; Certificate entries
-      (dolist (entry (nreverse certs-data))
-        (replace payload entry :start1 pos) (incf pos (length entry)))
-      (encode-handshake +handshake-certificate+ payload))))
+  (let* ((entries (mapcar #'tls13-cert-entry cert-list))
+         (total-len (reduce #'+ entries :key #'length :initial-value 0))
+         (payload (make-array (+ 1 (length context) 3 total-len)
+                              :element-type '(unsigned-byte 8)))
+         (pos (if (zerop (length context))
+                  (progn (setf (aref payload 0) 0) 1)
+                  (progn (setf (aref payload 0) (length context))
+                         (replace payload context :start1 1)
+                         (+ 1 (length context))))))
+    (setf pos (%put-be24 payload pos total-len))
+    (dolist (entry entries entry)
+      (replace payload entry :start1 pos)
+      (incf pos (length entry)))
+    (encode-handshake +handshake-certificate+ payload)))
 
 (defun encode-psk-key-exchange-modes-extension (modes)
   "Encode psk_key_exchange_modes extension. MODES is a list of 1-byte IDs
