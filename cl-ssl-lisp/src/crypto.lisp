@@ -501,7 +501,12 @@ reused buffer)."
     (setf (aref j0 15) 1)
     j0))
 
-(defun aes-128-gcm-encrypt-in-place (key iv data &optional aad &key (end (length data)) (start 0))
+;; AAD is a plain positional argument in all three of these. They used to
+;; declare it &optional and then follow the lambda list with &key, which is not
+;; a valid lambda list at all: the AAD a caller passed in the fourth (or sixth)
+;; position had no defined meaning, so the GCM additional-authenticated-data
+;; for the record depended on how the implementation happened to read it.
+(defun aes-128-gcm-encrypt-in-place (key iv data aad &key (end (length data)) (start 0))
   "Encrypt DATA in place with AES-128-GCM; DATA becomes the ciphertext.
  Operates on the byte range [START, END). Returns (values data tag)."
   (let* ((h (compute-aes-ecb-block key (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
@@ -541,7 +546,7 @@ Returns DATA, or NIL on authentication failure."
   "Decrypt AES-128-GCM ciphertext. Returns plaintext or NIL on auth failure."
   (aes-128-gcm-decrypt-in-place key iv (copy-seq ciphertext) tag aad))
 
-(defun aes-256-gcm-encrypt-in-place (key iv data &optional aad &key (end (length data)) (start 0))
+(defun aes-256-gcm-encrypt-in-place (key iv data aad &key (end (length data)) (start 0))
   "AES-256-GCM. Same logic as AES-128; Ironclad auto-detects key size."
   (aes-128-gcm-encrypt-in-place key iv data aad :end end :start start))
 
@@ -1303,7 +1308,7 @@ set of arrays across all threads, corrupting concurrent GHASH computations."
             (logior (ash (aref acc 12) 24) (ash (aref acc 13) 16)
                     (ash (aref acc 14) 8)  (aref acc 15)))))
 
-(defun tls13-record-encrypt (key iv seq-num content-type data &optional aead &key work-buffer (data-start 0) data-len (work-offset 0))
+(defun tls13-record-encrypt (key iv seq-num content-type data aead &key work-buffer (data-start 0) data-len (work-offset 0))
   "TLS 1.3 record protection (RFC 8446 Section 5.2). GCM suites use a fast
 path: per-key cached H/tables, thread-local scratch buffers, tag assembled
 directly into BUF. With WORK-BUFFER large enough the output is built there
