@@ -401,8 +401,10 @@ also offered, filtered by negotiated version. Errors if none match."
     (unless cipher-suite (error "No common cipher suite"))
     cipher-suite))
 
-(defun read-client-hello (stream hs-state ctx)
-  "Read and process ClientHello. Returns cipher-suite and client-hello plist."
+(defun client-hello-payload (stream)
+  "Read one record and check it carries a ClientHello.
+Returns (values full-payload body): FULL-PAYLOAD includes the 4-byte handshake
+header, which the transcript needs, and BODY is the ClientHello proper."
   (let* ((record (cl-ssl.record::decode-record stream))
          (payload (cl-ssl.record::tls-record-payload record)))
     (unless record (error "Failed to read ClientHello"))
@@ -410,121 +412,129 @@ also offered, filtered by negotiated version. Errors if none match."
       (error "Expected handshake record"))
     (unless (= (aref payload 0) cl-ssl.handshake::+handshake-client-hello+)
       (error "Expected ClientHello"))
-    (let ((ch-payload (subseq payload 4)))
-      ;; Transcript uses the FULL handshake message including 4-byte header
-      (cl-ssl.handshake:append-handshake-message hs-state payload)
-      (let ((client-hello (cl-ssl.handshake::decode-client-hello ch-payload)))
-        (setf (cl-ssl.handshake::handshake-state-client-random hs-state)
-              (getf client-hello :client-random))
-        ;; Track status_request so we can staple an OCSP response
-        (let ((exts (getf client-hello :extensions)))
-          (when exts
-            (setf (cl-ssl.handshake::handshake-state-tls13-client-status-request
-                   hs-state)
-                  (and (getf exts :status-request) t))))
-        ;; Negotiate version: prefer supported_versions extension (TLS 1.3+),
-        ;; fall back to legacy_version field
-        (let* ((client-version (getf client-hello :version))
-               (supported-versions (getf client-hello :supported-versions))
-               (negotiated-version
-                 (%negotiate-tls-version ctx client-version supported-versions)))
-          (unless negotiated-version
-            (error "No common TLS version (client max: #x~4,'0X)" client-version))
-          (setf (cl-ssl.handshake::handshake-state-version hs-state) negotiated-version)
-          ;; Echo client's legacy_session_id (RFC 8446 requires it)
-          (setf (cl-ssl.handshake::handshake-state-session-id hs-state)
-                (getf client-hello :session-id))
-          ;; TLS 1.3: store client key share for the highest-preference
-          ;; group we have in common (x25519 preferred over secp256r1)
-          (when (= negotiated-version #x0304)
-            (let ((shares (or (getf client-hello :key-shares)
-                              (list (getf client-hello :key-share)))))
-              (let ((ks (loop for group in (list cl-ssl.handshake::+group-x25519+
-                                                 cl-ssl.handshake::+group-secp256r1+)
-                              when (assoc group shares :test #'=)
-                                return it)))
-                (unless ks
-                  (error "No mutually supported key exchange group"))
-                (setf (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)
-                      (cdr ks))
-                (setf (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
-                      (car ks))))))
-        ;; Select cipher suite, filtering by negotiated version
-        ;; (TLS 1.3 suites are only valid for TLS 1.3 and vice versa)
-        (let* ((negotiated (cl-ssl.handshake::handshake-state-version hs-state))
-               (cipher-suite (%select-cipher-suite
-                              ctx negotiated
-                              (getf client-hello :cipher-suites))))
-          (setf (cl-ssl.handshake::handshake-state-cipher-suite hs-state) cipher-suite)
-          ;; TLS 1.3: hash type comes from the negotiated suite
-          (when (= (cl-ssl.handshake::handshake-state-version hs-state) #x0304)
-            (setf (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)
-                  (tls13-suite-hash-type cipher-suite))
-            ;; PSK resumption offer: verify binder against session cache
-            (let ((psk-offer (getf client-hello :pre-shared-key)))
-              (when psk-offer
-                (let* ((identities (getf psk-offer :identities))
-                       (binders (getf psk-offer :binders))
-                       (ticket (and identities (caar identities)))
-                       (cache (tls-context-session-cache ctx))
-                       (entry (and cache ticket
-                                   (gethash (bytes->hex-string ticket) cache))))
-                  (when (and entry binders (getf entry :psk))
-                    ;; The binder was computed with the hash of the session
-                    ;; being resumed, not of whatever suite this handshake just
-                    ;; picked, so take the hash from the cached suite. Using the
-                    ;; new one makes every resumption fail whenever the two
-                    ;; hashes differ.
-                    (let* ((cached-suite (getf entry :cipher-suite))
-                           (hash-type
-                             (if cached-suite
-                                 (tls13-suite-hash-type cached-suite)
-                                 (cl-ssl.handshake::handshake-state-tls13-hash-type
-                                  hs-state)))
-                           (hash-len (ecase hash-type (:sha256 32) (:sha384 48)))
-                           (psk (getf entry :psk))
-                           (early-secret
-                            (cl-ssl.crypto:tls13-extract-secret
-                             (make-array hash-len :element-type '(unsigned-byte 8)
-                                         :initial-element 0)
-                             psk hash-type))
-                           (finished-key
-                            (cl-ssl.crypto:tls13-compute-finished-key early-secret hash-type))
-                           ;; The binder transcript is the partial ClientHello
-                           ;; up to but not including the binders field
-                           ;; (RFC 8446 section 4.2.11.2). PAYLOAD is the whole
-                           ;; handshake message, header included, so what has
-                           ;; to come off the end is the binders length, the
-                           ;; binder length prefix and the binder value - three
-                           ;; bytes and the binder. Dropping only the binder
-                           ;; left those three in the hash, which is why no
-                           ;; resumption offer was ever accepted.
-                           (binder-len (length (first binders)))
-                           (prefix (subseq payload 0 (- (length payload)
-                                                        binder-len 3)))
-                           (th (ecase hash-type
-                                 (:sha256 (cl-ssl.crypto:sha256 prefix))
-                                 (:sha384 (cl-ssl.crypto:sha384 prefix))))
-                           (expected (ecase hash-type
-                                       (:sha256 (cl-ssl.crypto:hmac-sha256 finished-key th))
-                                       (:sha384 (cl-ssl.crypto:hmac-sha384 finished-key th)))))
-                      (when (equalp expected (first binders))
-                        ;; Accept resumption: remember PSK and force the
-                        ;; original session's cipher suite
-                        (setf (cl-ssl.handshake::handshake-state-tls13-psk hs-state) psk)
-                        (let ((cached-suite (getf entry :cipher-suite)))
-                          (when cached-suite
-                            (setf cipher-suite cached-suite)
-                            (setf (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
-                                  cached-suite)
-                            (setf (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)
-                                  (tls13-suite-hash-type cached-suite)))))))))))
-          (let ((alpn (cl-ssl.handshake::negotiate-alpn
-                       (getf client-hello :alpn)
-                       (tls-context-alpn-protocols ctx))))
-            (setf (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state) alpn)
-            (setf (tls-context-negotiated-alpn ctx) alpn))
-          cipher-suite)))))
+    (values payload (subseq payload 4))))
+
+(defun client-hello-note-extensions (hs-state client-hello)
+  "Copy what we need out of the parsed extensions: the status_request flag,
+which decides whether we staple an OCSP response."
+  (let ((exts (getf client-hello :extensions)))
+    (when exts
+      (setf (cl-ssl.handshake::handshake-state-tls13-client-status-request hs-state)
+            (and (getf exts :status-request) t)))))
+
+(defun client-hello-select-version (ctx hs-state client-hello)
+  "Negotiate the version, echo the session id, and for TLS 1.3 pick the
+key-share group we have in common, preferring x25519 over secp256r1."
+  (let* ((client-version (getf client-hello :version))
+         (supported-versions (getf client-hello :supported-versions))
+         (negotiated-version
+           (%negotiate-tls-version ctx client-version supported-versions)))
+    (unless negotiated-version
+      (error "No common TLS version (client max: #x~4,'0X)" client-version))
+    (setf (cl-ssl.handshake::handshake-state-version hs-state) negotiated-version)
+    ;; RFC 8446 requires the ServerHello to echo the session id
+    (setf (cl-ssl.handshake::handshake-state-session-id hs-state)
+          (getf client-hello :session-id))
+    (when (= negotiated-version #x0304)
+      (let ((shares (or (getf client-hello :key-shares)
+                        (list (getf client-hello :key-share)))))
+        (let ((ks (loop for group in (list cl-ssl.handshake::+group-x25519+
+                                           cl-ssl.handshake::+group-secp256r1+)
+                        when (assoc group shares :test #'=)
+                          return it)))
+          (unless ks
+            (error "No mutually supported key exchange group"))
+          (setf (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)
+                (cdr ks))
+          (setf (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
+                (car ks)))))))
+
+(defun tls13-accept-psk-offer (ctx hs-state client-hello payload)
+  "Check a pre_shared_key offer against the session cache. On success record
+the PSK in HS-STATE and return the cached session's cipher suite, which
+RFC 8446 4.2.11 requires us to resume with. Returns NIL if there is no offer,
+no matching ticket, or the binder does not check out."
+  (let ((psk-offer (getf client-hello :pre-shared-key)))
+    (when psk-offer
+      (let* ((identities (getf psk-offer :identities))
+             (binders (getf psk-offer :binders))
+             (ticket (and identities (caar identities)))
+             (cache (tls-context-session-cache ctx))
+             (entry (and cache ticket
+                         (gethash (bytes->hex-string ticket) cache))))
+        (when (and entry binders (getf entry :psk))
+          ;; The binder was computed with the hash of the session being
+          ;; resumed, not of whatever suite this handshake just picked, so the
+          ;; hash has to come from the cached suite. Using the new one makes
+          ;; every resumption fail whenever the two hashes differ.
+          (let* ((cached-suite (getf entry :cipher-suite))
+                 (hash-type
+                   (if cached-suite
+                       (tls13-suite-hash-type cached-suite)
+                       (cl-ssl.handshake::handshake-state-tls13-hash-type
+                        hs-state)))
+                 (hash-len (ecase hash-type (:sha256 32) (:sha384 48)))
+                 (psk (getf entry :psk))
+                 (early-secret
+                   (cl-ssl.crypto:tls13-extract-secret
+                    (make-array hash-len :element-type '(unsigned-byte 8)
+                                :initial-element 0)
+                    psk hash-type))
+                 (finished-key
+                   (cl-ssl.crypto:tls13-compute-finished-key early-secret hash-type))
+                 ;; The binder transcript is the partial ClientHello up to but
+                 ;; not including the binders field (RFC 8446 4.2.11.2).
+                 ;; PAYLOAD is the whole handshake message, header included, so
+                 ;; what comes off the end is the binders length, the binder
+                 ;; length prefix and the binder value: three bytes and the
+                 ;; binder. Dropping only the binder left those three in the
+                 ;; hash, which is why no resumption offer was ever accepted.
+                 (binder-len (length (first binders)))
+                 (prefix (subseq payload 0 (- (length payload) binder-len 3)))
+                 (th (ecase hash-type
+                       (:sha256 (cl-ssl.crypto:sha256 prefix))
+                       (:sha384 (cl-ssl.crypto:sha384 prefix))))
+                 (expected (ecase hash-type
+                             (:sha256 (cl-ssl.crypto:hmac-sha256 finished-key th))
+                             (:sha384 (cl-ssl.crypto:hmac-sha384 finished-key th)))))
+            (when (equalp expected (first binders))
+              (setf (cl-ssl.handshake::handshake-state-tls13-psk hs-state) psk)
+              cached-suite)))))))
+
+(defun read-client-hello (stream hs-state ctx)
+  "Read and process ClientHello. Returns cipher-suite and client-hello plist."
+  (multiple-value-bind (payload ch-payload) (client-hello-payload stream)
+    (cl-ssl.handshake:append-handshake-message hs-state payload)
+    (let ((client-hello (cl-ssl.handshake::decode-client-hello ch-payload)))
+      (setf (cl-ssl.handshake::handshake-state-client-random hs-state)
+            (getf client-hello :client-random))
+      (client-hello-note-extensions hs-state client-hello)
+      (client-hello-select-version ctx hs-state client-hello)
+      ;; Filter the client's suites by the version we just agreed, since a
+      ;; TLS 1.3 suite is not valid before 1.3 and vice versa.
+      (let ((cipher-suite (%select-cipher-suite
+                           ctx
+                           (cl-ssl.handshake::handshake-state-version hs-state)
+                           (getf client-hello :cipher-suites))))
+        (setf (cl-ssl.handshake::handshake-state-cipher-suite hs-state) cipher-suite)
+        (when (= (cl-ssl.handshake::handshake-state-version hs-state) #x0304)
+          (setf (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)
+                (tls13-suite-hash-type cipher-suite))
+          ;; A PSK offer pins us to the resumed session's suite, overriding
+          ;; whatever we just picked.
+          (let ((accepted (tls13-accept-psk-offer ctx hs-state client-hello payload)))
+            (when accepted
+              (setf cipher-suite accepted
+                    (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+                    accepted
+                    (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)
+                    (tls13-suite-hash-type accepted)))))
+        (let ((alpn (cl-ssl.handshake::negotiate-alpn
+                     (getf client-hello :alpn)
+                     (tls-context-alpn-protocols ctx))))
+          (setf (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state) alpn)
+          (setf (tls-context-negotiated-alpn ctx) alpn))
+        cipher-suite))))
 
 (defun send-server-hello-and-certificates (stream hs-state ctx cipher-suite)
   "Send ServerHello, Certificate, ServerKeyExchange (if ECDHE), ServerHelloDone."
