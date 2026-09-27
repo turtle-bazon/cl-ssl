@@ -470,8 +470,17 @@ also offered, filtered by negotiated version. Errors if none match."
                        (entry (and cache ticket
                                    (gethash (bytes->hex-string ticket) cache))))
                   (when (and entry binders (getf entry :psk))
-                    (let* ((hash-type
-                            (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
+                    ;; The binder was computed with the hash of the session
+                    ;; being resumed, not of whatever suite this handshake just
+                    ;; picked, so take the hash from the cached suite. Using the
+                    ;; new one makes every resumption fail whenever the two
+                    ;; hashes differ.
+                    (let* ((cached-suite (getf entry :cipher-suite))
+                           (hash-type
+                             (if cached-suite
+                                 (tls13-suite-hash-type cached-suite)
+                                 (cl-ssl.handshake::handshake-state-tls13-hash-type
+                                  hs-state)))
                            (hash-len (ecase hash-type (:sha256 32) (:sha384 48)))
                            (psk (getf entry :psk))
                            (early-secret
@@ -481,9 +490,21 @@ also offered, filtered by negotiated version. Errors if none match."
                              psk hash-type))
                            (finished-key
                             (cl-ssl.crypto:tls13-compute-finished-key early-secret hash-type))
-                           ;; Binder covers the CH message minus the binder VALUES
+                           ;; The binder transcript is the partial ClientHello
+                           ;; up to but not including the binders field
+                           ;; (RFC 8446 section 4.2.11.2), which means the
+                           ;; handshake header is part of it and the trailing
+                           ;; binders length, binder length prefix and binder
+                           ;; value are not. Hashing the message body instead
+                           ;; never matches what a client computed, so no
+                           ;; resumption offer from any real client was ever
+                           ;; accepted.
                            (binder-len (length (first binders)))
-                           (prefix (subseq payload 0 (- (length payload) binder-len)))
+                           (full-ch (cl-ssl.handshake::encode-handshake
+                                     cl-ssl.handshake::+handshake-client-hello+
+                                     payload))
+                           (prefix (subseq full-ch 0 (- (length full-ch)
+                                                        binder-len 3)))
                            (th (ecase hash-type
                                  (:sha256 (cl-ssl.crypto:sha256 prefix))
                                  (:sha384 (cl-ssl.crypto:sha384 prefix))))
@@ -645,6 +666,10 @@ Skips compatibility ChangeCipherSpec records (sent by OpenSSL around HRR)."
     ;; type, which on resumption comes from the cached session's suite).
     (let ((pending (tls-context-pending-psk ctx)))
       (when pending
+        ;; Record the offer on its own. The PSK itself is cleared below if the
+        ;; server does not select it, so asking about it afterwards reports the
+        ;; outcome rather than whether we offered.
+        (setf (cl-ssl.handshake::handshake-state-tls13-psk-offered hs-state) t)
         (setf (cl-ssl.handshake::handshake-state-tls13-psk hs-state)
               (getf pending :psk)
               (cl-ssl.handshake::handshake-state-tls13-psk-ticket hs-state)
@@ -1503,8 +1528,12 @@ Returns CTX. Signals an error if no valid such ticket is cached."
     ctx))
 
 (defun tls13-resumption-offered-p (ctx)
-  "T if the last client handshake offered a resumption PSK."
-  (not (null (cl-ssl.handshake::handshake-state-tls13-psk
+  "T if the last client handshake offered a resumption PSK.
+
+This reports the offer, not the outcome: the PSK itself is dropped from the
+handshake state when the server declines it, so a handshake that offered and
+was refused reads as T here and nil in tls13-resumption-accepted-p."
+  (not (null (cl-ssl.handshake::handshake-state-tls13-psk-offered
               (tls-context-handshake-state ctx)))))
 
 (defun tls13-resumption-accepted-p (ctx)

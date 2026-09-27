@@ -17,10 +17,10 @@
     ctx))
 
 (defun make-client-context (&key hostname verify client-cert)
-  "Create a client context. CLIENT-CERT loads tests/certs/client-*.pem
-for mutual TLS."
+  "Create a client context. CLIENT-CERT is accepted for the caller's
+convenience but the certificate is loaded by the caller: this only sets up
+the hostname and trust store."
   (declare (ignore client-cert))
-  "Create a client context."
   (let ((ctx (cl-ssl:make-default-context)))
     (when hostname
       (cl-ssl::tls-context-set-hostname ctx hostname))

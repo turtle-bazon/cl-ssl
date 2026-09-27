@@ -13,4 +13,7 @@
                              (:file "crypto-test")
                              (:file "record-test")
                              (:file "handshake-test")
+                             (:file "tls13-test")
+                             (:file "e2e-test")
+                             (:file "version-test")
                              (:file "run-tests")))))

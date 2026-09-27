@@ -128,6 +128,7 @@
   tls13-psk-ticket              ; ticket bytes offered for resumption
   tls13-psk-age-add             ; ticket_age_add from the NST
   tls13-psk-issue-time          ; universal time when ticket was issued
+  tls13-psk-offered             ; T if we put a PSK in our ClientHello
   tls13-psk-accepted            ; T if server accepted our PSK offer
   tls13-cert-request-context    ; client-auth CertificateRequest context
   tls13-client-cert-received    ; T when peer's Certificate was processed
