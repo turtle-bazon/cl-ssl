@@ -68,8 +68,35 @@ binary DER input never trips the UTF-8 decoder."
       (when (second children)
         (setf (x509-certificate-not-after cert) (parse-time (second children)))))))
 
+(defun parse-tbs-uid-fields (remaining)
+  "Drop the optional issuerUID [1] and subjectUID [2] fields, which X.509
+allows between the subject and the extensions."
+  (loop while (and remaining
+                   (member (cl-ssl.asn1:asn1-tag-number
+                            (cl-ssl.asn1:asn1-element-tag (first remaining)))
+                           '(1 2)))
+        do (pop remaining)))
+
+(defun parse-tbs-extensions (remaining cert)
+  "Parse the extensions field [3] into CERT, when it is there."
+  (when (and remaining
+             (eql (cl-ssl.asn1:asn1-tag-class
+                   (cl-ssl.asn1:asn1-element-tag (first remaining)))
+                  :context-specific)
+             (= (cl-ssl.asn1:asn1-tag-number
+                 (cl-ssl.asn1:asn1-element-tag (first remaining)))
+                3))
+    (let* ((ext-elem (first remaining))
+           (inner (cl-ssl.asn1:parse-asn1-sequence
+                   (cl-ssl.asn1:asn1-element-value ext-elem) 0)))
+      (when inner
+        (setf (x509-certificate-extensions cert)
+              (cl-ssl.asn1:asn1-sequence inner))))))
+
 (defun parse-tbs-fields (tbs-children cert)
-  "Parse remaining TBS fields: serial, sig-alg, issuer, validity, subject, pubkey, extensions."
+  "Parse remaining TBS fields: serial, sig-alg, issuer, validity, subject,
+pubkey, extensions. Each field is optional in principle, so each is guarded
+by whether anything is left to read."
   (let ((remaining tbs-children))
     (when remaining
       (let ((ver (parse-tbs-version (first remaining))))
@@ -94,23 +121,8 @@ binary DER input never trips the UTF-8 decoder."
     (when remaining
       (setf (x509-certificate-public-key cert) (parse-public-key-info (first remaining)))
       (pop remaining))
-    ;; Skip optional issuerUID [1], subjectUID [2] if present
-    (loop while (and remaining
-                     (>= (cl-ssl.asn1:asn1-tag-number
-                          (cl-ssl.asn1:asn1-element-tag (first remaining))) 1)
-                     (<= (cl-ssl.asn1:asn1-tag-number
-                          (cl-ssl.asn1:asn1-element-tag (first remaining))) 2))
-          do (pop remaining))
-    ;; Parse extensions [3] if present
-    (when (and remaining
-               (eql (cl-ssl.asn1:asn1-tag-class (cl-ssl.asn1:asn1-element-tag (first remaining))) 2)
-               (= (cl-ssl.asn1:asn1-tag-number (cl-ssl.asn1:asn1-element-tag (first remaining))) 3))
-      (let* ((ext-elem (first remaining))
-             (inner (cl-ssl.asn1:parse-asn1-sequence
-                     (cl-ssl.asn1:asn1-element-value ext-elem) 0)))
-        (when inner
-          (setf (x509-certificate-extensions cert)
-                (cl-ssl.asn1:asn1-sequence inner)))))))
+    (parse-tbs-uid-fields remaining)
+    (parse-tbs-extensions remaining cert)))
 
 (defun der-length-octets (n)
   "DER length encoding of N: short form below 128, otherwise a long form with
@@ -479,6 +491,24 @@ RSAPublicKey DER (the BIT STRING content). Returns plist with :n :e or NIL."
        :ecdsa)
       (t nil))))
 
+(defun verify-rsa-certificate-signature (issuer-pub hash-type tbs-bytes sig-bytes)
+  "Verify an RSA signature over TBS-BYTES with ISSUER-PUB.
+PKCS#1 v1.5: the recovered value is the padded block, not the bare digest.
+ironclad's verify-signature without :pss compares the message to what it
+recovers, so it has to be handed the encoded block - which is what
+rsa-verify-pkcs1-v15 builds. It was being given the digest, so no RSA
+certificate signature ever verified and no CA-signed chain was accepted."
+  (let* ((key-bytes (if (listp issuer-pub) (getf issuer-pub :key-bytes) issuer-pub))
+         (rsa-pub (if (and (listp key-bytes) (getf key-bytes :n))
+                      key-bytes
+                      (parse-rsa-public-key key-bytes)))
+         (pub-key (and rsa-pub
+                       (cl-ssl.crypto:make-rsa-public-key (getf rsa-pub :n)
+                                                          (getf rsa-pub :e)))))
+    (and pub-key
+         (cl-ssl.crypto::rsa-verify-pkcs1-v15 pub-key hash-type tbs-bytes
+                                                sig-bytes))))
+
 (defun verify-certificate-signature (cert issuer-cert)
   "Verify CERT signature using ISSUER-CERT public key. Returns T if valid."
   (let ((sig-alg (x509-certificate-signature-algorithm cert))
@@ -496,25 +526,8 @@ RSAPublicKey DER (the BIT STRING content). Returns plist with :n :e or NIL."
                       (:sha384 (cl-ssl.crypto:sha384 tbs-bytes))
                       (:sha512 (cl-ssl.crypto:sha512 tbs-bytes)))))
         (case sig-type
-          (:rsa
-           (let* ((key-bytes (if (listp issuer-pub)
-                                 (getf issuer-pub :key-bytes)
-                                 issuer-pub))
-                  (rsa-pub (if (and (listp key-bytes) (getf key-bytes :n))
-                               key-bytes
-                               (parse-rsa-public-key key-bytes))))
-             (unless rsa-pub
-               (return-from verify-certificate-signature nil))
-             ;; PKCS#1 v1.5: the recovered value is the padded block, not the
-             ;; bare digest. ironclad's verify-signature without :pss compares
-             ;; the message to what it recovers, so it has to be handed the
-             ;; encoded block - which is what rsa-verify-pkcs1-v15 builds. It
-             ;; was being given the digest here, so no RSA certificate
-             ;; signature ever verified and no CA-signed chain was accepted.
-             (let ((pub-key (cl-ssl.crypto:make-rsa-public-key
-                             (getf rsa-pub :n) (getf rsa-pub :e))))
-               (cl-ssl.crypto::rsa-verify-pkcs1-v15
-                pub-key hash-type tbs-bytes sig-bytes))))
+          (:rsa (verify-rsa-certificate-signature issuer-pub hash-type
+                                                  tbs-bytes sig-bytes))
           (:ecdsa
            (multiple-value-bind (r s)
                (cl-ssl.crypto:decode-ecdsa-signature sig-bytes)
@@ -712,6 +725,45 @@ Bits per RFC 5280 Section 4.2.1.3 (bit 0 = digitalSignature)."
         (when plist
           (integer-length (getf plist :n)))))))
 
+(defun verify-leaf-certificate (leaf hostname verify-hostname now)
+  "Check the leaf on its own: validity, the hostname it is presented for, the
+strength of its key, and whether its keyUsage permits it to sign.
+TLS 1.3 authenticates with signatures, so a leaf that may only issue
+certificates and not sign is not usable here."
+  (unless (check-certificate-validity leaf now)
+    (error "Certificate not yet valid or expired"))
+  (when verify-hostname
+    (unless (and hostname (verify-hostname leaf hostname))
+      (error "Hostname verification failed for ~A" hostname)))
+  ;; RSA keys must be at least 2048 bits
+  (let ((bits (rsa-public-key-size leaf)))
+    (when (and bits (< bits 2048))
+      (error "RSA key too weak: ~A bits" bits)))
+  (when (key-usage-bits leaf)
+    (unless (or (has-key-usage-p leaf 'digital-signature)
+                (has-key-usage-p leaf 'key-cert-sign))
+      (error "Leaf certificate keyUsage forbids digitalSignature"))))
+
+(defun verify-issuer-certificate (next now)
+  "Check an issuer on its own: validity, basicConstraints CA=TRUE unless it
+is the trust anchor, and keyCertSign whenever it carries a keyUsage."
+  (unless (check-certificate-validity next now)
+    (error "Issuer certificate not yet valid or expired"))
+  (unless (or (self-signed-p next)
+              (has-basic-constraints-ca-p next))
+    (error "Intermediate certificate lacks basicConstraints CA=TRUE"))
+  (when (key-usage-bits next)
+    (unless (has-key-usage-p next 'key-cert-sign)
+      (error "CA certificate keyUsage lacks keyCertSign"))))
+
+(defun find-next-issuer (current remaining ca-store)
+  "The issuer of CURRENT: the next certificate in the presented chain if it
+names one, otherwise the trust store."
+  (or (loop for c in remaining
+            when (cert-issuer-matches-p current c)
+              return c)
+      (ca-store-find-issuer ca-store current)))
+
 (defun verify-certificate-chain (certs ca-store &key (verify-hostname t) hostname
                                  &allow-other-keys)
   "Verify certificate chain.
@@ -722,22 +774,7 @@ Returns T on success, signals error on failure."
     (error "No certificates to verify"))
   (let ((leaf (first certs))
         (now (get-universal-time)))
-    ;; Check leaf validity
-    (unless (check-certificate-validity leaf now)
-      (error "Certificate not yet valid or expired"))
-    ;; Check hostname against SANs/CN when requested
-    (when verify-hostname
-      (unless (and hostname (verify-hostname leaf hostname))
-        (error "Hostname verification failed for ~A" hostname)))
-    ;; Leaf key sanity: RSA keys must be at least 2048 bits
-    (let ((bits (rsa-public-key-size leaf)))
-      (when (and bits (< bits 2048))
-        (error "RSA key too weak: ~A bits" bits)))
-    ;; Leaf must be allowed to sign (TLS 1.3 uses signature-based auth)
-    (when (key-usage-bits leaf)
-      (unless (or (has-key-usage-p leaf 'digital-signature)
-                  (has-key-usage-p leaf 'key-cert-sign))
-        (error "Leaf certificate keyUsage forbids digitalSignature")))
+    (verify-leaf-certificate leaf hostname verify-hostname now)
     ;; Walk the chain
     (let ((current leaf)
           (remaining (rest certs)))
@@ -749,38 +786,17 @@ Returns T on success, signals error on failure."
         ;; If self-signed but NOT in store, fail
         (when (self-signed-p current)
           (error "Self-signed certificate not in trusted store"))
-        ;; Find next certificate in chain
-        (let ((next nil))
-          ;; First check provided chain
-          (dolist (c remaining)
-            (when (cert-issuer-matches-p current c)
-              (setf next c)
-              (return)))
-          ;; If not found in chain, check CA store
-          (unless next
-            (setf next (ca-store-find-issuer ca-store current)))
+        (let ((next (find-next-issuer current remaining ca-store)))
           (unless next
             (error "Could not find issuer for certificate"))
-          ;; Verify signature
-          (unless (verify-certificate-signature current next)
-            (error "Certificate signature verification failed"))
-          ;; Check validity
-          (unless (check-certificate-validity next now)
-            (error "Issuer certificate not yet valid or expired"))
-          ;; Check basic constraints for intermediates
-          (unless (or (self-signed-p next)
-                      (has-basic-constraints-ca-p next))
-            (error "Intermediate certificate lacks basicConstraints CA=TRUE"))
-          ;; CA certificates must assert keyCertSign when keyUsage present
-          (when (key-usage-bits next)
-            (unless (has-key-usage-p next 'key-cert-sign)
-              (error "CA certificate keyUsage lacks keyCertSign")))
           ;; SHA-1 signed certificates are rejected implicitly:
           ;; signature-algorithm-hash returns NIL for SHA-1 OIDs and
           ;; verify-certificate-signature fails on unknown hashes.
-          ;; Move to next
-          (setf current next)
-          (setf remaining (remove-if #'(lambda (c) (eq c next)) remaining)))))))
+          (unless (verify-certificate-signature current next)
+            (error "Certificate signature verification failed"))
+          (verify-issuer-certificate next now)
+          (setf current next
+                remaining (remove next remaining :key #'identity)))))))
 
 (defun verify-certificate-hostname (cert hostname)
   "Verify hostname against certificate. Returns T if valid."
