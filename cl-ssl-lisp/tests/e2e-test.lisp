@@ -624,3 +624,86 @@ gray streams and exchange data with standard READ-SEQUENCE / WRITE-SEQUENCE."
 (defun run-stream-tests (check)
   (funcall check "TLS 1.3 gray streams bidirectional exchange"
            (lambda () (e2e-tls13-gray-streams))))
+
+(defun hello-record ()
+  "A TLS 1.3 ClientHello as one handshake record, built by the library itself so
+the test is not carrying a captured blob."
+  (let ((state (cl-ssl.handshake::init-handshake-state)))
+    ;; What the client fills in before it writes: the version it offers, so the
+    ;; hello carries a supported_versions extension, and its random.
+    (setf (cl-ssl.handshake::handshake-state-version state) #x0304
+          (cl-ssl.handshake::handshake-state-client-random state)
+          (cl-ssl.crypto:generate-random-bytes 32))
+    (cl-ssl.record::encode-record
+     (cl-ssl.record::make-tls-record
+      :content-type cl-ssl.record::+content-handshake+
+      :version #x0303
+      :length 0
+      :payload (cl-ssl.handshake::encode-client-hello state)))))
+
+(defun server-ctx-for-steps ()
+  "A server context with the test certificate loaded."
+  (let ((ctx (cl-ssl:make-default-context)))
+    (cl-ssl::tls-context-load-certificate ctx (cert-file "server-cert.pem"))
+    (cl-ssl::tls-context-load-private-key ctx (cert-file "server-key.pem"))
+    ctx))
+
+(defun stepped-server (&optional hello)
+  "A server that has read a ClientHello and taken one step.
+Returns (values ctx stream). The stream is a buffered one holding whatever the
+step wrote, which is the ServerHello flight and nothing after it."
+  (let* ((ctx (server-ctx-for-steps))
+         (stream (cl-ssl:make-tls-buffered-stream (or hello (hello-record)))))
+    (cl-ssl::tls-context-load-certificate ctx (cert-file "server-cert.pem"))
+    ;; What TLS-HANDSHAKE does before the version is known: read the
+    ;; ClientHello, which leaves the transcript holding it.
+    (setf (cl-ssl:tls-context-handshake-state ctx)
+          (cl-ssl.handshake::init-handshake-state))
+    ;; READ-CLIENT-HELLO records the ClientHello in the transcript, picks the
+    ;; version and the suite, and leaves the state ready for the flight.
+    (cl-ssl::read-client-hello stream (cl-ssl:tls-context-handshake-state ctx)
+                               ctx)
+    (values ctx stream)))
+
+(defun e2e-one-step-starves ()
+  "One step of the server flight goes out, and the step then asks for more input
+rather than waiting: the client has sent its ClientHello and nothing else."
+  (multiple-value-bind (ctx stream) (stepped-server)
+    (let ((status (cl-ssl::tls13-server-handshake-step ctx stream)))
+      (and (eq status :starved)
+           ;; the flight did go out: the ServerHello and its certificates
+           (let ((out (cl-ssl::tls-buffered-output stream)))
+             (and out (plusp (length out))))
+           ;; and it is recorded, so the next turn starts after the flight
+           (eq :client-flight
+               (cl-ssl::tls-server-progress-phase
+                (cl-ssl::tls-server-progress-of ctx)))))))
+
+(defun e2e-two-steps-need-more-client-bytes ()
+  "A second step with no client bytes still asks, and does not resend the flight:
+the step is where the peer stopped talking, so a starved step changes nothing."
+  (multiple-value-bind (ctx stream) (stepped-server)
+    (cl-ssl::tls13-server-handshake-step ctx stream)
+    (let ((first (cl-ssl::tls-buffered-output stream))
+          (status (cl-ssl::tls13-server-handshake-step ctx stream)))
+      (and (eq status :starved)
+           ;; nothing new was written the second time
+           (null (cl-ssl::tls-buffered-output stream))
+           (plusp (length first))))))
+
+(defun e2e-step-says-the-peer-has-gone ()
+  "A peer that has gone is not a peer that is slow: once the connection is over,
+the step says the handshake is past saving, so a caller closes the connection
+rather than waiting for a Finished that will never come."
+  (multiple-value-bind (ctx stream) (stepped-server)
+    (cl-ssl::tls13-server-handshake-step ctx stream)
+    (close stream)
+    (eq :peer-gone (cl-ssl::tls13-server-handshake-step ctx stream))))
+
+(defun run-resumable-handshake-tests (check)
+  (funcall check "A server step sends the flight and asks for more"
+           (lambda () (e2e-one-step-starves)))
+  (funcall check "A second starved step resends nothing"
+           (lambda () (e2e-two-steps-need-more-client-bytes)))
+  (funcall check "A step on a closed connection says the peer has gone"
+           (lambda () (e2e-step-says-the-peer-has-gone))))

@@ -1011,7 +1011,7 @@ Outer record always uses content type application_data and version 0x0303."
 Skips compatibility ChangeCipherSpec records. Returns (values content-type plaintext)."
   (loop
     do (let ((record (cl-ssl.record::decode-record stream)))
-         (unless record (error "Connection closed while reading TLS 1.3 record"))
+         (unless record (cl-ssl::peer-closed "TLS 1.3 record"))
          (let ((outer-type (cl-ssl.record::tls-record-content-type record)))
            (unless (= outer-type cl-ssl.record::+content-change-cipher-spec+)
              ;; Compatibility CCS records are skipped; process everything else
@@ -1338,39 +1338,44 @@ The client echoes this request context in its Certificate."
                                   (cl-ssl.handshake::encode-finished verify-data)))
 )
 
-(defun tls13-read-client-certificate (stream hs-state ctx)
-  "Read and check the client Certificate and CertificateVerify, when we asked
-for one. The CertificateVerify is signed with the CLIENT context string and
-covers the transcript through the client Certificate."
-  (when (cl-ssl.handshake::handshake-state-tls13-cert-request-context hs-state)
-    (let ((req-ctx (cl-ssl.handshake::handshake-state-tls13-cert-request-context
-                    hs-state)))
-      ;; client Certificate (context echoes ours)
-      (let ((cert-payload (tls13-recv-handshake-message
-                           stream hs-state cl-ssl.handshake::+handshake-certificate+)))
-        (setf (cl-ssl.handshake::handshake-state-tls13-client-cert-received hs-state) t)
-        (process-client-certificate cert-payload req-ctx ctx))
-      ;; client CertificateVerify over transcript through its Certificate,
-      ;; signed with the CLIENT context string
-      (let* ((transcript-before-cv (copy-seq
-                                    (cl-ssl.handshake::handshake-state-tls13-transcript-hash
-                                     hs-state)))
-             (cv-payload (tls13-recv-handshake-message
-                          stream hs-state
-                          cl-ssl.handshake::+handshake-certificate-verify+))
-             (cv-algo (logior (ash (aref cv-payload 0) 8) (aref cv-payload 1)))
-             (cv-len (logior (ash (aref cv-payload 2) 8) (aref cv-payload 3)))
-             (cv-sig (subseq cv-payload 4 (+ 4 cv-len))))
-        (unless (and (> cv-len 0)
-                     (cl-ssl.crypto:tls13-verify-certificate-verify
-                      (cl-ssl.handshake::handshake-state-client-key-pub hs-state)
-                      cv-algo
-                      cl-ssl.crypto:+tls13-cert-verify-context-client+
-                      transcript-before-cv
-                      cv-sig))
-          (error "TLS 1.3 client CertificateVerify verification failed")))))
-)
+(defun tls13-client-auth-asked-p (hs-state)
+  "True when we sent a CertificateRequest, so a client Certificate and
+CertificateVerify are expected back (RFC 8446 4.4.2)."
+  (cl-ssl.handshake::handshake-state-tls13-cert-request-context hs-state))
 
+(defun tls13-read-client-certificate (stream hs-state ctx)
+  "Read and check the client Certificate, when we asked for one."
+  (when (tls13-client-auth-asked-p hs-state)
+    (let ((req-ctx (cl-ssl.handshake::handshake-state-tls13-cert-request-context
+                    hs-state))
+          (cert-payload (tls13-recv-handshake-message
+                         stream hs-state cl-ssl.handshake::+handshake-certificate+)))
+      (setf (cl-ssl.handshake::handshake-state-tls13-client-cert-received hs-state) t)
+      (process-client-certificate cert-payload req-ctx ctx))))
+
+(defun tls13-read-client-certificate-verify (stream hs-state)
+  "Read and check the client CertificateVerify, when we asked for one.
+It is signed with the CLIENT context string and covers the transcript through
+the client Certificate, so the hash is taken before the message is read and
+before it joins the transcript."
+  (when (tls13-client-auth-asked-p hs-state)
+    (let* ((transcript-before-cv (copy-seq
+                                  (cl-ssl.handshake::handshake-state-tls13-transcript-hash
+                                   hs-state)))
+           (cv-payload (tls13-recv-handshake-message
+                        stream hs-state
+                        cl-ssl.handshake::+handshake-certificate-verify+))
+           (cv-algo (logior (ash (aref cv-payload 0) 8) (aref cv-payload 1)))
+           (cv-len (logior (ash (aref cv-payload 2) 8) (aref cv-payload 3)))
+           (cv-sig (subseq cv-payload 4 (+ 4 cv-len))))
+      (unless (and (> cv-len 0)
+                   (cl-ssl.crypto:tls13-verify-certificate-verify
+                    (cl-ssl.handshake::handshake-state-client-key-pub hs-state)
+                    cv-algo
+                    cl-ssl.crypto:+tls13-cert-verify-context-client+
+                    transcript-before-cv
+                    cv-sig))
+        (error "TLS 1.3 client CertificateVerify verification failed")))))
 (defun tls13-read-client-finished (stream hs-state ctx)
   "Read and verify client Finished. It covers the transcript NOT including
 itself, so the hash is captured before the message is read."
@@ -1391,41 +1396,147 @@ itself, so the hash is captured before the message is read."
       (error "Client did not provide a certificate")))
 )
 
-(defun tls13-server-handshake (ctx stream)
-  "Perform server-side TLS 1.3 handshake (RFC 8446). One step per flight."
-  (let ((hs-state (tls-context-handshake-state ctx)))
+(defstruct tls-server-progress
+  ;; Where a server handshake has got to, so it can be stopped where the peer
+  ;; stopped talking and picked up when the peer talks again. This is state on
+  ;; the context rather than a local in tls13-server-handshake, because a
+  ;; handshake on an event loop returns to its caller between every message the
+  ;; peer sends, and a local would be gone by the time the next one arrives.
+  ;; :SERVER-FLIGHT is the run of writes up to and including our Finished, none
+  ;; of which wait for anything. :CLIENT-FLIGHT is the run of reads that follow
+  ;; it, where each step is one client message.
+  (phase :server-flight)
+  ;; Which client message the :client-flight run is waiting for: 0 is the
+  ;; Certificate, 1 the CertificateVerify, 2 the Finished.
+  (client-step 0)
+  ;; The transcript hash through our Finished, snapshotted once, because the
+  ;; application secrets are derived from it and the transcript moves on after.
+  (after-finished-hash nil))
+
+(defun tls-server-progress-of (ctx)
+  "The progress record for CTX, started if this is the first step of this
+connection. A context reused for a second connection must not inherit where the
+first one got to, so TLS-HANDSHAKE starts a new one."
+  (or (tls-context-server-progress ctx)
+      (setf (tls-context-server-progress ctx) (make-tls-server-progress))))
+
+(defun tls13-send-server-flight (stream hs-state ctx)
+  "Everything the server sends before it waits: the plaintext flight, the
+encrypted one, and the snapshot of the transcript through our Finished.
+Nothing in here reads from the stream, so it runs to completion or not at all,
+which is what lets it be a single resumable step."
+  ;; 1. The ClientHello is read by the caller, so we start at the point
+  ;; where the transcript already holds it.
+  (tls13-server-maybe-hrr stream hs-state ctx)
+  ;; 2-3. Key agreement, then the plaintext ServerHello flight.
+  (tls13-server-key-exchange hs-state)
+  (tls13-send-server-hello stream hs-state)
+  ;; 4. Handshake traffic keys protect everything from here on.
+  (tls13-derive-handshake-keys hs-state)
+  ;; 5-8. Our encrypted flight: EE, optional CertificateRequest, Certificate,
+  ;; CertificateVerify, Finished.
+  (tls13-send-encrypted-extensions stream hs-state ctx)
+  (tls13-maybe-request-client-cert stream hs-state ctx)
+  (tls13-send-server-certificate stream hs-state ctx)
+  (tls13-send-server-certificate-verify stream hs-state ctx)
+  (tls13-send-server-finished stream hs-state)
+  ;; 9. Application secrets are derived from the transcript through our
+  ;; Finished, so snapshot the hash before reading anything else.
+  (let ((hash (copy-seq
+               (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state))))
+    (setf (cl-ssl.handshake::handshake-state-tls13-th-after-server-fin hs-state)
+          hash)
+    (setf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state) 0)
+    hash))
+
+(defun tls13-client-flight-step (step stream hs-state ctx)
+  "Run the STEPth read of the client's flight.
+One client message per step, because a client sends its messages one at a time
+and each is checked before the next is looked for. A step that has nothing to
+do because we did not ask for client authentication returns without reading."
+  (case step
+    (0 (tls13-read-client-certificate stream hs-state ctx))
+    (1 (tls13-read-client-certificate-verify stream hs-state))
+    (2 (tls13-read-client-finished stream hs-state ctx))))
+
+(defun tls13-finish-app-keys (ctx hs-state after-finished-hash)
+  "Application traffic keys, and encryption is now live."
+  (tls13-switch-to-app-keys hs-state after-finished-hash)
+  (setf (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state) 0)
+  (setf (tls-context-write-state ctx) :tls13)
+  (setf (tls-context-read-state ctx) :tls13))
+
+(defun tls13-one-client-message (step stream hs-state ctx)
+  "Read the STEPth message of the client flight, or say why we cannot yet.
+Returns :read, :need-more when the peer has not sent it all, or :peer-gone.
+Nothing is recorded for a message that did not arrive, so the same step can be
+run again from the beginning when the rest of it does."
+  (handler-case
+      (progn
+        (tls13-client-flight-step step stream hs-state ctx)
+        :read)
+    (cl-ssl::tls-need-more-input () :need-more)
+    (cl-ssl::tls-peer-closed () :peer-gone)))
+
+(defun tls13-client-flight-complete-p (progress ctx hs-state)
+  "True once every client message has been read, with the application keys in
+hand. RFC 8446 4.4.4: the client is done when its Finished has been read."
+  (when (>= (tls-server-progress-client-step progress) 3)
+    (tls13-finish-app-keys ctx hs-state
+                           (tls-server-progress-after-finished-hash progress))
+    t))
+
+(defun tls13-server-handshake-step (ctx stream)
+  "One resumable step of the server-side TLS 1.3 handshake (RFC 8446).
+Returns :done when the client flight has been read, :starved when the peer has
+not sent enough yet, or :peer-gone when the connection ended, having recorded on
+the context everything it needs to carry on.
+
+The step is where the peer stopped talking, not where the code happens to be
+written: the whole server flight is one step because none of it reads, and each
+client message is its own step because each is a read that can come up short. A
+caller that cannot wait calls this again when its stream has more in it; a caller
+that can simply keeps calling it."
+  (let* ((hs-state (tls-context-handshake-state ctx))
+         (progress (tls-server-progress-of ctx)))
     (setf (cl-ssl.handshake::handshake-state-tls13-is-server hs-state) t)
-    ;; 1. The ClientHello is read by the caller, so we start at the point
-    ;; where the transcript already holds it.
-    (tls13-server-maybe-hrr stream hs-state ctx)
-    ;; 2-3. Key agreement, then the plaintext ServerHello flight.
-    (tls13-server-key-exchange hs-state)
-    (tls13-send-server-hello stream hs-state)
-    ;; 4. Handshake traffic keys protect everything from here on.
-    (tls13-derive-handshake-keys hs-state)
-    ;; 5-8. Our encrypted flight: EE, optional CertificateRequest, Certificate,
-    ;; CertificateVerify, Finished.
-    (tls13-send-encrypted-extensions stream hs-state ctx)
-    (tls13-maybe-request-client-cert stream hs-state ctx)
-    (tls13-send-server-certificate stream hs-state ctx)
-    (tls13-send-server-certificate-verify stream hs-state ctx)
-    (tls13-send-server-finished stream hs-state)
-    ;; 9. Application secrets are derived from the transcript through our
-    ;; Finished, so snapshot the hash before reading anything else.
-    (let ((th-after-sfin (copy-seq
-                          (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state))))
-      (setf (cl-ssl.handshake::handshake-state-tls13-th-after-server-fin hs-state)
-            th-after-sfin)
-      (setf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state) 0)
-      ;; 10-10b. The client's flight, if we asked for authentication.
-      (tls13-read-client-certificate stream hs-state ctx)
-      (tls13-read-client-finished stream hs-state ctx)
-      ;; 11. Application traffic keys, and encryption is now live.
-      (tls13-switch-to-app-keys hs-state th-after-sfin)
-      (setf (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state) 0)
-      (setf (tls-context-write-state ctx) :tls13)
-      (setf (tls-context-read-state ctx) :tls13))
-    ctx))
+    (loop
+      (ecase (tls-server-progress-phase progress)
+        (:server-flight
+         (setf (tls-server-progress-after-finished-hash progress)
+               (tls13-send-server-flight stream hs-state ctx))
+         (setf (tls-server-progress-phase progress) :client-flight
+               (tls-server-progress-client-step progress) 0))
+        (:client-flight
+         (ecase (tls13-one-client-message (tls-server-progress-client-step progress)
+                                          stream hs-state ctx)
+           ;; A peer that has gone is not a peer that is slow: a caller on an
+           ;; event loop closes the connection instead of waiting on it.
+           (:peer-gone (return :peer-gone))
+           (:need-more (return :starved))
+           (:read
+            (incf (tls-server-progress-client-step progress))
+            (when (tls13-client-flight-complete-p progress ctx hs-state)
+              (setf (tls-server-progress-phase progress) :done)))))
+        (:done (return :done)))
+      (when (eq (tls-server-progress-phase progress) :done)
+        (return :done)))))
+
+(defun tls13-server-handshake (ctx stream)
+  "Perform server-side TLS 1.3 handshake (RFC 8446), waiting for each message.
+The work is done by tls13-server-handshake-step, one resumable step at a time;
+this is that loop for a caller with nothing better to do than wait. A caller on
+an event loop calls the step function directly and comes back when its stream
+has more in it, which is the same conversation with the peer spread over
+several turns."
+  ;; A context can serve more than one connection in turn, and the second one
+  ;; must not resume into the first one's position.
+  (setf (tls-context-server-progress ctx) nil)
+  (loop
+    (case (tls13-server-handshake-step ctx stream)
+      (:done (return ctx))
+      ;; Blocking here is pointless: the peer will not send the rest.
+      (:peer-gone (cl-ssl::peer-closed "TLS 1.3 handshake")))))
 
 (defun check-client-certificate-context (cert-payload req-ctx)
   "Check the client echoed our CertificateRequest context verbatim, and return

@@ -27,6 +27,17 @@
              (declare (ignore c))
              (format s "TLS: the peer has not sent the next record yet"))))
 
+(define-condition tls-peer-closed (error)
+  ((what :initarg :what :reader tls-peer-closed-what))
+  (:report (lambda (c s)
+             (format s "Connection closed while reading ~A"
+                     (tls-peer-closed-what c)))))
+
+(defun peer-closed (what)
+  "The connection ended in the middle of WHAT, which is not the same as WHAT
+never having arrived: a caller that waits for more input would wait forever."
+  (error 'tls-peer-closed :what what))
+
 (defclass tls-buffered-stream
     (trivial-gray-streams:trivial-gray-stream-mixin
      ;; The fundamental classes, not a ready-made stream class: the package

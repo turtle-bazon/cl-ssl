@@ -24,6 +24,11 @@
   read-state        ; current read cipher state
   write-state       ; current write cipher state
   stream            ; underlying stream
+  ;; Where a resumable server handshake has got to, a tls-server-progress, or
+  ;; NIL before one has been started. It cannot be made here: the struct is
+  ;; defined in main.lisp, which this file loads before, so a default value
+  ;; naming its constructor would be a function that does not exist yet.
+  (server-progress nil)
   (record-buffer nil)   ; reusable output buffer for TLS records (per-connection)
   (crypto-buffer nil))  ; reusable AEAD working buffer for record encryption (per-connection)
 
