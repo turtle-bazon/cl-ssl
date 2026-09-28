@@ -172,12 +172,17 @@ are not."
     (stream buffer start end &key)
   ;; &KEY is not decoration: the generic accepts :ELEMENT-TYPE, and a method
   ;; that does not accept it cannot be added to the generic at all.
+  ;;
+  ;; A condition, not a short read. READ-SEQUENCE is entitled to call the stream
+  ;; again until the request is satisfied, so it is the stream that has to be
+  ;; able to say it has run dry; the count it would otherwise return is not
+  ;; usable, because SBCL implements a read into a byte array as a READ-BYTE
+  ;; loop and a condition from the second call comes out of READ-SEQUENCE with
+  ;; the bytes already copied and no count. The record layer measures what it
+  ;; got instead of asking.
   (cond ((tls-buffered-pending-p stream)
          (%tls-buffered-read stream buffer start end))
-        ((tls-buffered-stream-closed-p stream)
-         ;; A closed buffered stream really is at end of input, and a caller
-         ;; reading a closed TLS connection wants to hear that as EOF.
-         0)
+        ((tls-buffered-stream-closed-p stream) 0)
         (t (error 'tls-need-more-input :stream stream))))
 
 (defmethod trivial-gray-streams:stream-read-byte (stream)
