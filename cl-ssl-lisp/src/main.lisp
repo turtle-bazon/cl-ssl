@@ -848,6 +848,22 @@ comparison with other implementations)."
                       (cl-ssl.handshake::handshake-state-handshake-messages hs-state))))))
   hs-state)
 
+(defun tls13-record-handshake-keys (hs-state hash-type key-len c-hs-traffic
+                                     s-hs-traffic)
+  "Record the handshake traffic secrets and the keys and IVs derived from them."
+  (setf (cl-ssl.handshake::handshake-state-tls13-c-hs-traffic-secret hs-state)
+        c-hs-traffic)
+  (setf (cl-ssl.handshake::handshake-state-tls13-s-hs-traffic-secret hs-state)
+        s-hs-traffic)
+  (setf (cl-ssl.handshake::handshake-state-tls13-client-handshake-key hs-state)
+        (cl-ssl.crypto:tls13-derive-traffic-key c-hs-traffic hash-type key-len))
+  (setf (cl-ssl.handshake::handshake-state-tls13-client-handshake-iv hs-state)
+        (cl-ssl.crypto:tls13-derive-traffic-iv c-hs-traffic hash-type))
+  (setf (cl-ssl.handshake::handshake-state-tls13-server-handshake-key hs-state)
+        (cl-ssl.crypto:tls13-derive-traffic-key s-hs-traffic hash-type key-len))
+  (setf (cl-ssl.handshake::handshake-state-tls13-server-handshake-iv hs-state)
+        (cl-ssl.crypto:tls13-derive-traffic-iv s-hs-traffic hash-type)))
+
 (defun tls13-derive-handshake-keys (hs-state)
   "Derive TLS 1.3 handshake traffic keys from ECDH shared secret.
 Requires transcript through ServerHello.
@@ -855,7 +871,8 @@ When a resumption PSK was accepted (server) or offered-and-accepted
 (client), the early secret binds to it per RFC 8446 Section 7.1."
   (let* ((hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
          (hash-len (ecase hash-type (:sha256 32) (:sha384 48)))
-         (zeros (make-array hash-len :element-type '(unsigned-byte 8) :initial-element 0))
+         (zeros (make-array hash-len :element-type '(unsigned-byte 8)
+                            :initial-element 0))
          ;; early_secret = HKDF-Extract(salt=0, IKM=PSK-or-0)
          (early-secret (cl-ssl.crypto:tls13-extract-secret
                         zeros
@@ -875,42 +892,16 @@ When a resumption PSK was accepted (server) or offered-and-accepted
          (key-len (tls13-suite-key-length
                    (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
                    hash-type))
-         ;; c/s hs traffic secrets
          (c-hs-traffic (cl-ssl.crypto:tls13-derive-traffic-secret
                         handshake-secret "c hs traffic" transcript hash-type))
          (s-hs-traffic (cl-ssl.crypto:tls13-derive-traffic-secret
                         handshake-secret "s hs traffic" transcript hash-type)))
-    ;; Debug: dump key derivation inputs (placeholder, actual values set after)
-    (with-open-file (f "/tmp/key-derive-debug.txt" :direction :output
-                       :if-exists :supersede)
-      (format f "client-random=~{~2,'0X~}~%" (coerce (cl-ssl.handshake::handshake-state-client-random hs-state) 'list))
-      (format f "hash-type=~A~%" hash-type)
-      (format f "shared-secret=~{~2,'0X~}~%" (coerce (cl-ssl.handshake::handshake-state-shared-secret hs-state) 'list))
-      (format f "transcript-hash=~{~2,'0X~}~%" (coerce transcript 'list))
-      (format f "early-secret=~{~2,'0X~}~%" (coerce early-secret 'list))
-      (format f "derived=~{~2,'0X~}~%" (coerce derived 'list))
-      (format f "handshake-secret=~{~2,'0X~}~%" (coerce handshake-secret 'list))
-      (format f "c-hs-traffic=~{~2,'0X~}~%" (coerce c-hs-traffic 'list))
-      (format f "s-hs-traffic=~{~2,'0X~}~%" (coerce s-hs-traffic 'list))
-      (let ((msgs (cl-ssl.handshake::handshake-state-handshake-messages hs-state)))
-        (format f "handshake-messages (~D bytes)=~{~2,'0X~}~%" (length msgs) (coerce msgs 'list))))
-    (setf (cl-ssl.handshake::handshake-state-tls13-early-secret hs-state) early-secret)
-    (setf (cl-ssl.handshake::handshake-state-master-secret hs-state) handshake-secret)
-    (setf (cl-ssl.handshake::handshake-state-tls13-c-hs-traffic-secret hs-state) c-hs-traffic)
-    (setf (cl-ssl.handshake::handshake-state-tls13-s-hs-traffic-secret hs-state) s-hs-traffic)
-    (setf (cl-ssl.handshake::handshake-state-tls13-client-handshake-key hs-state)
-          (cl-ssl.crypto:tls13-derive-traffic-key c-hs-traffic hash-type key-len))
-    (setf (cl-ssl.handshake::handshake-state-tls13-client-handshake-iv hs-state)
-          (cl-ssl.crypto:tls13-derive-traffic-iv c-hs-traffic hash-type))
-    (setf (cl-ssl.handshake::handshake-state-tls13-server-handshake-key hs-state)
-          (cl-ssl.crypto:tls13-derive-traffic-key s-hs-traffic hash-type key-len))
-    (setf (cl-ssl.handshake::handshake-state-tls13-server-handshake-iv hs-state)
-          (cl-ssl.crypto:tls13-derive-traffic-iv s-hs-traffic hash-type))
-    ;; Debug: dump actual s-hs-key and s-hs-iv (after setf)
-    (with-open-file (f "/tmp/key-derive-debug.txt" :direction :output
-                       :if-exists :append)
-      (format f "s-hs-key=~{~2,'0X~}~%" (coerce (cl-ssl.handshake::handshake-state-tls13-server-handshake-key hs-state) 'list))
-      (format f "s-hs-iv=~{~2,'0X~}~%" (coerce (cl-ssl.handshake::handshake-state-tls13-server-handshake-iv hs-state) 'list)))
+    (setf (cl-ssl.handshake::handshake-state-tls13-early-secret hs-state)
+          early-secret
+          (cl-ssl.handshake::handshake-state-master-secret hs-state)
+          handshake-secret)
+    (tls13-record-handshake-keys hs-state hash-type key-len
+                                 c-hs-traffic s-hs-traffic)
     handshake-secret))
 
 (defun tls13-switch-to-app-keys (hs-state &optional transcript-hash)
@@ -1426,63 +1417,37 @@ itself, so the hash is captured before the message is read."
       (setf (tls-context-read-state ctx) :tls13))
     ctx))
 
+(defun check-client-certificate-context (cert-payload req-ctx)
+  "Check the client echoed our CertificateRequest context verbatim, and return
+the offset just past it. RFC 8446 4.4.2 requires an exact match."
+  (let ((ctx-len (aref cert-payload 0)))
+    (unless (= ctx-len (length req-ctx))
+      (error "Client certificate request context length mismatch"))
+    (dotimes (i ctx-len)
+      (unless (= (aref cert-payload (+ 1 i)) (aref req-ctx i))
+        (error "Client certificate request context mismatch")))
+    (1+ ctx-len)))
+
 (defun process-client-certificate (cert-payload req-ctx ctx)
   "Parse a TLS 1.3 client Certificate message body and verify it.
 CERT-PAYLOAD is the message without the handshake header:
 request_context_len(1) + context + cert_list_len(3) + entries.
 The echoed context must match REQ-CTX. An empty certificate list is
 allowed unless verify-mode is :fail-if-no-peer-cert."
-  (let ((pos 0)
-        (ctx-len (aref cert-payload 0)))
-    ;; The client must echo our request context verbatim
-    (unless (= ctx-len (length req-ctx))
-      (error "Client certificate request context length mismatch"))
-    (dotimes (i ctx-len)
-      (unless (= (aref cert-payload (+ 1 i)) (aref req-ctx i))
-        (error "Client certificate request context mismatch")))
-    (incf pos (+ 1 ctx-len))
+  (let* ((hs-state (tls-context-handshake-state ctx))
+         (pos (check-client-certificate-context cert-payload req-ctx)))
     (when (> (length cert-payload) (+ pos 2))
-      (let ((chain-len (logior (ash (aref cert-payload pos) 16)
-                               (ash (aref cert-payload (+ pos 1)) 8)
-                               (aref cert-payload (+ pos 2)))))
-        (incf pos 3)
-        (if (zerop chain-len)
-            ;; Empty list: no client cert presented
+      (multiple-value-bind (certs ignored)
+          (tls13-parse-certificate-chain cert-payload pos nil)
+        (declare (ignore ignored))
+        (if (null certs)
+            ;; An empty list means the client declined to authenticate.
             (when (eq (tls-context-verify-mode ctx) :fail-if-no-peer-cert)
               (error "Client did not provide a required certificate"))
-            (let ((certs nil))
-              ;; parse entries: len(3)+der+ext_len(2)
-              (let ((end (+ pos chain-len)))
-                (loop while (< pos end)
-                      do (let* ((cert-len (logior (ash (aref cert-payload pos) 16)
-                                                  (ash (aref cert-payload (+ pos 1)) 8)
-                                                  (aref cert-payload (+ pos 2))))
-                                (der (subseq cert-payload (+ pos 3)
-                                             (+ pos 3 cert-len))))
-                           (incf pos 3)
-                           (incf pos cert-len)
-                           (incf pos 2) ; extensions
-                           (push (cl-ssl.x509:parse-certificate der) certs))))
-              (setf certs (nreverse certs))
-              (when certs
-                (let ((leaf (first certs)))
-                  ;; hostname N/A for clients; verify chain when :peer
-                  (when (eq (tls-context-verify-mode ctx) :peer)
-                    (let ((ca-store (tls-context-ca-certificates ctx)))
-                      (unless ca-store
-                        (error "No CA certificates loaded for verification"))
-                      (cl-ssl.x509:verify-certificate-chain
-                       certs ca-store :verify-hostname nil)))
-                  ;; extract public key for CertificateVerify check
-                  (let* ((pub-info (cl-ssl.x509:x509-certificate-public-key leaf))
-                         (key-bytes (if (listp pub-info)
-                                        (getf pub-info :key-bytes)
-                                        pub-info)))
-                    (setf (cl-ssl.handshake::handshake-state-client-key-pub
-                           (tls-context-handshake-state ctx))
-                          (if (eq (cl-ssl.x509:public-key-type pub-info) :rsa)
-                              (cl-ssl.x509:parse-rsa-public-key key-bytes)
-                              key-bytes)))))))))))
+            (progn
+              (tls13-verify-peer-chain certs ctx)
+              (setf (cl-ssl.handshake::handshake-state-client-key-pub hs-state)
+                    (tls13-certificate-key-bytes (first certs)))))))))
 
 (defun tls13-send-new-session-ticket (ctx &key (lifetime 7200))
   "Send a NewSessionTicket post-handshake (RFC 8446 Section 4.6.1) and
@@ -1760,75 +1725,88 @@ has been read and appended."
     (setf (tls-context-read-state ctx) :tls13)
     ctx))
 
+(defun tls13-cert-stapled-ocsp (payload pos exts-len)
+  "The OCSP response stapled in a CertificateEntry's extensions, or NIL.
+The extensions are a u16-length vector of TLVs, and status_request there is
+type(2) + length(2) + CertificateStatus, whose OCSPResponse is itself
+length-prefixed by three bytes (RFC 8446 4.4.2.1)."
+  (let ((end (+ pos exts-len)))
+    (loop while (< pos end) do
+      (let ((type (cl-ssl.handshake::%be16 payload pos))
+            (len (cl-ssl.handshake::%be16 payload (+ pos 2))))
+        (when (and (= type cl-ssl.handshake::+ext-status-request+) (>= len 4))
+          (return (subseq payload (+ pos 7) (+ pos 4 len))))
+        (incf pos (+ 4 len))))))
+
+(defun tls13-parse-certificate-chain (cert-payload pos hs-state)
+  "Parse the certificate_list of a TLS 1.3 Certificate message.
+Returns (values certs end): CERTS is the chain leaf first, END the offset just
+past the list. Each entry's per-certificate extensions are scanned for a
+stapled OCSP response, recorded in HS-STATE when that is non-nil; a client
+never staples one, so it passes NIL."
+  (let* ((chain-len (cl-ssl.handshake::%be24 cert-payload pos))
+         (chain-end (+ pos 3 chain-len))
+         (certs nil))
+    (incf pos 3)
+    (loop while (< pos chain-end) do
+      (let* ((cert-len (cl-ssl.handshake::%be24 cert-payload pos))
+             (der (subseq cert-payload (+ pos 3) (+ pos 3 cert-len)))
+             (exts-pos (+ pos 3 cert-len))
+             (exts-len (cl-ssl.handshake::%be16 cert-payload exts-pos)))
+        (let ((stapled (tls13-cert-stapled-ocsp cert-payload (+ exts-pos 2)
+                                                 exts-len)))
+          (when (and stapled hs-state)
+            (setf (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state)
+                  stapled)))
+        (setf pos (+ exts-pos 2 exts-len))
+        (push (cl-ssl.x509:parse-certificate der) certs)))
+    (values (nreverse certs) chain-end)))
+
+(defun tls13-verify-peer-chain (certs ctx)
+  "Check a peer chain against the configured trust store, in :peer mode.
+A client certificate gets no hostname check: there is no name to match."
+  (when (eq (tls-context-verify-mode ctx) :peer)
+    (let ((ca-store (tls-context-ca-certificates ctx)))
+      (unless ca-store
+        (error "No CA certificates loaded for verification"))
+      (cl-ssl.x509:verify-certificate-chain certs ca-store :verify-hostname nil))))
+
+(defun tls13-certificate-key-bytes (cert)
+  "The certificate's public key as the verifier wants it: an RSA key parsed
+into modulus and exponent, anything else as its raw key bytes."
+  (let* ((pub-info (cl-ssl.x509:x509-certificate-public-key cert))
+         (key-bytes (if (listp pub-info) (getf pub-info :key-bytes) pub-info)))
+    (if (eq (cl-ssl.x509:public-key-type pub-info) :rsa)
+        (cl-ssl.x509:parse-rsa-public-key key-bytes)
+        key-bytes)))
+
+(defun tls13-verify-peer-certificate (leaf certs hs-state ctx)
+  "Record the server certificate, check the hostname and the chain, and
+extract the public key that CertificateVerify has to verify against."
+  (setf (cl-ssl.handshake::handshake-state-server-certificate hs-state) leaf)
+  (when (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state)
+    (setf (tls-context-peer-ocsp-response ctx)
+          (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state)))
+  (when (cl-ssl.handshake::handshake-state-hostname hs-state)
+    (unless (cl-ssl.x509:verify-hostname
+             leaf
+             (cl-ssl.handshake::handshake-state-hostname hs-state))
+      (error "Certificate hostname verification failed for ~A"
+             (cl-ssl.handshake::handshake-state-hostname hs-state))))
+  (tls13-verify-peer-chain certs ctx)
+  (setf (cl-ssl.handshake::handshake-state-server-key-pub hs-state)
+        (tls13-certificate-key-bytes leaf)))
+
 (defun process-tls13-certificate (cert-payload hs-state ctx)
   "Parse TLS 1.3 Certificate message payload (without header) and verify.
 Format: request_context_len(1) + context + certs_len(3) + entries."
-  (let ((pos 0)
-        (ctx-len (aref cert-payload 0)))
-    (incf pos) (incf pos ctx-len)
-    (let ((chain-len (logior (ash (aref cert-payload pos) 16)
-                             (ash (aref cert-payload (+ pos 1)) 8)
-                             (aref cert-payload (+ pos 2)))))
-      (incf pos 3)
-      (let ((chain-end (+ pos chain-len))
-            (certs nil))
-        (loop while (< pos chain-end)
-              do (let* ((cert-len (logior (ash (aref cert-payload pos) 16)
-                                          (ash (aref cert-payload (+ pos 1)) 8)
-                                          (aref cert-payload (+ pos 2))))
-                        (der (subseq cert-payload (+ pos 3) (+ pos 3 cert-len))))
-                   (incf pos 3)
-                   (incf pos cert-len)
-                   ;; Per-certificate extensions: may carry a stapled OCSP
-                   ;; response as a status_request extension
-                   (let* ((exts-len (logior (ash (aref cert-payload pos) 8)
-                                            (aref cert-payload (+ pos 1))))
-                          (exts-end (+ pos 2 exts-len))
-                          (scan (+ pos 2)))
-                     (incf pos 2)
-                     (loop while (< scan exts-end)
-                           do (let* ((et (logior (ash (aref cert-payload scan) 8)
-                                                 (aref cert-payload (+ scan 1))))
-                                     (el (logior (ash (aref cert-payload (+ scan 2)) 8)
-                                                 (aref cert-payload (+ scan 3)))))
-                                ;; status_request: type(1)=ocsp + len(3) + resp
-                                (when (= et cl-ssl.handshake::+ext-status-request+
-                                          )
-                                  (when (>= el 4)
-                                    (setf (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp
-                                           hs-state)
-                                          (subseq cert-payload (+ scan 7)
-                                                  (+ scan 4 el)))))
-                                (incf scan (+ 4 el))))
-                     (setf pos exts-end))
-                   (push (cl-ssl.x509:parse-certificate der) certs)))
-        (setf certs (nreverse certs))
-        (when certs
-          (let ((leaf (first certs)))
-            (setf (cl-ssl.handshake::handshake-state-server-certificate hs-state) leaf)
-            (when (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state)
-              (setf (tls-context-peer-ocsp-response ctx)
-                    (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state)))
-            ;; Hostname verification
-            (when (cl-ssl.handshake::handshake-state-hostname hs-state)
-              (unless (cl-ssl.x509:verify-hostname
-                       leaf
-                       (cl-ssl.handshake::handshake-state-hostname hs-state))
-                (error "Certificate hostname verification failed for ~A"
-                       (cl-ssl.handshake::handshake-state-hostname hs-state))))
-            ;; Chain verification if requested
-            (when (eq (tls-context-verify-mode ctx) :peer)
-              (let ((ca-store (tls-context-ca-certificates ctx)))
-                (unless ca-store
-                  (error "No CA certificates loaded for verification"))
-                (cl-ssl.x509:verify-certificate-chain certs ca-store :verify-hostname nil)))
-            ;; Extract public key
-            (let* ((pub-info (cl-ssl.x509:x509-certificate-public-key leaf))
-                   (key-bytes (if (listp pub-info) (getf pub-info :key-bytes) pub-info)))
-              (setf (cl-ssl.handshake::handshake-state-server-key-pub hs-state)
-                    (if (eq (cl-ssl.x509:public-key-type pub-info) :rsa)
-                        (cl-ssl.x509:parse-rsa-public-key key-bytes)
-                        key-bytes)))))))))
+  (multiple-value-bind (certs ignored)
+      (tls13-parse-certificate-chain cert-payload
+                                     (1+ (aref cert-payload 0))
+                                     hs-state)
+    (declare (ignore ignored))
+    (when certs
+      (tls13-verify-peer-certificate (first certs) certs hs-state ctx))))
 
 ;;; Utility functions
 
