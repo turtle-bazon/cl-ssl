@@ -344,6 +344,73 @@
 
 ;;; Certificate verification feature tests
 
+(defun x509-time-element (tag string)
+  "A DER time element: tag, length, contents."
+  (let ((body (map 'vector #'char-code string)))
+    (cl-ssl.asn1:parse-asn1
+     (concatenate '(vector (unsigned-byte 8)) (list tag (length body)) body))))
+
+(defun utc-stamp (string)
+  "What a UTCTime element encodes, as a universal time."
+  (cl-ssl.asn1:asn1-utc-time (x509-time-element #x17 string)))
+
+(defun generalized-stamp (string)
+  "What a GeneralizedTime element encodes, as a universal time."
+  (cl-ssl.asn1:asn1-generalized-time (x509-time-element #x18 string)))
+
+(defun zoned (second minute hour day month year zone-minutes)
+  "The UTC instant of a local time stated ZONE-MINUTES east of Greenwich.
+ENCODE-UNIVERSAL-TIME takes no zone, so the offset is applied here."
+  (let ((value (encode-universal-time second minute hour day month year)))
+    (if (zerop zone-minutes) value (- value (* zone-minutes 60)))))
+
+(defun run-x509-time-tests (check)
+  ;; A chain check asks a certificate's validity first, and a UTCTime is a
+  ;; two-digit year that may drop seconds or carry a zone: read loosely it
+  ;; lands a century or a half-day out, and a v1 certificate's dates are the
+  ;; clearest case, because nothing else in the TBS is optional.
+  (funcall check "UTCTime with seconds"
+    (lambda ()
+      (= (utc-stamp "260928051500Z")
+         (encode-universal-time 0 15 5 28 9 2026))))
+  (funcall check "UTCTime without seconds"
+    (lambda ()
+      (= (utc-stamp "2609280515Z")
+         (encode-universal-time 0 15 5 28 9 2026))))
+  (funcall check "UTCTime year 49 is 2049"
+    (lambda ()
+      (= (utc-stamp "4912312359Z")
+         (encode-universal-time 0 59 23 31 12 2049))))
+  (funcall check "UTCTime year 50 is 1950"
+    (lambda ()
+      (= (utc-stamp "5001010000Z")
+         (encode-universal-time 0 0 0 1 1 1950))))
+  (funcall check "UTCTime zone east of Greenwich"
+    (lambda ()
+      (= (utc-stamp "260928051500+0200")
+         (zoned 0 15 5 28 9 2026 120))))
+  (funcall check "UTCTime zone west of Greenwich"
+    (lambda ()
+      (= (utc-stamp "260928051500-0500")
+         (zoned 0 15 5 28 9 2026 -300))))
+  (funcall check "GeneralizedTime"
+    (lambda ()
+      (= (generalized-stamp "20260928051500Z")
+         (encode-universal-time 0 15 5 28 9 2026))))
+  (funcall check "GeneralizedTime with a fraction"
+    (lambda ()
+      (= (generalized-stamp "20260928051500.123Z")
+         (encode-universal-time 0 15 5 28 9 2026))))
+  (funcall check "GeneralizedTime with a zone"
+    (lambda ()
+      (= (generalized-stamp "20260928051500+0100")
+         (zoned 0 15 5 28 9 2026 60))))
+  (funcall check "A time that is not digits reads as no time"
+    (lambda ()
+      (and (null (utc-stamp "not-a-time"))
+           (null (utc-stamp "2609"))
+           (null (generalized-stamp "2026AB28"))))))
+
 (defun run-cert-verify-tests (check)
   ;; Wildcard matching per RFC 6125
   (funcall check "Wildcard matches single label"

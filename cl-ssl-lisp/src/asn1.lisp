@@ -179,30 +179,68 @@
   "Get the tag number of a context-specific tagged element."
   (asn1-tag-number (asn1-element-tag element)))
 
+(defun %asn1-digits (str)
+  "STRS digits, or NIL when STRS is not all digits."
+  (and (plusp (length str))
+       (every #'digit-char-p str)
+       (parse-integer str)))
+
+(defun %asn1-leading-digits (str)
+  "How many leading characters of STR are digits."
+  (or (position-if-not #'digit-char-p str) (length str)))
+
+(defun %asn1-zone-minutes (str start)
+  "The zone offset STR carries from START, in minutes, sign included.
+RFC 5280 4.1.2.5 asks for Z, but +HHMM and -HHMM do turn up, and reading the
+digits while dropping the zone leaves the time up to 14 hours out."
+  (let ((zone (subseq str start)))
+    (cond ((zerop (length zone)) 0)
+          ((char= (char zone 0) #\Z) 0)
+          ((or (char= (char zone 0) #\+) (char= (char zone 0) #\-))
+           (let ((sign (if (char= (char zone 0) #\-) -1 1))
+                 (hh (%asn1-digits (subseq zone 1 3)))
+                 (mm (and (>= (length zone) 5) (%asn1-digits (subseq zone 3 5)))))
+             (if (and hh mm) (* sign (+ (* hh 60) mm)) 0)))
+          (t 0))))
+
+(defun %asn1-time-value (str widths)
+  "The universal time STR encodes, given the digit width of each of
+year/month/day/hour/minute in turn; seconds and the zone follow.
+Returns NIL when the string is too short or a field is not a number: a
+malformed time is not a date, and reading one anyway put certificate dates in
+the wrong century."
+  (let* ((end (%asn1-leading-digits str))
+         (want (reduce #'+ widths))
+         (pos 0)
+         (nums (loop for w in widths
+                     for start = pos
+                     do (setf pos (+ pos w))
+                     collect (if (<= pos end)
+                                 (%asn1-digits (subseq str start pos))
+                                 nil))))
+    (unless (and (<= want end) (every #'identity nums))
+      (return-from %asn1-time-value nil))
+    (let ((sec (if (<= (+ want 2) end)
+                   (%asn1-digits (subseq str want (+ want 2)))
+                   0))
+          (zone (%asn1-zone-minutes str end)))
+      (destructuring-bind (year month day hour minute) nums
+        (unless sec (return-from %asn1-time-value nil))
+        ;; A two-digit year: 00-49 mean 2000-2049, 50-99 mean 1950-1999.
+        (when (< year 100)
+          (incf year (if (< year 50) 2000 1900)))
+        ;; ENCODE-UNIVERSAL-TIME has no zone argument: it yields seconds since
+        ;; the epoch as UTC, so a time stated in a zone east of Greenwich is
+        ;; that much earlier in UTC.
+        (let ((stamp (encode-universal-time sec minute hour day month year)))
+          (if (zerop zone) stamp (- stamp (* zone 60))))))))
+
 (defun asn1-utc-time (element)
-  "Parse ASN.1 UTCTime to universal time."
-  (let ((str (map 'string #'code-char (asn1-element-value element))))
-    ;; Format: YYMMDDHHMMSSZ or YYMMDDHHMM+HHMM
-    (let ((year (parse-integer (subseq str 0 2)))
-          (month (parse-integer (subseq str 2 4)))
-          (day (parse-integer (subseq str 4 6)))
-          (hour (parse-integer (subseq str 6 8)))
-          (min (parse-integer (subseq str 8 10)))
-          (sec (parse-integer (subseq str 10 12))))
-      ;; UTCTime carries two digits: 00-49 mean 2000-2049, 50-99 mean
-      ;; 1950-1999. Adding 1900 with INCF put every certificate a century
-      ;; and a quarter in the past, so no certificate ever looked valid.
-      (setf year (if (< year 50) (+ year 2000) (+ year 1900)))
-      (encode-universal-time sec min hour day month year 0))))
+  "Parse ASN.1 UTCTime, which carries a two-digit year and may omit seconds."
+  (%asn1-time-value (map 'string #'code-char (asn1-element-value element))
+                    '(2 2 2 2 2)))
 
 (defun asn1-generalized-time (element)
-  "Parse ASN.1 GeneralizedTime to universal time."
-  (let ((str (map 'string #'code-char (asn1-element-value element))))
-    ;; Format: YYYYMMDDHHMMSSZ
-    (let ((year (parse-integer (subseq str 0 4)))
-          (month (parse-integer (subseq str 4 6)))
-          (day (parse-integer (subseq str 6 8)))
-          (hour (parse-integer (subseq str 8 10)))
-          (min (parse-integer (subseq str 10 12)))
-          (sec (parse-integer (subseq str 12 14))))
-      (encode-universal-time sec min hour day month year 0))))
+  "Parse ASN.1 GeneralizedTime, which carries a four-digit year."
+  (%asn1-time-value (map 'string #'code-char (asn1-element-value element))
+                    '(4 2 2 2 2)))

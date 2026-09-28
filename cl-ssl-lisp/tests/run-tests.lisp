@@ -104,6 +104,8 @@
     (run-tls-1.3-tests check)
     (format t "~%--- Certificate Verification Tests ---~%")
     (run-cert-verify-tests check)
+    (format t "~%--- X.509 Time Tests ---~%")
+    (run-x509-time-tests check)
     (format t "~%--- End-to-End Tests ---~%")
     (run-e2e-tests check)
     (format t "~%--- Session Ticket Tests ---~%")

@@ -98,10 +98,15 @@ allows between the subject and the extensions."
 pubkey, extensions. Each field is optional in principle, so each is guarded
 by whether anything is left to read."
   (let ((remaining tbs-children))
+    ;; A v1 certificate has no explicit version field: the first field is
+    ;; already the serial number. Popping it regardless shifted every later
+    ;; field by one, so the validity SEQUENCE landed on the subject and the
+    ;; dates never parsed.
     (when remaining
       (let ((ver (parse-tbs-version (first remaining))))
-        (when ver (setf (x509-certificate-version cert) ver))
-        (pop remaining)))
+        (when ver
+          (setf (x509-certificate-version cert) ver)
+          (pop remaining))))
     (when remaining
       (setf (x509-certificate-serial-number cert) (cl-ssl.asn1:asn1-integer (first remaining)))
       (pop remaining))
@@ -203,12 +208,17 @@ CA-signed chain."
     (nreverse result)))
 
 (defun parse-time (element)
-  "Parse X.509 time (UTCTime or GeneralizedTime)."
-  (let ((tag-number (cl-ssl.asn1:asn1-tag-number (cl-ssl.asn1:asn1-element-tag element))))
+  "Parse X.509 time (UTCTime or GeneralizedTime).
+
+Anything else is not a time at all. Falling back to the UTCTime reader for an
+unknown tag handed it a constructed element, and the digit parse inside
+failed on the DER header bytes rather than on a date."
+  (let ((tag-number (cl-ssl.asn1:asn1-tag-number
+                     (cl-ssl.asn1:asn1-element-tag element))))
     (case tag-number
       (#x17 (cl-ssl.asn1:asn1-utc-time element))
       (#x18 (cl-ssl.asn1:asn1-generalized-time element))
-      (otherwise (cl-ssl.asn1:asn1-utc-time element)))))
+      (t nil))))
 
 (defun parse-public-key-info (element)
   "Parse SubjectPublicKeyInfo."
