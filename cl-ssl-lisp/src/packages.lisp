@@ -153,7 +153,15 @@
            #:tls-stream
            #:make-tls-stream
            #:with-tls-stream
-           #:tls-stream-context))
+           #:tls-stream-context
+           ;; A stream over bytes the caller already has, for a handshake that
+           ;; must not block. See buffered-stream.lisp.
+           #:make-tls-buffered-stream
+           #:tls-buffered-feed
+           #:tls-buffered-output
+           #:tls-buffered-pending-p
+           #:tls-buffered-drain-buffer
+           #:tls-need-more-input))
 
 (defpackage #:cl-ssl.asn1
   (:use #:cl)

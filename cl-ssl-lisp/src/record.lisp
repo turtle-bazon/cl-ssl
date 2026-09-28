@@ -44,7 +44,12 @@ the maximum TLS record size."
 
 (defun read-exactly (buffer stream count)
   "Read exactly COUNT bytes into BUFFER starting at index 0.
-Returns T on success, NIL if EOF reached before COUNT bytes read."
+Returns T on success, NIL if EOF reached before COUNT bytes read.
+Propagates TLS-NEED-MORE-INPUT from a buffered stream that has run out of
+bytes without being closed: nothing has gone wrong, the peer has not finished
+sending, and a caller that catches the condition waits for the next read rather
+than deciding the connection has failed. Nothing is consumed that is not copied
+first, so the caller can see how much of its request is still outstanding."
   (let ((total 0))
     (loop while (< total count)
           do (let ((n (read-sequence buffer stream
