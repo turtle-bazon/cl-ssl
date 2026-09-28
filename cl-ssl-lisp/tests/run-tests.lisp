@@ -205,6 +205,109 @@ protocol failure: the record layer must ask for more rather than report one."
              (= 6 (cl-ssl::tls-buffered-stream-position stream))
              (not (cl-ssl::tls-buffered-pending-p stream)))))))
 
+(defmacro with-record-reader ((reader-var octets) &body body)
+  "Bind READER-VAR to a fresh record reader and STREAM-OCTETS to a buffered
+stream over OCTETS, then run BODY with both as STREAM."
+  (let ((stream (gensym "STREAM")))
+    `(with-buffered-bytes (,stream ,octets)
+       (let ((,reader-var (cl-ssl.record::make-tls-record-reader)))
+         (let ((stream ,stream))
+           ,@body)))))
+
+(defmacro record-read-status (reader-var)
+  "Read one record and answer its status, for a caller that only wants to know
+whether more input is needed."
+  `(nth-value 1 (cl-ssl.record::read-record ,reader-var stream)))
+
+(defun record-of (reader-var)
+  "The first value of one record read, with its status discarded."
+  `(car (cl-ssl.record::read-record ,reader-var stream)))
+
+(defun record-bytes (record)
+  (and record (coerce (cl-ssl.record::tls-record-payload record) 'list)))
+
+(defun reader-status (stream reader)
+  "Read one record from STREAM and answer only its status: :ok, :starved, :eof."
+  (nth-value 1 (cl-ssl.record::read-record reader stream)))
+
+(defun reader-record (stream reader)
+  "The next whole record READER can produce, discarding the status.
+Not (CAR (READ-RECORD ...)): a function call discards the extra values and
+hands CAR the record, which is not a list."
+  (multiple-value-bind (record status) (cl-ssl.record::read-record reader stream)
+    (declare (ignore status))
+    record))
+
+(defun record-payload-list (record)
+  "A record's payload as a list, for a test to compare against."
+  (and record (coerce (cl-ssl.record::tls-record-payload record) 'list)))
+
+(defun run-record-reader-tests (check)
+  ;; A record read that stopped half way used to have nowhere to come back to:
+  ;; the header and the payload it had already copied lived in locals, so a peer
+  ;; that sent its record in three pieces could not be served at all. The reader
+  ;; keeps them, and these are the cases that say so.
+  (funcall check "A record assembled from pieces reads as one record"
+    (lambda ()
+      (with-buffered-bytes (stream #(22 3 3))
+        (let ((reader (cl-ssl.record::make-tls-record-reader)))
+          (and (eq :starved (reader-status stream reader))
+              (cl-ssl::tls-buffered-feed stream #(0 2))
+              (eq :starved (reader-status stream reader))
+              (cl-ssl::tls-buffered-feed stream #(65 66))
+              (let ((record (reader-record stream reader)))
+                (and (= 22 (cl-ssl.record::tls-record-content-type record))
+                     (equal '(65 66) (record-payload-list record)))))))))
+
+  (funcall check "The reader is ready for the next record"
+    (lambda ()
+      (with-buffered-bytes (stream #(22 3 3 0 0 20 3 3 0 0))
+        (let ((reader (cl-ssl.record::make-tls-record-reader)))
+          (and (= 22 (cl-ssl.record::tls-record-content-type (reader-record stream reader)))
+               (= 20 (cl-ssl.record::tls-record-content-type (reader-record stream reader)))
+               ;; and the reader is ready for a third record, which has not
+               ;; arrived: still a wait, not the end
+               (eq :starved (reader-status stream reader)))))))
+
+  (funcall check "A closed stream is the end, not a peer to wait for"
+    (lambda ()
+      (with-buffered-bytes (stream #(22 3 3 0 2 65))
+        (let ((reader (cl-ssl.record::make-tls-record-reader)))
+          (eq :starved (reader-status stream reader))
+          (cl-ssl::tls-buffered-feed stream #(66))
+          (reader-record stream reader)
+          (close stream)
+          (eq :eof (reader-status stream reader))))))
+
+  (funcall check "An open stream with nothing in it is a wait, not the end"
+    (lambda ()
+      ;; The end of a buffered connection is the stream being closed, not its
+      ;; buffer happening to be empty: a client that has not sent its first byte
+      ;; yet is the common case here, and calling that the end would close every
+      ;; connection the moment it was accepted.
+      (with-buffered-bytes (stream #())
+        (let ((reader (cl-ssl.record::make-tls-record-reader)))
+          ;; CLOSE answers NIL, so it cannot be a conjunct of the AND: that
+          ;; would read as a failure to close rather than as the end.
+          (and (eq :starved (reader-status stream reader))
+               (progn (close stream)
+                      (eq :eof (reader-status stream reader))))))))
+
+  (funcall check "The blocking reader still waits for the whole record"
+    (lambda ()
+      ;; decode-record is what the socket path uses, and it must behave as it
+      ;; always has: a record only once the record is whole.
+      (with-buffered-bytes (stream #(22 3 3 0 2 65 66))
+        (let ((record (cl-ssl.record::decode-record stream)))
+          (and (= 22 (cl-ssl.record::tls-record-content-type record))
+               (equal '(65 66) (record-payload-list record)))))))
+
+  (funcall check "The blocking reader still asks for more on a buffered stream"
+    (lambda ()
+      (with-buffered-bytes (stream #(22 3 3 0 2 65))
+        (starve-p (lambda () (cl-ssl.record::decode-record stream))))))
+)
+
 (defun run-handshake-tests (check)
   (funcall check "Encode ClientHello"
     (lambda ()
@@ -233,6 +336,8 @@ protocol failure: the record layer must ask for more rather than report one."
     (run-record-tests check)
     (format t "~%--- Buffered Stream Tests ---~%")
     (run-buffered-stream-tests check)
+    (format t "~%--- Record Reader Tests ---~%")
+    (run-record-reader-tests check)
     (format t "~%--- Handshake Tests ---~%")
     (run-handshake-tests check)
     (format t "~%--- TLS 1.0 Tests ---~%")
