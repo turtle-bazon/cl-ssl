@@ -51,50 +51,42 @@ the client writes with client_write keys; the server with server_write keys."
                   (tls-context-read-state ctx) server-state)))))
   (cl-ssl.handshake::handshake-state-master-secret hs-state))
 
+(defun read-handshake-record-plaintext (stream hs-state ctx version label)
+  "Read one record and, when the read side already has keys, decrypt it as a
+handshake record. Returns the full handshake message, header included, which
+is what the transcript needs."
+  (let* ((record (cl-ssl.record::decode-record stream))
+         (raw-payload (cl-ssl.record::tls-record-payload record)))
+    (unless record (error "Failed to read ~A" label))
+    (if (tls-context-read-state ctx)
+        ;; After the peer's ChangeCipherSpec the payload arrives encrypted
+        (or (cl-ssl.crypto:record-decrypt
+             (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+             (tls-context-read-state ctx)
+             cl-ssl.record::+content-handshake+
+             raw-payload
+             version)
+            (error "Failed to decrypt ~A" label))
+        raw-payload)))
+
 (defun verify-finished-message (stream hs-state ctx master-secret label &optional (version #x0303))
   "Read Finished record, decrypt if needed, verify against expected verify data.
 Expected data covers the transcript NOT including this Finished; after a
 successful check the Finished is appended so the responder's own Finished
 (whose transcript includes the peer's) is computed correctly."
-  (let ((record (cl-ssl.record::decode-record stream)))
-    (unless record (error "Failed to read Finished"))
-    (let* ((raw-payload (cl-ssl.record::tls-record-payload record))
-           ;; After the peer's ChangeCipherSpec the Finished arrives encrypted
-           (payload (if (tls-context-read-state ctx)
-                        (or (cl-ssl.crypto:record-decrypt
-                             (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
-                             (tls-context-read-state ctx)
-                             cl-ssl.record::+content-handshake+
-                             raw-payload
-                             version)
-                            (progn
-                              (format t "[DEC] suite=#x~4,'0X seq=~A key=~A mac=~A iv=~A~%"
-                                      (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
-                                      (cl-ssl.handshake:cipher-state-sequence-number
-                                       (tls-context-read-state ctx))
-                                      (ironclad:byte-array-to-hex-string
-                                       (cl-ssl.handshake:cipher-state-encryption-key
-                                        (tls-context-read-state ctx)))
-                                      (ironclad:byte-array-to-hex-string
-                                       (cl-ssl.handshake:cipher-state-mac-key
-                                        (tls-context-read-state ctx)))
-                                      (ironclad:byte-array-to-hex-string
-                                       (cl-ssl.handshake:cipher-state-iv
-                                        (tls-context-read-state ctx))))
-                              (error "Failed to decrypt ~A" label)))
-                        raw-payload))
-           (body (subseq payload 4))
-           (prf-hash (cl-ssl.crypto:cipher-suite-prf-hash
-                      (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
-           (expected (cl-ssl.crypto:compute-verify-data
-                      master-secret label
-                      (cl-ssl.handshake::handshake-state-handshake-messages hs-state)
-                      version
-                      prf-hash)))
-      (unless (equalp body expected)
-        (error "~A verification failed" label))
-      ;; Include peer's Finished in transcript for our own Finished computation
-      (cl-ssl.handshake:append-handshake-message hs-state payload))))
+  (let* ((payload (read-handshake-record-plaintext stream hs-state ctx version label))
+         (body (subseq payload 4))
+         (prf-hash (cl-ssl.crypto:cipher-suite-prf-hash
+                    (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
+         (expected (cl-ssl.crypto:compute-verify-data
+                    master-secret label
+                    (cl-ssl.handshake::handshake-state-handshake-messages hs-state)
+                    version
+                    prf-hash)))
+    (unless (equalp body expected)
+      (error "~A verification failed" label))
+    ;; Include peer's Finished in transcript for our own Finished computation
+    (cl-ssl.handshake:append-handshake-message hs-state payload)))
 
 ;;; Server helpers
 
@@ -438,6 +430,32 @@ key-share group we have in common, preferring x25519 over secp256r1."
           (setf (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
                 (car ks)))))))
 
+(defun tls13-psk-binder-matches-p (hs-state psk hash-type prefix binder)
+  "Check a client's PSK binder over the partial ClientHello PREFIX.
+The PSK is the only secret available before the handshake keys exist, so the
+binder comes from the early secret's finished key (RFC 8446 4.2.11.2)."
+  (let* ((hash-len (ecase hash-type (:sha256 32) (:sha384 48)))
+         (zeros (make-array hash-len :element-type '(unsigned-byte 8)
+                            :initial-element 0))
+         (early-secret (cl-ssl.crypto:tls13-extract-secret zeros psk hash-type))
+         (finished-key (cl-ssl.crypto:tls13-compute-finished-key
+                        early-secret hash-type)))
+    (equalp (ecase hash-type
+              (:sha256 (cl-ssl.crypto:hmac-sha256
+                        finished-key (cl-ssl.crypto:sha256 prefix)))
+              (:sha384 (cl-ssl.crypto:hmac-sha384
+                        finished-key (cl-ssl.crypto:sha384 prefix))))
+            binder)))
+
+(defun tls13-binder-transcript-prefix (payload binder-len)
+  "The transcript prefix a PSK binder covers: the ClientHello up to but not
+including the binders field. PAYLOAD is the whole handshake message, header
+included, so what comes off the end is the binders length, the binder length
+prefix and the binder value: three bytes and the binder. Dropping only the
+binder left those three in the hash, which is why no resumption offer was
+ever accepted."
+  (subseq payload 0 (- (length payload) binder-len 3)))
+
 (defun tls13-accept-psk-offer (ctx hs-state client-hello payload)
   "Check a pre_shared_key offer against the session cache. On success record
 the PSK in HS-STATE and return the cached session's cipher suite, which
@@ -462,31 +480,11 @@ no matching ticket, or the binder does not check out."
                        (tls13-suite-hash-type cached-suite)
                        (cl-ssl.handshake::handshake-state-tls13-hash-type
                         hs-state)))
-                 (hash-len (ecase hash-type (:sha256 32) (:sha384 48)))
                  (psk (getf entry :psk))
-                 (early-secret
-                   (cl-ssl.crypto:tls13-extract-secret
-                    (make-array hash-len :element-type '(unsigned-byte 8)
-                                :initial-element 0)
-                    psk hash-type))
-                 (finished-key
-                   (cl-ssl.crypto:tls13-compute-finished-key early-secret hash-type))
-                 ;; The binder transcript is the partial ClientHello up to but
-                 ;; not including the binders field (RFC 8446 4.2.11.2).
-                 ;; PAYLOAD is the whole handshake message, header included, so
-                 ;; what comes off the end is the binders length, the binder
-                 ;; length prefix and the binder value: three bytes and the
-                 ;; binder. Dropping only the binder left those three in the
-                 ;; hash, which is why no resumption offer was ever accepted.
-                 (binder-len (length (first binders)))
-                 (prefix (subseq payload 0 (- (length payload) binder-len 3)))
-                 (th (ecase hash-type
-                       (:sha256 (cl-ssl.crypto:sha256 prefix))
-                       (:sha384 (cl-ssl.crypto:sha384 prefix))))
-                 (expected (ecase hash-type
-                             (:sha256 (cl-ssl.crypto:hmac-sha256 finished-key th))
-                             (:sha384 (cl-ssl.crypto:hmac-sha384 finished-key th)))))
-            (when (equalp expected (first binders))
+                 (prefix (tls13-binder-transcript-prefix
+                          payload (length (first binders)))))
+            (when (tls13-psk-binder-matches-p hs-state psk hash-type prefix
+                                             (first binders))
               (setf (cl-ssl.handshake::handshake-state-tls13-psk hs-state) psk)
               cached-suite)))))))
 
@@ -646,8 +644,9 @@ HelloRetryRequest, which is the one ServerHello that carries no key."
       (when (and payload (= (aref payload 0) cl-ssl.handshake::+handshake-server-hello-done+))
         (cl-ssl.handshake:append-handshake-message hs-state payload)))))
 
-(defun tls-client-init-state (ctx hs-state)
-  "Fill in the client handshake state we know before the ClientHello goes out:\nhighest version we offer, our random, the first ALPN protocol, the SNI\nhostname, and any pending PSK resumption offer. The PSK has to be set\nbefore the ClientHello is encoded: the binder needs the hash type, which on\nresumption comes from the cached session's cipher suite."
+(defun tls-client-max-version (ctx)
+  "The highest TLS version this context offers, defaulting to TLS 1.2 when
+the context names no versions at all."
   (let ((max-version (loop for p in (tls-context-protocols ctx)
                            maximize (case p
                                       (:tls-1.0 #x0301)
@@ -655,24 +654,18 @@ HelloRetryRequest, which is the one ServerHello that carries no key."
                                       (:tls-1.2 #x0303)
                                       (:tls-1.3 #x0304)
                                       (otherwise 0)))))
-    (setf (cl-ssl.handshake::handshake-state-version hs-state)
-          (or (and (plusp max-version) max-version) #x0303)))
-  (setf (cl-ssl.handshake::handshake-state-client-random hs-state)
-        (cl-ssl.crypto:generate-random-bytes 32))
-  (when (tls-context-alpn-protocols ctx)
-    (setf (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state)
-          (first (tls-context-alpn-protocols ctx))))
-  (when (tls-context-hostname ctx)
-    (setf (cl-ssl.handshake::handshake-state-hostname hs-state)
-          (tls-context-hostname ctx)))
-  ;; Pending PSK resumption offer: populate state BEFORE the CH is built
-  ;; (the binder computation inside encode-client-hello needs the hash
-  ;; type, which on resumption comes from the cached session's suite).
+    (or (and (plusp max-version) max-version) #x0303)))
+
+(defun tls-client-offer-psk (ctx hs-state)
+  "Load any pending PSK resumption offer into the state.
+This has to happen BEFORE the ClientHello is built: the binder computation
+inside encode-client-hello needs the hash type, which on resumption comes
+from the cached session's suite rather than the one this handshake picks.
+The offer is recorded on its own, since the PSK itself is cleared later if
+the server does not select it: asking afterwards then reports the outcome
+rather than whether we offered."
   (let ((pending (tls-context-pending-psk ctx)))
     (when pending
-      ;; Record the offer on its own. The PSK itself is cleared below if the
-      ;; server does not select it, so asking about it afterwards reports the
-      ;; outcome rather than whether we offered.
       (setf (cl-ssl.handshake::handshake-state-tls13-psk-offered hs-state) t)
       (setf (cl-ssl.handshake::handshake-state-tls13-psk hs-state)
             (getf pending :psk)
@@ -685,57 +678,75 @@ HelloRetryRequest, which is the one ServerHello that carries no key."
       (when (getf pending :cipher-suite)
         (setf (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)
               (tls13-suite-hash-type (getf pending :cipher-suite)))))
-    (setf (tls-context-pending-psk ctx) nil))
-)
+    (setf (tls-context-pending-psk ctx) nil)))
+
+(defun tls-client-init-state (ctx hs-state)
+  "Fill in what we know before the ClientHello goes out: the version we
+offer, our random, the first ALPN protocol, the SNI hostname, and any
+pending resumption offer."
+  (setf (cl-ssl.handshake::handshake-state-version hs-state)
+        (tls-client-max-version ctx)
+        (cl-ssl.handshake::handshake-state-client-random hs-state)
+        (cl-ssl.crypto:generate-random-bytes 32))
+  (when (tls-context-alpn-protocols ctx)
+    (setf (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state)
+          (first (tls-context-alpn-protocols ctx))))
+  (when (tls-context-hostname ctx)
+    (setf (cl-ssl.handshake::handshake-state-hostname hs-state)
+          (tls-context-hostname ctx)))
+  (tls-client-offer-psk ctx hs-state))
+
+(defun apply-hrr-transcript-fixup (hs-state)
+  "Replace ClientHello1 in the transcript with the synthetic message_hash
+entry RFC 8446 4.4.1 requires before the second ClientHello is appended."
+  (let* ((msgs (cl-ssl.handshake::handshake-state-handshake-messages hs-state))
+         (vec (make-array (length msgs) :element-type '(unsigned-byte 8))))
+    (dotimes (i (length vec)) (setf (aref vec i) (aref msgs i)))
+    ;; locate the HelloRetryRequest: the last server_hello message
+    (let ((pos 0) (hrr-start nil))
+      (loop while (< pos (length vec))
+            do (let ((hlen (+ (* 256 (aref vec (+ pos 1)))
+                            (* 256 (aref vec (+ pos 2)))
+                            (aref vec (+ pos 3)))))
+                 (when (= (aref vec pos) 2) (setf hrr-start pos))
+                 (incf pos (+ 4 hlen))))
+      (when hrr-start
+        (cl-ssl.handshake::tls13-apply-hrr-transcript
+         hs-state (subseq vec hrr-start)
+         (cl-ssl.crypto:cipher-suite-prf-hash
+          (or (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+              #xC02F)))))))
+
+(defun tls-client-retry-requested-group (hs-state)
+  "Replace all our key shares with one for the group the server asked for, and
+clear the negotiated suite so the resent ClientHello offers the full list
+again: RFC 8446 requires CH#2 suites to include the one already shared."
+  (let ((group (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)))
+    (multiple-value-bind (priv pub)
+        (cl-ssl.crypto:ecdh-generate-key (tls13-group-keyword group))
+      (setf (cl-ssl.handshake::handshake-state-tls13-key-share-private hs-state)
+            (list (cons group priv))
+            (cl-ssl.handshake::handshake-state-tls13-key-share-public hs-state)
+            (list (cons group pub))
+            (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
+            group
+            (cl-ssl.handshake::handshake-state-tls13-hrr hs-state)
+            t
+            (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+            nil))))
 
 (defun tls-client-maybe-hello-retry-request (ctx stream hs-state)
-  "Handle a TLS 1.3 HelloRetryRequest, if the server sent one."
+  "Handle a TLS 1.3 HelloRetryRequest, if the server sent one: resend the
+ClientHello for the group it named and read the real ServerHello."
   (when (and (= (cl-ssl.handshake::handshake-state-version hs-state) #x0304)
              (cl-ssl.handshake::handshake-state-tls13-hrr hs-state))
-    ;; RFC 8446 Section 4.4.1: replace CH1 in the transcript with the
-    ;; synthetic message_hash entry before appending CH2.
-    (let* ((msgs (cl-ssl.handshake::handshake-state-handshake-messages hs-state))
-           (vec (make-array (length msgs) :element-type '(unsigned-byte 8))))
-      (dotimes (i (length vec)) (setf (aref vec i) (aref msgs i)))
-      ;; locate the HelloRetryRequest (the last server_hello message)
-      (let ((pos 0) (hrr-start nil))
-        (loop while (< pos (length vec))
-              do (let* ((htype (aref vec pos))
-                        (hlen (+ (* 256 (aref vec (+ pos 1)))
-                                 (* 256 (aref vec (+ pos 2)))
-                                 (aref vec (+ pos 3)))))
-                   (when (= htype 2) (setf hrr-start pos))
-                   (incf pos (+ 4 hlen))))
-        (when hrr-start
-          (cl-ssl.handshake::tls13-apply-hrr-transcript
-           hs-state (subseq vec hrr-start)
-           (cl-ssl.crypto:cipher-suite-prf-hash
-            (or (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
-                #xC02F))))))
-    (let* ((group (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state))
-           (curve (tls13-group-keyword group)))
-      (multiple-value-bind (priv pub)
-          (cl-ssl.crypto:ecdh-generate-key curve)
-        ;; replace ALL shares with just the requested group; also clear
-        ;; the negotiated suite so the resent CH offers the full list
-        ;; again (RFC 8446 requires CH#2 suites to include the shared one)
-        (setf (cl-ssl.handshake::handshake-state-tls13-key-share-private hs-state)
-              (list (cons group priv))
-              (cl-ssl.handshake::handshake-state-tls13-key-share-public hs-state)
-              (list (cons group pub))
-              (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
-              group
-              (cl-ssl.handshake::handshake-state-tls13-hrr hs-state)
-              t
-              (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
-              nil)
-        ;; send CH#2 and read the real ServerHello
-        (send-handshake-record stream hs-state
-                               (cl-ssl.handshake::encode-client-hello hs-state))
-        (read-server-hello-for-client stream hs-state ctx)
-        ;; CH#2 done; clear the HRR flag
-        (setf (cl-ssl.handshake::handshake-state-tls13-hrr hs-state) nil))))
-)
+    (apply-hrr-transcript-fixup hs-state)
+    (tls-client-retry-requested-group hs-state)
+    (send-handshake-record stream hs-state
+                           (cl-ssl.handshake::encode-client-hello hs-state))
+    (read-server-hello-for-client stream hs-state ctx)
+    ;; CH#2 done; clear the HRR flag
+    (setf (cl-ssl.handshake::handshake-state-tls13-hrr hs-state) nil)))
 
 (defun tls-client-finish-pre13 (ctx stream hs-state)
   "The TLS 1.2 and earlier flow once the ServerHello has been read."
@@ -1482,6 +1493,35 @@ a later ClientHello offering this ticket can resume the session."
                     (cl-ssl.handshake::handshake-state-cipher-suite hs-state))))))
     ticket))
 
+(defun tls13-resumption-psk-for (hs-state nst)
+  "The resumption PSK a NewSessionTicket implies: the same one the server
+derived, from the resumption master secret over the transcript that ended at
+the server Finished and the ticket's own nonce."
+  (let ((hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)))
+    (cl-ssl.crypto:tls13-resumption-psk
+     (cl-ssl.crypto:tls13-resumption-master-secret
+      (cl-ssl.handshake::handshake-state-tls13-master-secret hs-state)
+      (cl-ssl.handshake::handshake-state-tls13-th-after-server-fin hs-state)
+      hash-type)
+     (getf nst :nonce)
+     hash-type)))
+
+(defun tls13-store-resumption-session (ctx hs-state nst)
+  "Keep the resumption PSK client-side, keyed by ticket, for a later attempt.
+The same entry shape the server caches, so both sides read one record."
+  (let ((psk (tls13-resumption-psk-for hs-state nst))
+        (cache (tls-context-session-cache ctx)))
+    (when cache
+      (bordeaux-threads:with-lock-held ((tls-context-session-cache-lock ctx))
+        (setf (gethash (bytes->hex-string (getf nst :ticket)) cache)
+              (list :lifetime (getf nst :lifetime)
+                    :age-add (getf nst :age-add)
+                    :nonce (getf nst :nonce)
+                    :psk psk
+                    :issue-time (get-universal-time)
+                    :cipher-suite
+                    (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))))))
+
 (defun tls13-recv-new-session-ticket (ctx)
   "Read one post-handshake NewSessionTicket and store it in the context
 session cache. Returns the ticket bytes or NIL if the record was not a
@@ -1489,41 +1529,21 @@ handshake message carrying a ticket."
   (let* ((hs-state (tls-context-handshake-state ctx))
          (read-keys (multiple-value-list (tls13-app-read-keys hs-state))))
     (destructuring-bind (key iv) read-keys
-      (let ((seq-num (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state)))
-        (multiple-value-bind (ct plaintext)
-            (cl-ssl.crypto:tls13-record-decrypt
-             key iv seq-num
-             (cl-ssl.record::tls-record-payload
-              (or (cl-ssl.record::decode-record (tls-context-stream ctx))
-                  (error "No record for session ticket")))
-             (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
-          (when (and (= ct cl-ssl.record::+content-handshake+)
-                     (= (aref plaintext 0) cl-ssl.handshake::+handshake-new-session-ticket+))
-            (incf (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state))
-            (let ((nst (cl-ssl.handshake::decode-new-session-ticket
-                        (subseq plaintext 4))))
-              ;; Derive the same resumption PSK the server stored and keep it
-              ;; client-side keyed by ticket for a future resumption attempt.
-              (let* ((hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
-                     (rms (cl-ssl.crypto:tls13-resumption-master-secret
-                           (cl-ssl.handshake::handshake-state-tls13-master-secret hs-state)
-                           (cl-ssl.handshake::handshake-state-tls13-th-after-server-fin hs-state)
-                           hash-type))
-                     (psk (cl-ssl.crypto:tls13-resumption-psk
-                           rms (getf nst :nonce) hash-type))
-                     (cache (tls-context-session-cache ctx)))
-                (when cache
-                  (bordeaux-threads:with-lock-held
-                      ((tls-context-session-cache-lock ctx))
-                    (setf (gethash (bytes->hex-string (getf nst :ticket)) cache)
-                          (list :lifetime (getf nst :lifetime)
-                              :age-add (getf nst :age-add)
-                              :nonce (getf nst :nonce)
-                              :psk psk
-                              :issue-time (get-universal-time)
-                              :cipher-suite
-                              (cl-ssl.handshake::handshake-state-cipher-suite hs-state))))))
-              (getf nst :ticket))))))))
+      (multiple-value-bind (ct plaintext)
+          (cl-ssl.crypto:tls13-record-decrypt
+           key iv
+           (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state)
+           (cl-ssl.record::tls-record-payload
+            (or (cl-ssl.record::decode-record (tls-context-stream ctx))
+                (error "No record for session ticket")))
+           (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
+        (when (and (= ct cl-ssl.record::+content-handshake+)
+                   (= (aref plaintext 0) cl-ssl.handshake::+handshake-new-session-ticket+))
+          (incf (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state))
+          (let ((nst (cl-ssl.handshake::decode-new-session-ticket
+                      (subseq plaintext 4))))
+            (tls13-store-resumption-session ctx hs-state nst)
+            (getf nst :ticket)))))))
 
 (defun bytes->hex-string (bytes)
   (format nil "~{~2,'0X~}" (coerce bytes 'list)))
@@ -2081,44 +2101,37 @@ Returns :requested if we should also send our own KeyUpdate, or :not-sent."
          (hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
          (key-len (if (= (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
                           #x1303)
-                      32
-                      (ecase hash-type (:sha256 16) (:sha384 32))))
-        (is-server (cl-ssl.handshake::handshake-state-tls13-is-server hs-state)))
-    (multiple-value-bind (rkey riv)
-        (if is-server
-            (values (cl-ssl.handshake::handshake-state-tls13-client-app-key hs-state)
-                    (cl-ssl.handshake::handshake-state-tls13-client-app-iv hs-state))
-            (values (cl-ssl.handshake::handshake-state-tls13-server-app-key hs-state)
-                    (cl-ssl.handshake::handshake-state-tls13-server-app-iv hs-state)))
-      (let ((seq-num (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state)))
-        (multiple-value-bind (ct plaintext)
-            (cl-ssl.crypto:tls13-record-decrypt
-             rkey riv seq-num
-             (cl-ssl.record::tls-record-payload
-              (or (cl-ssl.record::decode-record (tls-context-stream ctx))
-                  (error "No record for KeyUpdate")))
-             hash-type)
-          (when (and (= ct cl-ssl.record::+content-handshake+)
-                     (= (aref plaintext 0) cl-ssl.handshake::+handshake-key-update+))
-            ;; Rotate READ keys
-            (let* ((old-secret (if is-server
-                                   (cl-ssl.handshake::handshake-state-tls13-c-ap-traffic-secret hs-state)
-                                   (cl-ssl.handshake::handshake-state-tls13-s-ap-traffic-secret hs-state)))
-                   (label (flexi-streams:string-to-octets "tls13 upd" :external-format :ascii))
-                   (new-key-iv (cl-ssl.crypto:hkdf-expand
-                                old-secret
-                                (concatenate '(vector (unsigned-byte 8))
-                                             (vector 0 0) label #(0))
-                                (+ key-len 12))))
-              (let ((new-key (subseq new-key-iv 0 key-len))
-                    (new-iv (subseq new-key-iv key-len (+ key-len 12))))
-                (if is-server
-                    (setf (cl-ssl.handshake::handshake-state-tls13-client-app-key hs-state) new-key
-                          (cl-ssl.handshake::handshake-state-tls13-client-app-iv hs-state) new-iv)
-                    (setf (cl-ssl.handshake::handshake-state-tls13-server-app-key hs-state) new-key
-                          (cl-ssl.handshake::handshake-state-tls13-server-app-iv hs-state) new-iv))
-                (setf (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state) 0)
-                (cl-ssl.handshake::decode-key-update (subseq plaintext 4))))))))))
+                      16 32))
+         (is-server (cl-ssl.handshake::handshake-state-tls13-is-server hs-state)))
+    (multiple-value-bind (rkey riv) (tls13-app-read-keys hs-state)
+      (multiple-value-bind (ct plaintext)
+          (cl-ssl.crypto:tls13-record-decrypt
+           rkey riv
+           (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state)
+           (cl-ssl.record::tls-record-payload
+            (or (cl-ssl.record::decode-record (tls-context-stream ctx))
+                (error "No record for KeyUpdate")))
+           hash-type)
+        (when (and (= ct cl-ssl.record::+content-handshake+)
+                   (= (aref plaintext 0) cl-ssl.handshake::+handshake-key-update+))
+          ;; application_traffic_secret_N+1 = HKDF-Expand(secret_N, label, "")
+          (let* ((old-secret (if is-server
+                                 (cl-ssl.handshake::handshake-state-tls13-c-ap-traffic-secret
+                                  hs-state)
+                                 (cl-ssl.handshake::handshake-state-tls13-s-ap-traffic-secret
+                                  hs-state)))
+                 (label (flexi-streams:string-to-octets "tls13 upd"
+                                                        :external-format :ascii))
+                 (new-key-iv (cl-ssl.crypto:hkdf-expand
+                              old-secret
+                              (concatenate '(vector (unsigned-byte 8))
+                                           (vector 0 0) label #(0))
+                              (+ key-len 12))))
+            (tls13-set-app-read-key-and-iv hs-state is-server
+                                           (subseq new-key-iv 0 key-len)
+                                           (subseq new-key-iv key-len (+ key-len 12)))
+            (setf (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state) 0)
+            (cl-ssl.handshake::decode-key-update (subseq plaintext 4))))))))
 
 
 ;;; TLS 1.2 Session Resumption via Session IDs (RFC 5246 Section F.1.4)
