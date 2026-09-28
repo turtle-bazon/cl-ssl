@@ -195,6 +195,22 @@ For ECDHE: cke-payload is the ECDH public key bytes."
 
 ;;; Client helpers
 
+(defun parse-tls12-certificate-chain (cert-der)
+  "Parse a TLS 1.2 certificate_list, PEM or DER per entry, leaf first.
+A TLS 1.2 chain has no per-certificate extensions, so each entry is just a
+24-bit length and the certificate itself."
+  (let ((certs nil)
+        (pos 0))
+    (loop while (< pos (length cert-der)) do
+      (let* ((cert-len (cl-ssl.handshake::%be24 cert-der pos))
+             (single-cert (subseq cert-der (+ pos 3) (+ pos 3 cert-len))))
+        (incf pos (+ 3 cert-len))
+        (let* ((der (handler-case (cl-ssl.x509:pem-decode single-cert)
+                      (error () single-cert)))
+               (parsed (cl-ssl.x509:parse-certificate der)))
+          (when parsed (push parsed certs)))))
+    (nreverse certs)))
+
 (defun process-server-certificate (stream hs-state ctx)
   "Read Certificate message, parse X.509, extract public key.
 For RSA certs, stores plist (:n <int> :e <int>). For ECDSA, stores raw key bytes.
@@ -205,52 +221,25 @@ If verify-mode is :peer, verifies certificate chain against CA store."
     (unless record (error "Failed to read Certificate"))
     (when (and payload (= (aref payload 0) cl-ssl.handshake::+handshake-certificate+))
       (let* ((body (subseq payload 4))
-             (chain-len (logior (ash (aref body 0) 16) (ash (aref body 1) 8) (aref body 2)))
+             (chain-len (cl-ssl.handshake::%be24 body 0))
              (cert-der (subseq body 3 (+ 3 chain-len))))
         (cl-ssl.handshake:append-handshake-message hs-state payload)
-        ;; Parse all certificates in chain
-        (let ((certs nil)
-              (pos 0))
-          (loop while (< pos (length cert-der))
-                do (let* ((cert-len (logior (ash (aref cert-der pos) 16)
-                                            (ash (aref cert-der (+ pos 1)) 8)
-                                            (aref cert-der (+ pos 2))))
-                          (single-cert (subseq cert-der (+ pos 3) (+ pos 3 cert-len))))
-                     (incf pos 3)
-                     (incf pos cert-len)
-                     (let* ((der (handler-case (cl-ssl.x509:pem-decode single-cert)
-                                   (error () single-cert)))
-                            (parsed (cl-ssl.x509:parse-certificate der)))
-                       (when parsed (push parsed certs)))))
-          (setf certs (nreverse certs))
+        (let ((certs (parse-tls12-certificate-chain cert-der)))
           (when certs
-            (let ((leaf (first certs)))
-              (setf (cl-ssl.handshake::handshake-state-server-certificate hs-state) leaf)
-            (when (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state)
-              (setf (tls-context-peer-ocsp-response ctx)
-                    (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state)))
-              ;; Verify hostname if set
-              (when (cl-ssl.handshake:handshake-state-hostname hs-state)
-                (unless (cl-ssl.x509:verify-hostname
-                         leaf
-                         (cl-ssl.handshake:handshake-state-hostname hs-state))
+            (let ((leaf (first certs))
+                  (hostname (cl-ssl.handshake::handshake-state-hostname hs-state)))
+              (setf (cl-ssl.handshake::handshake-state-server-certificate hs-state)
+                    leaf)
+              (when (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state)
+                (setf (tls-context-peer-ocsp-response ctx)
+                      (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state)))
+              (when hostname
+                (unless (cl-ssl.x509:verify-hostname leaf hostname)
                   (error "Certificate hostname verification failed for ~A"
-                         (cl-ssl.handshake:handshake-state-hostname hs-state))))
-              ;; Verify chain if verify-mode is :peer
-              (when (eq (tls-context-verify-mode ctx) :peer)
-                (let ((ca-store (tls-context-ca-certificates ctx)))
-                  (unless ca-store
-                    (error "No CA certificates loaded for verification"))
-                  (cl-ssl.x509:verify-certificate-chain
-                   certs ca-store :verify-hostname nil
-                   :hostname (cl-ssl.handshake::handshake-state-hostname hs-state))))
-              ;; Extract public key from leaf
-              (let* ((pub-info (cl-ssl.x509:x509-certificate-public-key leaf))
-                     (key-bytes (if (listp pub-info) (getf pub-info :key-bytes) pub-info)))
-                (setf (cl-ssl.handshake::handshake-state-server-key-pub hs-state)
-                      (if (eq (cl-ssl.x509:public-key-type pub-info) :rsa)
-                          (cl-ssl.x509:parse-rsa-public-key key-bytes)
-                          key-bytes))))))))))
+                         hostname)))
+              (tls13-verify-peer-chain certs ctx hostname)
+              (setf (cl-ssl.handshake::handshake-state-server-key-pub hs-state)
+                    (tls13-certificate-key-bytes leaf)))))))))
 
 (defun curve-id-to-group (id)
   "Convert a TLS NamedCurve registry id to our group keyword."
@@ -581,9 +570,22 @@ no matching ticket, or the binder does not check out."
 
 ;;; Client handshake
 
-(defun read-server-hello-for-client (stream hs-state ctx)
-  "Read ServerHello, store cipher suite, server random, ALPN, negotiated version.
-Skips compatibility ChangeCipherSpec records (sent by OpenSSL around HRR)."
+(defun server-hello-tls13-hrr-p (sh-data hs-state)
+  "True if this ServerHello is a HelloRetryRequest.
+That is either an explicit HRR key_share, which names a group and carries no
+key, or a full ServerHello selecting a group we never sent a share for."
+  (or (getf sh-data :hrr-group)
+      (and (getf sh-data :key-share)
+           (not (assoc (car (getf sh-data :key-share))
+                       (cl-ssl.handshake::handshake-state-tls13-key-share-private
+                        hs-state)
+                       :test #'=)))))
+
+(defun read-server-hello-record (stream)
+  "Read records until the next handshake record, and check it is a ServerHello.
+Returns the full handshake message, header included, since the transcript
+needs it. Compatibility ChangeCipherSpec records, which OpenSSL sends around
+HelloRetryRequest, are skipped."
   (let* ((record (loop for r = (cl-ssl.record::decode-record stream)
                        unless r do (error "Failed to read ServerHello")
                        when (/= (cl-ssl.record::tls-record-content-type r)
@@ -592,52 +594,49 @@ Skips compatibility ChangeCipherSpec records (sent by OpenSSL around HRR)."
          (payload (cl-ssl.record::tls-record-payload record)))
     (unless (= (aref payload 0) cl-ssl.handshake::+handshake-server-hello+)
       (error "Expected ServerHello"))
-      (let ((sh-payload (subseq payload 4))
-            (version-pos 4))
-        ;; Extract negotiated version from ServerHello (first 2 bytes of payload)
-        (let ((server-version (logior (ash (aref sh-payload 0) 8)
-                                      (aref sh-payload 1))))
-          (setf (cl-ssl.handshake::handshake-state-version hs-state) server-version))
-        (let ((sh-data (cl-ssl.handshake::decode-server-hello sh-payload)))
-          ;; Transcript uses the FULL handshake message including header
-          (cl-ssl.handshake:append-handshake-message hs-state payload)
-          (setf (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
-                (getf sh-data :cipher-suite))
-          (setf (cl-ssl.handshake::handshake-state-server-random hs-state)
-                (getf sh-data :server-random))
-          ;; TLS 1.3: negotiated version comes from supported_versions extension
-          (when (getf sh-data :supported-version)
-            (setf (cl-ssl.handshake::handshake-state-version hs-state)
-                  (getf sh-data :supported-version)))
-          ;; TLS 1.3: if we offered a PSK but the SH lacks pre_shared_key,
-          ;; the server rejected resumption -- fall back to full handshake
-          (when (and (cl-ssl.handshake::handshake-state-tls13-psk hs-state)
-                     (not (getf sh-data :pre-shared-key-selected)))
-            (setf (cl-ssl.handshake::handshake-state-tls13-psk hs-state) nil))
-          (when (getf sh-data :pre-shared-key-selected)
-            (setf (cl-ssl.handshake::handshake-state-tls13-psk-accepted hs-state) t))
-          ;; TLS 1.3 HelloRetryRequest detection: either an explicit HRR
-          ;; key_share (bare group, no key) or a full SH selecting a group
-          ;; we did NOT send a share for.
-          (when (or (getf sh-data :hrr-group)
-                    (and (getf sh-data :key-share)
-                         (not (assoc (car (getf sh-data :key-share))
-                                     (cl-ssl.handshake::handshake-state-tls13-key-share-private
-                                      hs-state)
-                                     :test #'=))))
-            (when (getf sh-data :hrr-group)
-              ;; HRR names the group to use
-              (setf (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
-                    (getf sh-data :hrr-group)))
-            (setf (cl-ssl.handshake::handshake-state-tls13-hrr hs-state) t))
-          ;; TLS 1.3: store server key share
-          (when (getf sh-data :key-share)
-            (setf (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)
-                  (cdr (getf sh-data :key-share)))
-            (setf (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
-                  (car (getf sh-data :key-share))))
-          (when (getf sh-data :alpn)
-            (setf (tls-context-negotiated-alpn ctx) (getf sh-data :alpn)))))))
+    payload))
+
+(defun read-server-hello-note-psk (sh-data hs-state)
+  "Record whether the server selected our PSK, and drop the PSK if not: an
+offer the server ignored means a full handshake, not a resumption."
+  (if (getf sh-data :pre-shared-key-selected)
+      (setf (cl-ssl.handshake::handshake-state-tls13-psk-accepted hs-state) t)
+      (when (cl-ssl.handshake::handshake-state-tls13-psk hs-state)
+        (setf (cl-ssl.handshake::handshake-state-tls13-psk hs-state) nil))))
+
+(defun read-server-hello-note-key-share (sh-data hs-state)
+  "Record the server key share and the group it selected, and flag a
+HelloRetryRequest, which is the one ServerHello that carries no key."
+  (when (server-hello-tls13-hrr-p sh-data hs-state)
+    (when (getf sh-data :hrr-group)
+      (setf (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
+            (getf sh-data :hrr-group)))
+    (setf (cl-ssl.handshake::handshake-state-tls13-hrr hs-state) t))
+  (when (getf sh-data :key-share)
+    (setf (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)
+          (cdr (getf sh-data :key-share))
+          (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
+          (car (getf sh-data :key-share)))))
+
+(defun read-server-hello-for-client (stream hs-state ctx)
+  "Read ServerHello, store cipher suite, server random, ALPN, negotiated version."
+  (let ((payload (read-server-hello-record stream)))
+    (cl-ssl.handshake:append-handshake-message hs-state payload)
+    (let* ((sh-payload (subseq payload 4))
+           (sh-data (cl-ssl.handshake::decode-server-hello sh-payload)))
+      ;; The legacy_version field is only meaningful before TLS 1.3; from
+      ;; 1.3 on, supported_versions carries the real version.
+      (setf (cl-ssl.handshake::handshake-state-version hs-state)
+            (or (getf sh-data :supported-version)
+                (logior (ash (aref sh-payload 0) 8) (aref sh-payload 1)))
+            (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+            (getf sh-data :cipher-suite)
+            (cl-ssl.handshake::handshake-state-server-random hs-state)
+            (getf sh-data :server-random))
+      (read-server-hello-note-psk sh-data hs-state)
+      (read-server-hello-note-key-share sh-data hs-state)
+      (when (getf sh-data :alpn)
+        (setf (tls-context-negotiated-alpn ctx) (getf sh-data :alpn))))))
 
 (defun read-server-hello-done (stream hs-state)
   "Read ServerHelloDone and accumulate."
@@ -1762,14 +1761,17 @@ never staples one, so it passes NIL."
         (push (cl-ssl.x509:parse-certificate der) certs)))
     (values (nreverse certs) chain-end)))
 
-(defun tls13-verify-peer-chain (certs ctx)
+(defun tls13-verify-peer-chain (certs ctx &optional hostname)
   "Check a peer chain against the configured trust store, in :peer mode.
-A client certificate gets no hostname check: there is no name to match."
+HOSTNAME, when given, is carried into the chain check for stacks that verify
+the name as part of building the path. A client certificate gets no name."
   (when (eq (tls-context-verify-mode ctx) :peer)
     (let ((ca-store (tls-context-ca-certificates ctx)))
       (unless ca-store
         (error "No CA certificates loaded for verification"))
-      (cl-ssl.x509:verify-certificate-chain certs ca-store :verify-hostname nil))))
+      (cl-ssl.x509:verify-certificate-chain certs ca-store
+                                           :verify-hostname nil
+                                           :hostname hostname))))
 
 (defun tls13-certificate-key-bytes (cert)
   "The certificate's public key as the verifier wants it: an RSA key parsed
