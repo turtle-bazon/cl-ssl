@@ -56,6 +56,13 @@ Returns T on success, NIL if EOF reached before COUNT bytes read."
 
 (defvar *decode-record-count* 0)
 
+(defun tls-content-type-p (content-type)
+  "True for the content types a TLS record may carry (RFC 8446 5.1)."
+  (or (= content-type +content-change-cipher-spec+)
+      (= content-type +content-alert+)
+      (= content-type +content-handshake+)
+      (= content-type +content-application-data+)))
+
 (defun decode-record (stream)
   "Read and decode TLS record from stream. Returns tls-record or NIL on EOF.
 Signals an error on protocol violations (bad content type, oversized record).
@@ -68,31 +75,15 @@ Handles partial reads correctly by looping until the full record is received."
     (let ((content-type (aref header 0))
           (version (logior (ash (aref header 1) 8) (aref header 2)))
           (length (logior (ash (aref header 3) 8) (aref header 4))))
-      ;; Log raw bytes
-      (with-open-file (f "/tmp/raw-reads.txt" :direction :output
-                         :if-exists :append :if-does-not-exist :create)
-        (format f "REC#~D header=~{~2,'0X~}~%" *decode-record-count*
-                (coerce header 'list)))
-      ;; Validate content type
-      (unless (or (= content-type +content-change-cipher-spec+)
-                  (= content-type +content-alert+)
-                  (= content-type +content-handshake+)
-                  (= content-type +content-application-data+))
+      (unless (tls-content-type-p content-type)
         (error "Invalid TLS record content type: ~D" content-type))
-      ;; Sanity check size
       (when (> length +max-tls-record-size+)
         (error "TLS record too large: ~D bytes" length))
       ;; Read payload with proper partial-read handling
       (let ((payload (make-array length :element-type '(unsigned-byte 8))))
-        (when (> length 0)
-          (unless (read-exactly payload stream length)
-            (error "Connection closed mid-record")))
-        (when (<= length 512)
-          (with-open-file (f "/tmp/record-dump.bin" :direction :output
-                             :element-type '(unsigned-byte 8) :if-exists :append
-                             :if-does-not-exist :create)
-            (write-sequence header f)
-            (write-sequence payload f)))
+        (when (and (plusp length)
+                   (not (read-exactly payload stream length)))
+          (error "Connection closed mid-record"))
         (make-tls-record
          :content-type content-type
          :version version

@@ -125,6 +125,61 @@
 ;;; (unsigned-byte 32) words so all arithmetic stays in fixnums (no bignum
 ;;; allocation). Each block multiply is then 16 table lookups + 16 XORs.
 
+(declaim (inline ghash-shift))
+(defun ghash-shift (v0 v1 v2 v3)
+  "Shift the four-word GF(2^128) value right by one bit, reducing by
+#xE1000000 when a bit falls off the top. Returns the four new words."
+  (declare (optimize (speed 3) (safety 0))
+           (type (unsigned-byte 32) v0 v1 v2 v3))
+  (let ((carry (logand v3 1))
+        (n0 (ash v0 -1))
+        (n1 (logior (ash v1 -1) (ash (logand v0 1) 31)))
+        (n2 (logior (ash v2 -1) (ash (logand v1 1) 31)))
+        (n3 (logior (ash v3 -1) (ash (logand v2 1) 31))))
+    (values (if (= carry 1) (logxor n0 #xE1000000) n0) n1 n2 n3)))
+
+(defun ghash-shift8 (o0 o1 o2 o3)
+  "Eight GHASH-SHIFTs, which moves a table entry on by one byte position."
+  (declare (optimize (speed 3) (safety 0)))
+  (dotimes (i 8)
+    (multiple-value-setq (o0 o1 o2 o3) (ghash-shift o0 o1 o2 o3)))
+  (values o0 o1 o2 o3))
+
+(defun fill-ghash-position-zero (tab h0 h1 h2 h3)
+  "Fill the byte-value entries for position 0: each is B * H, the XOR of the
+hash shifted once per set bit of B."
+  (declare (optimize (speed 3) (safety 0))
+           (type (unsigned-byte 32) h0 h1 h2 h3))
+  (dotimes (b 256)
+    (let ((r0 0) (r1 0) (r2 0) (r3 0)
+          (v0 h0) (v1 h1) (v2 h2) (v3 h3))
+      (dotimes (p 8)
+        (when (logbitp (- 7 p) b)
+          (setf r0 (logxor r0 v0) r1 (logxor r1 v1)
+                r2 (logxor r2 v2) r3 (logxor r3 v3)))
+        (multiple-value-setq (v0 v1 v2 v3) (ghash-shift v0 v1 v2 v3)))
+      (let ((base (* b 4)))
+        (setf (aref tab base) r0
+              (aref tab (+ base 1)) r1
+              (aref tab (+ base 2)) r2
+              (aref tab (+ base 3)) r3)))))
+
+(defun fill-ghash-later-positions (tab)
+  "Fill positions 1..15: each is the previous position shifted right 8 bits."
+  (declare (optimize (speed 3) (safety 0)))
+  (dotimes (j 15)
+    (let ((dst (* (1+ j) 1024))
+          (src (* j 1024)))
+      (dotimes (b 256)
+        (let ((o (* b 4)))
+          (multiple-value-bind (v0 v1 v2 v3)
+              (ghash-shift8 (aref tab (+ src o)) (aref tab (+ src o 1))
+                            (aref tab (+ src o 2)) (aref tab (+ src o 3)))
+            (setf (aref tab (+ dst o)) v0
+                  (aref tab (+ dst o 1)) v1
+                  (aref tab (+ dst o 2)) v2
+                  (aref tab (+ dst o 3)) v3)))))))
+
 (defun build-ghash-tables (h0 h1 h2 h3)
   "Build a flat (unsigned-byte 32) array of 16*256*4 words.
 Entry for byte-position J and byte-value B starts at (+ (* J 1024) (* B 4))
@@ -132,47 +187,8 @@ and holds the four words of (B * H * x^(8*(15-J))) in GF(2^128)."
   (declare (optimize (speed 3) (safety 0))
            (type (unsigned-byte 32) h0 h1 h2 h3))
   (let ((tab (make-array (* 16 256 4) :element-type '(unsigned-byte 32))))
-    ;; position 0 base: B * H = XOR over set bits p of (H >> (7-p))
-    (dotimes (b 256)
-      (let ((r0 0) (r1 0) (r2 0) (r3 0)
-            (v0 h0) (v1 h1) (v2 h2) (v3 h3))
-        (dotimes (p 8)
-          (when (logbitp (- 7 p) b)
-            (setf r0 (logxor r0 v0) r1 (logxor r1 v1)
-                  r2 (logxor r2 v2) r3 (logxor r3 v3)))
-          ;; right shift the 4-word value by 1 with reduction poly R
-          (let ((carry (logand v3 1)))
-            (setf v3 (logior (ash v3 -1) (ash (logand v2 1) 31))
-                  v2 (logior (ash v2 -1) (ash (logand v1 1) 31))
-                  v1 (logior (ash v1 -1) (ash (logand v0 1) 31))
-                  v0 (ash v0 -1))
-            (when (= carry 1)
-              (setf v0 (logxor v0 #xE1000000)))))
-        (let ((base (* b 4)))
-          (setf (aref tab (+ base 0)) r0 (aref tab (+ base 1)) r1
-                (aref tab (+ base 2)) r2 (aref tab (+ base 3)) r3))))
-    ;; positions 1..15: each is the previous position right-shifted 8 bits
-    (dotimes (j 15)
-      (let ((dst (* (1+ j) 1024))
-            (src (* j 1024)))
-        (dotimes (b 256)
-          (let* ((o0 (aref tab (+ src (* b 4))))
-                 (o1 (aref tab (+ src (* b 4) 1)))
-                 (o2 (aref tab (+ src (* b 4) 2)))
-                 (o3 (aref tab (+ src (* b 4) 3)))
-                 (v0 o0) (v1 o1) (v2 o2) (v3 o3))
-            (dotimes (s 8)
-              (let ((carry (logand v3 1)))
-                (setf v3 (logior (ash v3 -1) (ash (logand v2 1) 31))
-                      v2 (logior (ash v2 -1) (ash (logand v1 1) 31))
-                      v1 (logior (ash v1 -1) (ash (logand v0 1) 31))
-                      v0 (ash v0 -1))
-                (when (= carry 1)
-                  (setf v0 (logxor v0 #xE1000000)))))
-            (setf (aref tab (+ dst (* b 4))) v0
-                  (aref tab (+ dst (* b 4) 1)) v1
-                  (aref tab (+ dst (* b 4) 2)) v2
-                  (aref tab (+ dst (* b 4) 3)) v3)))))
+    (fill-ghash-position-zero tab h0 h1 h2 h3)
+    (fill-ghash-later-positions tab)
     tab))
 
 ;; GHASH tables are cached per distinct H (key). TLS 1.3 uses separate
