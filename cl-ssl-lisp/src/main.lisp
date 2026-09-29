@@ -1,7 +1,5 @@
 (in-package #:cl-ssl)
 
-;;; TLS protocol implementation
-
 (defconstant +tls-max-record-size+ 16384)
 
 (defun tls-handshake (ctx stream &optional (role :server))
@@ -21,8 +19,6 @@
   "Send handshake data, appending to accumulator first."
   (cl-ssl.handshake:append-handshake-message hs-state data)
   (send-record stream data :content-type content-type :version version))
-
-;;; Shared helpers
 
 (defun derive-keys (hs-state cipher-suite pre-master-secret ctx &optional (version #x0303))
   "Compute master secret and derive cipher states.
@@ -88,8 +84,6 @@ successful check the Finished is appended so the responder's own Finished
     ;; Include peer's Finished in transcript for our own Finished computation
     (cl-ssl.handshake:append-handshake-message hs-state payload)))
 
-;;; Server helpers
-
 (defun build-ecdh-params (public-key-bytes)
   "Build ECDH parameters: curve_type(1) + named_curve(2) + key_len(1) + key."
   (let* ((len (+ 1 2 1 (length public-key-bytes)))
@@ -142,33 +136,52 @@ Skips an empty Certificate message that some clients send unprompted."
     (cl-ssl.handshake:append-handshake-message hs-state payload)
     (subseq payload 4)))
 
-(defun read-client-changespec-and-finished (stream hs-state ctx cipher-suite cke-payload &optional (version #x0303))
-  "Read client ChangeCipherSpec and Finished, derive keys, verify.
-For RSA: cke-payload is the raw ClientKeyExchange body.
-For ECDHE: cke-payload is the ECDH public key bytes."
+(defun read-client-changespec (stream)
+  "Read the peer's ChangeCipherSpec, which is RFC 5246 7.1: the moment the keys
+sent in the ServerKeyExchange start to protect what comes next. It is a message
+of its own and is read as one, because a step that has read it must not read it
+again when the Finished has not arrived yet."
   (let ((ccs (cl-ssl.record::decode-record stream)))
     (unless ccs (error "Failed to read ChangeCipherSpec"))
-    (unless (= (cl-ssl.record::tls-record-content-type ccs) cl-ssl.record::+content-change-cipher-spec+)
-      (error "Expected ChangeCipherSpec")))
-  (let ((pre-master-secret
-          (cond
-            ((rsa-cipher-suite-p cipher-suite)
-             ;; RSA: cke-payload contains 2-byte length + encrypted PMS
-             (let* ((enc-len (logior (ash (aref cke-payload 1) 8) (aref cke-payload 2)))
-                    (encrypted-pms (subseq cke-payload 3 (+ 3 enc-len)))
-                    (private-key (cl-ssl.handshake:handshake-state-private-key hs-state)))
-               (cl-ssl.crypto:rsa-decrypt-pre-master-secret private-key encrypted-pms)))
-            ((ecdhe-cipher-suite-p cipher-suite)
-             ;; ECDHE: cke-payload is raw ECDH public key
-             (let* ((pk-len (aref cke-payload 0))
-                    (pub-key (subseq cke-payload 1 (+ 1 pk-len))))
-               (cl-ssl.crypto:ecdh-agree
-                (cl-ssl.handshake::handshake-state-private-key hs-state)
-                pub-key :secp256r1)))
-            (t (error "Unknown cipher suite type for key exchange")))))
+    (unless (= (cl-ssl.record::tls-record-content-type ccs)
+               cl-ssl.record::+content-change-cipher-spec+)
+      (error "Expected ChangeCipherSpec"))
+    ccs))
+
+(defun client-pre-master-secret (hs-state cipher-suite cke-payload)
+  "The pre-master secret the peer's key exchange gives us.
+For RSA: cke-payload is the raw ClientKeyExchange body.
+For ECDHE: cke-payload is the ECDH public key bytes."
+  (cond
+    ((rsa-cipher-suite-p cipher-suite)
+     ;; RSA: cke-payload contains 2-byte length + encrypted PMS
+     (let* ((enc-len (logior (ash (aref cke-payload 1) 8) (aref cke-payload 2)))
+            (encrypted-pms (subseq cke-payload 3 (+ 3 enc-len)))
+            (private-key (cl-ssl.handshake:handshake-state-private-key hs-state)))
+       (cl-ssl.crypto:rsa-decrypt-pre-master-secret private-key encrypted-pms)))
+    ((ecdhe-cipher-suite-p cipher-suite)
+     ;; ECDHE: cke-payload is raw ECDH public key
+     (let* ((pk-len (aref cke-payload 0))
+            (pub-key (subseq cke-payload 1 (+ 1 pk-len))))
+       (cl-ssl.crypto:ecdh-agree
+        (cl-ssl.handshake:handshake-state-private-key hs-state)
+        pub-key :secp256r1)))
+    (t (error "Unknown cipher suite type for key exchange"))))
+
+(defun read-client-finished (stream hs-state ctx cipher-suite cke-payload version)
+  "Derive the keys from the peer's key exchange and verify its Finished, which is
+everything after the ChangeCipherSpec."
+  (let ((pre-master-secret (client-pre-master-secret hs-state cipher-suite cke-payload)))
     (setf (cl-ssl.handshake::handshake-state-shared-secret hs-state) pre-master-secret)
     (let ((master-secret (derive-keys hs-state cipher-suite pre-master-secret ctx version)))
-      (verify-finished-message stream hs-state ctx master-secret "client finished" version))))
+      (verify-finished-message stream hs-state ctx master-secret
+                               "client finished" version))))
+
+(defun read-client-changespec-and-finished (stream hs-state ctx cipher-suite cke-payload
+                                           &optional (version #x0303))
+  "Read client ChangeCipherSpec and Finished, derive keys, verify."
+  (read-client-changespec stream)
+  (read-client-finished stream hs-state ctx cipher-suite cke-payload version))
 
 (defun send-server-finished (stream hs-state ctx &optional (version #x0303))
   "Send server ChangeCipherSpec then encrypted Finished (RFC 5246 Section 7.4.9)."
@@ -184,8 +197,6 @@ For ECDHE: cke-payload is the ECDH public key bytes."
                        prf-hash))
          (finished-msg (cl-ssl.handshake::encode-finished verify-data)))
     (append-handshake-and-send-encrypted stream hs-state ctx finished-msg version)))
-
-;;; Client helpers
 
 (defun parse-tls12-certificate-chain (cert-der)
   "Parse a TLS 1.2 certificate_list, PEM or DER per entry, leaf first.
@@ -326,8 +337,6 @@ record using the context write state (TLS 1.2 style: outer type stays 22)."
         (send-record stream message-bytes
                      :content-type cl-ssl.record::+content-handshake+
                      :version version))))
-
-;;; Server handshake
 
 (defun select-tls-version (client-max-version server-protocols)
   "Select TLS version. Returns highest version supported by both, or NIL."
@@ -575,8 +584,6 @@ so a caller that assembles the hello itself can use it too."
             (send-server-finished stream hs-state ctx version))))
     ctx))
 
-;;; Client handshake
-
 (defun server-hello-tls13-hrr-p (sh-data hs-state)
   "True if this ServerHello is a HelloRetryRequest.
 That is either an explicit HRR key_share, which names a group and carries no
@@ -811,8 +818,6 @@ ClientHello for the group it named and read the real ServerHello."
         (tls13-client-handshake ctx stream)
         (tls-client-finish-pre13 ctx stream hs-state))
     ctx))
-
-;;; TLS 1.3 handshake (RFC 8446)
 
 (defparameter +tls13-debug-transcript-path+ nil
   "When non-nil (a pathname string), the raw handshake transcript bytes
@@ -1385,6 +1390,7 @@ before it joins the transcript."
                     transcript-before-cv
                     cv-sig))
         (error "TLS 1.3 client CertificateVerify verification failed")))))
+
 (defun tls13-read-client-finished (stream hs-state ctx)
   "Read and verify client Finished. It covers the transcript NOT including
 itself, so the hash is captured before the message is read."
@@ -1424,8 +1430,6 @@ itself, so the hash is captured before the message is read."
   ;; The handshake bytes of the ClientHello so far, since it may take more than
   ;; one record and more than one step to arrive in full.
   (hello nil)
-  ;; The ClientKeyExchange the TLS 1.2 flight needs for the keys it derives.
-  (key-exchange nil)
   ;; The transcript hash through our Finished, snapshotted once, because the
   ;; application secrets are derived from it and the transcript moves on after.
   (after-finished-hash nil))
@@ -1562,60 +1566,6 @@ do because we did not ask for client authentication returns without reading."
   (setf (tls-context-write-state ctx) :tls13)
   (setf (tls-context-read-state ctx) :tls13))
 
-(defun read-server-client-hello-1-2 (ctx stream progress)
-  "Finish a TLS 1.2 handshake's read side: the key exchange, then the peer's
-Finished. Each is one step, because each is a read that can come up short, and
-they share the progress reader so a half-sent record survives the turn between
-them."
-  (let ((cl-ssl.record::*record-reader* (connection-record-reader ctx))
-        (hs-state (tls-context-handshake-state ctx))
-        (cipher-suite (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
-    (case (tls-server-progress-phase progress)
-      (:tls12-key-exchange
-       (setf (tls-server-progress-key-exchange progress)
-             (read-client-key-exchange stream hs-state)
-             (tls-server-progress-phase progress) :tls12-finished))
-      (:tls12-finished
-       (read-client-changespec-and-finished
-        stream hs-state ctx cipher-suite (tls-server-progress-key-exchange progress)
-        (cl-ssl.handshake::handshake-state-version hs-state))))))
-
-(defun tls12-server-handshake-step (ctx stream)
-  "One resumable step of the server-side TLS 1.2 handshake (RFC 5246). The
-version is already settled by the ClientHello, and each phase is one run of
-writes or one read."
-  (let ((progress (tls-server-progress-of ctx))
-        (hs-state (tls-context-handshake-state ctx)))
-    (ecase (tls-server-progress-phase progress)
-      (:tls12-flight
-       (tls12-send-server-flight stream hs-state ctx)
-       (setf (tls-server-progress-phase progress) :tls12-key-exchange))
-      ((:tls12-key-exchange :tls12-finished)
-       ;; RETURN-FROM, not RETURN: a handler-case clause body is not in the
-       ;; function's block scope, so a plain RETURN there has nothing to return
-       ;; from.
-       (handler-case (read-server-client-hello-1-2 ctx stream progress)
-         (cl-ssl::tls-need-more-input ()
-          (return-from tls12-server-handshake-step :starved))
-         (cl-ssl::tls-peer-closed ()
-          (return-from tls12-server-handshake-step :peer-gone))))
-      (:tls12-done
-       (send-server-finished stream hs-state ctx
-                             (cl-ssl.handshake::handshake-state-version hs-state))
-       (setf (tls-server-progress-phase progress) :done)))
-    (eq (tls-server-progress-phase progress) :done)))
-
-(defun tls12-send-server-flight (stream hs-state ctx)
-  "The TLS 1.2 server flight, up to and including ServerHelloDone, which is all
-writes: our hello, our certificate, the ECDHE parameters if the suite needs
-them, and the message that says our turn to read."
-  (let ((cipher-suite (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
-    (send-server-hello-and-certificates stream hs-state ctx cipher-suite)
-    ;; For RSA, set the private key on handshake state
-    (when (and (rsa-cipher-suite-p cipher-suite) (tls-context-private-key ctx))
-      (setf (cl-ssl.handshake::handshake-state-private-key hs-state)
-            (tls-context-private-key ctx)))))
-
 (defun tls-server-handshake-step (ctx stream)
   "One resumable step of a server handshake, of whichever version the peer's
 ClientHello asks for. Returns :done, :starved when the peer has not sent enough
@@ -1624,16 +1574,27 @@ yet, or :peer-gone when the connection ended first.
 The ClientHello is read here rather than by the caller, because a step that
 started after it would only help a caller who could already wait for it."
   (block step
+    (unless (tls-context-handshake-state ctx)
+      ;; A caller on an event loop has a context and a connection and nothing
+      ;; else, so the state a handshake runs in is made here rather than asked
+      ;; for. One context per connection, and the state is per handshake, so a
+      ;; context reused for a second connection starts this one from scratch.
+      (setf (tls-context-handshake-state ctx)
+            (cl-ssl.handshake::init-handshake-state)))
     (let ((progress (tls-server-progress-of ctx)))
       (when (eq (tls-server-progress-phase progress) :client-hello)
         (ecase (read-server-client-hello ctx stream progress)
           (:peer-gone (return-from step :peer-gone))
           (:need-more (return-from step :starved))
-          (:read (setf (tls-server-progress-phase progress)
-                       (if (tls13-version-p ctx) :server-flight :tls12-flight))))))
-    (if (tls13-version-p ctx)
-        (tls13-server-handshake-step ctx stream)
-        (if (tls12-server-handshake-step ctx stream) :done :starved))))
+          (:read (setf (tls-server-progress-phase progress) :server-flight)))))
+    (unless (tls13-version-p ctx)
+      ;; TLS 1.2 is not stepped, and saying so is better than answering with a
+      ;; path that has not been run end to end. Its server flight, key exchange,
+      ;; ChangeCipherSpec and Finished are four reads that can each come up
+      ;; short. A caller that can wait still has TLS-SERVER-HANDSHAKE, which
+      ;; reads the same messages in one go.
+      (cl-ssl::peer-closed "a TLS 1.2 handshake, which cannot be stepped yet"))
+    (tls13-server-handshake-step ctx stream)))
 
 (defun tls13-version-p (ctx)
   "True when the ClientHello has settled the handshake on TLS 1.3."
@@ -2118,8 +2079,6 @@ Format: request_context_len(1) + context + certs_len(3) + entries."
     (when certs
       (tls13-verify-peer-certificate (first certs) certs hs-state ctx))))
 
-;;; Utility functions
-
 (defun send-record (stream data &key (content-type 22) (version #x0303))
   "Wrap DATA in a TLS record and send to STREAM. CONTENT-TYPE defaults to
 handshake (22). VERSION defaults to TLS 1.2 but should be overridden with the
@@ -2362,8 +2321,6 @@ then single write-sequence."
   "Get negotiated ALPN protocol."
   (tls-context-negotiated-alpn ctx))
 
-;;; KeyUpdate (RFC 8446 Section 4.6.3)
-
 (defun tls13-send-key-update (ctx &key request-update)
   "Send a KeyUpdate message and switch write keys (RFC 8446 Section 4.6.3)."
   (let ((hs-state (tls-context-handshake-state ctx))
@@ -2438,9 +2395,6 @@ Returns :requested if we should also send our own KeyUpdate, or :not-sent."
             (setf (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state) 0)
             (cl-ssl.handshake::decode-key-update (subseq plaintext 4))))))))
 
-
-;;; TLS 1.2 Session Resumption via Session IDs (RFC 5246 Section F.1.4)
-
 (defun tls12-store-session (ctx)
   "After a successful TLS 1.2 handshake, store the session parameters
 (master secret, cipher suite) keyed by the negotiated session ID."
@@ -2462,10 +2416,6 @@ Returns :requested if we should also send our own KeyUpdate, or :not-sent."
 Returns plist with :master-secret, :cipher-suite, :version or NIL."
   (let ((cache (tls-context-session-cache ctx)))
     (when cache (gethash session-id-hex cache))))
-
-
-;;; Stream-level application data API.
-;;; These work on any binary stream; the TLS context provides encryption.
 
 (defun tls-negotiated-version (ctx)
   "Return the negotiated TLS version as a keyword, or NIL if not yet established."

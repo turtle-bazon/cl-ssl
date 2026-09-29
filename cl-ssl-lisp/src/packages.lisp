@@ -82,6 +82,9 @@
 (defpackage #:cl-ssl
   (:use #:cl)
   (:import-from #:cl-ssl.handshake
+                ;; The server has to be able to answer the ALPN extension the
+                ;; client offered, and it does that from here.
+                #:encode-alpn-extension-for-server-hello
                 #:+tls-version-1-0+
                 #:+tls-version-1-1+
                 #:+tls-version-1-2+

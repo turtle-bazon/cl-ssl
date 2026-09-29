@@ -1356,7 +1356,11 @@ mismatched length field shift every following extension."
                         :signature-algorithms (getf exts :signature-algorithms)
                         :pre-shared-key (getf exts :pre-shared-key)
                         :psk-modes (getf exts :psk-modes)
-                        :alpn (first (getf exts :alpn))))))))))))
+                        ;; RFC 7301 3.2: the ClientHello carries the list the
+                        ;; client offers and the server picks from it, so this is
+                        ;; the whole list. The ServerHello carries one protocol,
+                        ;; and that is the other end of the negotiation.
+                        :alpn (getf exts :alpn)))))))))))
 (defun decode-alpn-extension (payload offset length)
   "Decode ALPN extension from payload at offset. Returns list of protocol strings."
   (let ((pos offset)

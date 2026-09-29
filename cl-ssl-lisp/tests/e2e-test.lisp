@@ -719,18 +719,6 @@ rather than waiting for a Finished that will never come."
     (close stream)
     (eq :peer-gone (step-says ctx stream))))
 
-(defun e2e-tls12-step-sends-the-old-flight ()
-  "A hello that offers no TLS 1.3 runs the TLS 1.2 steps: the ServerHello,
-Certificate, parameters and ServerHelloDone, which is where a step that has read
-a hello has to send the same kind of thing."
-  (multiple-value-bind (ctx stream) (stepping-server (hello-record #x0303))
-    (let ((status (step-says ctx stream)))
-      (and (eq status :starved)
-           (plusp (output-length stream))
-           (eq :tls12-key-exchange
-               (cl-ssl::tls-server-progress-phase
-                (cl-ssl::tls-server-progress-of ctx)))))))
-
 (defun stepped-app-data-pairs ()
   "A finished TLS 1.3 connection, and the bytes the client sent after it, split
 in two so the server can only have them one turn at a time.
@@ -790,6 +778,14 @@ record and the plaintext in it."
       (multiple-value-bind (data status) (cl-ssl:tls-receive-application-data-step ctx)
         (and (eq status :eof) (null data))))))
 
+(defun e2e-step-says-it-does-not-do-1-2 ()
+  "A hello that offers no TLS 1.3 is refused with a condition that says why,
+rather than being answered by a path that has not been run end to end."
+  (multiple-value-bind (ctx stream) (stepping-server (hello-record #x0303))
+    (handler-case
+        (step-says ctx stream)
+      (error (e) (and (search "1.2" (princ-to-string e)) t)))))
+
 (defun run-resumable-handshake-tests (check)
   (funcall check "A step reads the ClientHello and sends the flight"
            (lambda () (e2e-step-reads-the-hello-and-sends-the-flight)))
@@ -799,9 +795,9 @@ record and the plaintext in it."
            (lambda () (e2e-second-starved-step-resends-nothing)))
   (funcall check "A step on a closed connection says the peer has gone"
            (lambda () (e2e-step-says-the-peer-has-gone)))
-  (funcall check "A TLS 1.2 hello runs the TLS 1.2 flight"
-           (lambda () (e2e-tls12-step-sends-the-old-flight)))
   (funcall check "An application record in two pieces is read whole"
            (lambda () (e2e-app-data-step-waits-for-the-rest)))
   (funcall check "An application step says when the connection has ended"
-           (lambda () (e2e-app-data-step-says-the-connection-ended))))
+           (lambda () (e2e-app-data-step-says-the-connection-ended)))
+  (funcall check "A TLS 1.2 hello is not answered by the step"
+           (lambda () (e2e-step-says-it-does-not-do-1-2))))

@@ -180,7 +180,7 @@ are not."
   '(unsigned-byte 8))
 
 (defmethod trivial-gray-streams:stream-read-sequence
-    (stream buffer start end &key)
+    ((stream tls-buffered-stream) buffer start end &key)
   ;; &KEY is not decoration: the generic accepts :ELEMENT-TYPE, and a method
   ;; that does not accept it cannot be added to the generic at all.
   ;;
@@ -196,7 +196,7 @@ are not."
         ((tls-buffered-stream-closed-p stream) 0)
         (t (error 'tls-need-more-input :stream stream))))
 
-(defmethod trivial-gray-streams:stream-read-byte (stream)
+(defmethod trivial-gray-streams:stream-read-byte ((stream tls-buffered-stream))
   (cond ((tls-buffered-pending-p stream)
          (prog1 (aref (tls-buffered-stream-buffer stream)
                       (tls-buffered-stream-position stream))
@@ -205,42 +205,42 @@ are not."
          (values nil t))
         (t (error 'tls-need-more-input :stream stream))))
 
-(defmethod trivial-gray-streams:stream-listen (stream)
+(defmethod trivial-gray-streams:stream-listen ((stream tls-buffered-stream))
   (tls-buffered-pending-p stream))
 
-(defmethod trivial-gray-streams:stream-read-line (stream)
+(defmethod trivial-gray-streams:stream-read-line ((stream tls-buffered-stream))
   ;; Nobody in the TLS path reads lines; saying so beats returning something
   ;; that looks like one.
   (error "TLS buffered stream: no line protocol here"))
 
-(defmethod trivial-gray-streams:stream-unread-char (stream character)
+(defmethod trivial-gray-streams:stream-unread-char ((stream tls-buffered-stream) character)
   (declare (ignore stream character))
   (error "TLS buffered stream: characters are not decoded, read octets"))
 
 (defmethod trivial-gray-streams:stream-write-sequence
-    (stream buffer start end &key)
+    ((stream tls-buffered-stream) buffer start end &key)
   (let ((bytes (make-array (- end start) :element-type '(unsigned-byte 8))))
     (replace bytes buffer :start1 0 :start2 start :end2 end)
     (push bytes (tls-buffered-stream-output stream))
     (- end start)))
 
-(defmethod trivial-gray-streams:stream-write-byte (stream byte)
+(defmethod trivial-gray-streams:stream-write-byte ((stream tls-buffered-stream) byte)
   (push (vector byte) (tls-buffered-stream-output stream))
   byte)
 
-(defmethod trivial-gray-streams:stream-write-string (stream string &optional start end)
+(defmethod trivial-gray-streams:stream-write-string ((stream tls-buffered-stream) string &optional start end)
   (declare (ignore start end))
   (stream-write-byte stream (char-code (char string 0))))
 
-(defmethod trivial-gray-streams:stream-finish-output (stream)
+(defmethod trivial-gray-streams:stream-finish-output ((stream tls-buffered-stream))
   (declare (ignore stream))
   nil)
 
-(defmethod trivial-gray-streams:stream-force-output (stream)
+(defmethod trivial-gray-streams:stream-force-output ((stream tls-buffered-stream))
   (declare (ignore stream))
   nil)
 
-(defmethod trivial-gray-streams:stream-clear-output (stream)
+(defmethod trivial-gray-streams:stream-clear-output ((stream tls-buffered-stream))
   (setf (tls-buffered-stream-output stream) nil)
   nil)
 
