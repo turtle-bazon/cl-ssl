@@ -167,7 +167,8 @@
            ;; A handshake that is called back as bytes arrive, rather than one
            ;; that waits: call the step, and come back when it says :starved.
            #:tls-server-handshake-step
-           #:tls13-server-handshake-step))
+           #:tls13-server-handshake-step
+           #:tls-receive-application-data-step))
 
 (defpackage #:cl-ssl.asn1
   (:use #:cl)

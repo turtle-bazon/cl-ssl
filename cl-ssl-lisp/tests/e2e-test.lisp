@@ -731,6 +731,65 @@ a hello has to send the same kind of thing."
                (cl-ssl::tls-server-progress-phase
                 (cl-ssl::tls-server-progress-of ctx)))))))
 
+(defun stepped-app-data-pairs ()
+  "A finished TLS 1.3 connection, and the bytes the client sent after it, split
+in two so the server can only have them one turn at a time.
+Returns (values server-ctx first-half second-half)."
+  (let ((client-ctx (make-client-context :hostname "localhost"))
+        (server-ctx (make-server-context))
+        (client-error nil)
+        (done (bordeaux-threads:make-semaphore)))
+    (multiple-value-bind (cs ss) (make-mem-stream-pair)
+      (bordeaux-threads:make-thread
+       (lambda ()
+         (unwind-protect
+              (handler-case
+                  (cl-ssl:tls-handshake server-ctx ss :server)
+                (error (e) (setf client-error e)))
+           (ignore-errors (close ss))
+           (bordeaux-threads:signal-semaphore done))))
+      (unwind-protect
+           (progn
+             (cl-ssl:tls-handshake client-ctx cs :client)
+             ;; Write into a buffered stream so the record can be taken apart
+             ;; after the fact: the client is done writing either way.
+             (let ((wire (cl-ssl:make-tls-buffered-stream #())))
+               (setf (cl-ssl:tls-context-stream client-ctx) wire)
+               (cl-ssl:tls-encrypt client-ctx (utf8 "stepped"))
+               (let* ((sent (cl-ssl::tls-buffered-output wire))
+                      (cut (floor (length sent) 2)))
+                 (bordeaux-threads:wait-on-semaphore done)
+                 (when client-error (error "app data server: ~A" client-error))
+                 (values server-ctx (subseq sent 0 cut) (subseq sent cut)))))
+        (ignore-errors (close cs))
+        (bordeaux-threads:signal-semaphore done)))))
+
+(defun e2e-app-data-step-waits-for-the-rest ()
+  "An application record that arrives in two pieces is not lost to the read that
+found only half of it: the step asks for more, and the next one has the whole
+record and the plaintext in it."
+  (multiple-value-bind (ctx first second) (stepped-app-data-pairs)
+    (let ((stream (cl-ssl:make-tls-buffered-stream first)))
+      (setf (cl-ssl:tls-context-stream ctx) stream)
+      (multiple-value-bind (data before) (cl-ssl:tls-receive-application-data-step ctx)
+        (cl-ssl:tls-buffered-feed stream second)
+        (multiple-value-bind (plain after) (cl-ssl:tls-receive-application-data-step ctx)
+          (and (eq before :starved)
+               (null data)
+               (eq after :ok)
+               (equalp plain (utf8 "stepped"))))))))
+
+(defun e2e-app-data-step-says-the-connection-ended ()
+  "A closed connection is the end of the data, not a record that is slow."
+  (multiple-value-bind (ctx first second) (stepped-app-data-pairs)
+    (declare (ignore second))
+    (let ((stream (cl-ssl:make-tls-buffered-stream first)))
+      (setf (cl-ssl:tls-context-stream ctx) stream)
+      (cl-ssl:tls-receive-application-data-step ctx)
+      (close stream)
+      (multiple-value-bind (data status) (cl-ssl:tls-receive-application-data-step ctx)
+        (and (eq status :eof) (null data))))))
+
 (defun run-resumable-handshake-tests (check)
   (funcall check "A step reads the ClientHello and sends the flight"
            (lambda () (e2e-step-reads-the-hello-and-sends-the-flight)))
@@ -741,4 +800,8 @@ a hello has to send the same kind of thing."
   (funcall check "A step on a closed connection says the peer has gone"
            (lambda () (e2e-step-says-the-peer-has-gone)))
   (funcall check "A TLS 1.2 hello runs the TLS 1.2 flight"
-           (lambda () (e2e-tls12-step-sends-the-old-flight))))
+           (lambda () (e2e-tls12-step-sends-the-old-flight)))
+  (funcall check "An application record in two pieces is read whole"
+           (lambda () (e2e-app-data-step-waits-for-the-rest)))
+  (funcall check "An application step says when the connection has ended"
+           (lambda () (e2e-app-data-step-says-the-connection-ended))))

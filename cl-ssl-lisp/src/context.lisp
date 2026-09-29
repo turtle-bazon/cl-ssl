@@ -29,6 +29,11 @@
   ;; defined in main.lisp, which this file loads before, so a default value
   ;; naming its constructor would be a function that does not exist yet.
   (server-progress nil)
+  ;; The record reader for this connection, a tls-record-reader, or NIL before
+  ;; one has been needed. It belongs to the connection rather than to a
+  ;; handshake phase, because a record that is only half sent when a step
+  ;; returns has to be finished by whoever reads next.
+  (record-reader nil)
   (record-buffer nil)   ; reusable output buffer for TLS records (per-connection)
   (crypto-buffer nil))  ; reusable AEAD working buffer for record encryption (per-connection)
 

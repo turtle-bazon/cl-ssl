@@ -1421,9 +1421,6 @@ itself, so the hash is captured before the message is read."
   ;; Which client message the :client-flight run is waiting for: 0 is the
   ;; Certificate, 1 the CertificateVerify, 2 the Finished.
   (client-step 0)
-  ;; The record reader, so a record the peer has half sent is carried over to
-  ;; the next step instead of being read from its first byte again.
-  (reader nil)
   ;; The handshake bytes of the ClientHello so far, since it may take more than
   ;; one record and more than one step to arrive in full.
   (hello nil)
@@ -1439,6 +1436,14 @@ connection. A context reused for a second connection must not inherit where the
 first one got to, so the handshake starts a new one."
   (or (tls-context-server-progress ctx)
       (setf (tls-context-server-progress ctx) (make-tls-server-progress))))
+
+(defun connection-record-reader (ctx)
+  "The record reader for this connection, made if this is the first record.
+Every read of this connection resumes it, so a record the peer has half sent is
+finished rather than read from its first byte again."
+  (or (tls-context-record-reader ctx)
+      (setf (tls-context-record-reader ctx)
+            (cl-ssl.record::make-tls-record-reader))))
 
 (defun reset-server-progress (ctx phase)
   "Start this connection's progress again, at PHASE. A context can serve more
@@ -1495,9 +1500,7 @@ Returns :read once the hello is whole and accepted, :need-more when the peer
 has not sent all of it, or :peer-gone when the connection ended first. The
 transcript is only touched once the hello is whole, because the hash is over the
 message and not over the pieces it arrived in."
-  (let ((cl-ssl.record::*record-reader* (or (tls-server-progress-reader progress)
-                                             (setf (tls-server-progress-reader progress)
-                                                   (cl-ssl.record::make-tls-record-reader)))))
+  (let ((cl-ssl.record::*record-reader* (connection-record-reader ctx)))
     (loop
       (multiple-value-bind (record status) (cl-ssl.record::read-record
                                             (cl-ssl.record::active-record-reader)
@@ -1564,7 +1567,7 @@ do because we did not ask for client authentication returns without reading."
 Finished. Each is one step, because each is a read that can come up short, and
 they share the progress reader so a half-sent record survives the turn between
 them."
-  (let ((cl-ssl.record::*record-reader* (tls-server-progress-reader progress))
+  (let ((cl-ssl.record::*record-reader* (connection-record-reader ctx))
         (hs-state (tls-context-handshake-state ctx))
         (cipher-suite (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
     (case (tls-server-progress-phase progress)
@@ -1643,7 +1646,7 @@ Returns :read, :need-more when the peer has not sent it all, or :peer-gone.
 Nothing is recorded for a message that did not arrive, so the same step can be
 run again from the beginning when the rest of it does, and the record reader is
 the connection's own so the part of a record that did arrive is kept."
-  (let ((cl-ssl.record::*record-reader* (tls-server-progress-reader progress)))
+  (let ((cl-ssl.record::*record-reader* (connection-record-reader ctx)))
     (handler-case
         (progn
           (tls13-client-flight-step step stream hs-state ctx)
@@ -2193,6 +2196,23 @@ SUBSEQ copy of the payload is made."
                              :data-len (min +tls-max-record-payload+
                                             (- end off))))
   (- end start))
+
+(defun tls-receive-application-data-step (ctx)
+  "Read one application record if a whole one has arrived, and say what it was.
+Returns (values plaintext status), where STATUS is :ok with the plaintext,
+:starved when the peer has not sent the record in full yet, or :eof when the
+connection ended. A record that is part way through is kept on the connection's
+reader, so the next call finishes it rather than starting it again.
+
+This is the data phase's counterpart to TLS-SERVER-HANDSHAKE-STEP: a caller on
+an event loop calls it when its stream has grown, and gets on with something
+else while the peer is still talking."
+  (let ((cl-ssl.record::*record-reader* (connection-record-reader ctx)))
+    (handler-case
+        (let ((data (tls-receive-application-data ctx)))
+          (if data (values data :ok) (values nil :eof)))
+      (cl-ssl::tls-need-more-input () (values nil :starved))
+      (cl-ssl::tls-peer-closed () (values nil :eof)))))
 
 (defun tls-send-application-data (ctx data &key (start 0) (end (length data)))
   "Encrypt and send DATA over the TLS connection in CTX."
