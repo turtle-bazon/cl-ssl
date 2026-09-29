@@ -161,7 +161,13 @@
            #:tls-buffered-output
            #:tls-buffered-pending-p
            #:tls-buffered-drain-buffer
-           #:tls-need-more-input))
+           #:tls-need-more-input
+           #:tls-peer-closed
+           #:tls-peer-closed-what
+           ;; A handshake that is called back as bytes arrive, rather than one
+           ;; that waits: call the step, and come back when it says :starved.
+           #:tls-server-handshake-step
+           #:tls13-server-handshake-step))
 
 (defpackage #:cl-ssl.asn1
   (:use #:cl)

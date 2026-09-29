@@ -207,14 +207,27 @@ is the normal case on a network, not an error to report."
             (tls-record-reader-payload-got reader) 0)
       (values record :ok))))
 
+(defvar *record-reader* nil
+  "The reader DECODE-RECORD resumes, or NIL for a fresh one.
+
+A record that arrives in three pieces has to be read from the first piece on
+three separate occasions when the caller is being called back between arrivals,
+and the bytes already taken have to be remembered somewhere other than the call
+stack. A caller that blocks does not care, and is best served by starting fresh
+every time, which is what NIL does.")
+
+(defun active-record-reader ()
+  (or *record-reader* (make-tls-record-reader)))
+
 (defun decode-record (stream)
   "Read and decode TLS record from stream. Returns tls-record or NIL on EOF.
 Signals an error on protocol violations (bad content type, oversized record).
 Loops over read-record until the record is whole, which on a socket is the
 behaviour this has always had: the read blocks. A buffered stream has no
 blocking read, so a peer that has not sent the rest signals
-TLS-NEED-MORE-INPUT and the caller's loop takes over from there."
-  (let ((reader (make-tls-record-reader)))
+TLS-NEED-MORE-INPUT and the caller's loop takes over from there. Bind
+*RECORD-READER* to have the part-read record carried over to the next call."
+  (let ((reader (active-record-reader)))
     (loop
       (multiple-value-bind (record status) (read-record reader stream)
         (cond ((eq status :ok) (return record))

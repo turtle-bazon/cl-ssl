@@ -491,6 +491,15 @@ no matching ticket, or the binder does not check out."
 (defun read-client-hello (stream hs-state ctx)
   "Read and process ClientHello. Returns cipher-suite and client-hello plist."
   (multiple-value-bind (payload ch-payload) (client-hello-payload stream)
+    (accept-client-hello hs-state ctx payload ch-payload)))
+
+(defun accept-client-hello (hs-state ctx payload ch-payload)
+  "Take a whole ClientHello, PAYLOAD with its handshake header and CH-PAYLOAD
+without one, and settle the handshake on it: transcript, random, extensions,
+version, cipher suite, any resumption offer, and ALPN. Returns the cipher suite
+and the decoded hello, and is the part of READ-CLIENT-HELLO that does not read,
+so a caller that assembles the hello itself can use it too."
+  (progn
     (cl-ssl.handshake:append-handshake-message hs-state payload)
     (let ((client-hello (cl-ssl.handshake::decode-client-hello ch-payload)))
       (setf (cl-ssl.handshake::handshake-state-client-random hs-state)
@@ -1399,16 +1408,27 @@ itself, so the hash is captured before the message is read."
 (defstruct tls-server-progress
   ;; Where a server handshake has got to, so it can be stopped where the peer
   ;; stopped talking and picked up when the peer talks again. This is state on
-  ;; the context rather than a local in tls13-server-handshake, because a
-  ;; handshake on an event loop returns to its caller between every message the
-  ;; peer sends, and a local would be gone by the time the next one arrives.
-  ;; :SERVER-FLIGHT is the run of writes up to and including our Finished, none
-  ;; of which wait for anything. :CLIENT-FLIGHT is the run of reads that follow
-  ;; it, where each step is one client message.
-  (phase :server-flight)
+  ;; the context rather than a local in the handshake, because a handshake on an
+  ;; event loop returns to its caller between every message the peer sends, and a
+  ;; local would be gone by the time the next one arrives. :CLIENT-HELLO is the
+  ;; first read, which is its own phase because nothing after it can be chosen
+  ;; until the hello says which version the peer wants. :SERVER-FLIGHT is the run
+  ;; of writes up to and including our Finished, none of which wait for anything.
+  ;; :CLIENT-FLIGHT is the run of reads that follow it, where each step is one
+  ;; client message. The TLS 1.2 phases are the same idea for a version whose
+  ;; server flight is followed by a key exchange and a Finished.
+  (phase :client-hello)
   ;; Which client message the :client-flight run is waiting for: 0 is the
   ;; Certificate, 1 the CertificateVerify, 2 the Finished.
   (client-step 0)
+  ;; The record reader, so a record the peer has half sent is carried over to
+  ;; the next step instead of being read from its first byte again.
+  (reader nil)
+  ;; The handshake bytes of the ClientHello so far, since it may take more than
+  ;; one record and more than one step to arrive in full.
+  (hello nil)
+  ;; The ClientKeyExchange the TLS 1.2 flight needs for the keys it derives.
+  (key-exchange nil)
   ;; The transcript hash through our Finished, snapshotted once, because the
   ;; application secrets are derived from it and the transcript moves on after.
   (after-finished-hash nil))
@@ -1416,9 +1436,82 @@ itself, so the hash is captured before the message is read."
 (defun tls-server-progress-of (ctx)
   "The progress record for CTX, started if this is the first step of this
 connection. A context reused for a second connection must not inherit where the
-first one got to, so TLS-HANDSHAKE starts a new one."
+first one got to, so the handshake starts a new one."
   (or (tls-context-server-progress ctx)
       (setf (tls-context-server-progress ctx) (make-tls-server-progress))))
+
+(defun reset-server-progress (ctx phase)
+  "Start this connection's progress again, at PHASE. A context can serve more
+than one connection in turn, and the second one must not resume into the first
+one's position."
+  (setf (tls-context-server-progress ctx)
+        (make-tls-server-progress :phase phase)))
+
+(defun handshake-body-length (bytes)
+  "The body length a TLS handshake header announces. The length is three bytes,
+big-endian, which is why a hello can be spread over records and still be whole
+for one length."
+  (if (< (length bytes) 4)
+      nil
+      (+ (ash (aref bytes 1) 16) (ash (aref bytes 2) 8) (aref bytes 3))))
+
+(defun whole-client-hello-p (bytes)
+  "True when BYTES holds a ClientHello message in full, header included."
+  (let ((body (handshake-body-length bytes)))
+    (and body (<= (+ 4 body) (length bytes)))))
+
+(defun keep-hello-bytes (progress payload)
+  "Add PAYLOAD, one record's worth of handshake bytes, to what has been kept of
+the ClientHello. Kept as one growable vector so the transcript can be given the
+message whole rather than in the pieces the network happened to deliver it."
+  (let* ((old (tls-server-progress-hello progress))
+         (at (if old (length old) 0))
+         (total (+ at (length payload)))
+         ;; The fill pointer is the whole thing from the start: it is what
+         ;; LENGTH reports, and a vector whose length is still AT would look
+         ;; like no hello had arrived at all.
+         (new (make-array total :element-type '(unsigned-byte 8)
+                          :adjustable t :fill-pointer total)))
+    (when old (replace new old :end1 at))
+    (replace new payload :start1 at)
+    (setf (tls-server-progress-hello progress) new)
+    new))
+
+(defun hello-bytes-so-far (progress record)
+  "The handshake bytes to keep from RECORD, having checked that it is the sort of
+record the ClientHello is allowed to arrive in."
+  (unless (= (cl-ssl.record::tls-record-content-type record)
+             cl-ssl.record::+content-handshake+)
+    (error "Expected handshake record"))
+  (let ((payload (cl-ssl.record::tls-record-payload record)))
+    (unless payload
+      (error "Failed to read ClientHello"))
+    (when (= (aref payload 0) cl-ssl.handshake::+handshake-client-hello+)
+      (keep-hello-bytes progress payload))))
+
+(defun read-server-client-hello (ctx stream progress)
+  "Read as much of the ClientHello as has arrived, and say how it went.
+Returns :read once the hello is whole and accepted, :need-more when the peer
+has not sent all of it, or :peer-gone when the connection ended first. The
+transcript is only touched once the hello is whole, because the hash is over the
+message and not over the pieces it arrived in."
+  (let ((cl-ssl.record::*record-reader* (or (tls-server-progress-reader progress)
+                                             (setf (tls-server-progress-reader progress)
+                                                   (cl-ssl.record::make-tls-record-reader)))))
+    (loop
+      (multiple-value-bind (record status) (cl-ssl.record::read-record
+                                            (cl-ssl.record::active-record-reader)
+                                            stream)
+        (case status
+          (:eof (return :peer-gone))
+          (:starved (return :need-more))
+          (:ok
+           (let ((bytes (hello-bytes-so-far progress record)))
+             (unless (whole-client-hello-p bytes)
+               (return :need-more))
+             (accept-client-hello (tls-context-handshake-state ctx) ctx bytes
+                                  (subseq bytes 4))
+             (return :read))))))))
 
 (defun tls13-send-server-flight (stream hs-state ctx)
   "Everything the server sends before it waits: the plaintext flight, the
@@ -1466,17 +1559,97 @@ do because we did not ask for client authentication returns without reading."
   (setf (tls-context-write-state ctx) :tls13)
   (setf (tls-context-read-state ctx) :tls13))
 
-(defun tls13-one-client-message (step stream hs-state ctx)
+(defun read-server-client-hello-1-2 (ctx stream progress)
+  "Finish a TLS 1.2 handshake's read side: the key exchange, then the peer's
+Finished. Each is one step, because each is a read that can come up short, and
+they share the progress reader so a half-sent record survives the turn between
+them."
+  (let ((cl-ssl.record::*record-reader* (tls-server-progress-reader progress))
+        (hs-state (tls-context-handshake-state ctx))
+        (cipher-suite (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
+    (case (tls-server-progress-phase progress)
+      (:tls12-key-exchange
+       (setf (tls-server-progress-key-exchange progress)
+             (read-client-key-exchange stream hs-state)
+             (tls-server-progress-phase progress) :tls12-finished))
+      (:tls12-finished
+       (read-client-changespec-and-finished
+        stream hs-state ctx cipher-suite (tls-server-progress-key-exchange progress)
+        (cl-ssl.handshake::handshake-state-version hs-state))))))
+
+(defun tls12-server-handshake-step (ctx stream)
+  "One resumable step of the server-side TLS 1.2 handshake (RFC 5246). The
+version is already settled by the ClientHello, and each phase is one run of
+writes or one read."
+  (let ((progress (tls-server-progress-of ctx))
+        (hs-state (tls-context-handshake-state ctx)))
+    (ecase (tls-server-progress-phase progress)
+      (:tls12-flight
+       (tls12-send-server-flight stream hs-state ctx)
+       (setf (tls-server-progress-phase progress) :tls12-key-exchange))
+      ((:tls12-key-exchange :tls12-finished)
+       ;; RETURN-FROM, not RETURN: a handler-case clause body is not in the
+       ;; function's block scope, so a plain RETURN there has nothing to return
+       ;; from.
+       (handler-case (read-server-client-hello-1-2 ctx stream progress)
+         (cl-ssl::tls-need-more-input ()
+          (return-from tls12-server-handshake-step :starved))
+         (cl-ssl::tls-peer-closed ()
+          (return-from tls12-server-handshake-step :peer-gone))))
+      (:tls12-done
+       (send-server-finished stream hs-state ctx
+                             (cl-ssl.handshake::handshake-state-version hs-state))
+       (setf (tls-server-progress-phase progress) :done)))
+    (eq (tls-server-progress-phase progress) :done)))
+
+(defun tls12-send-server-flight (stream hs-state ctx)
+  "The TLS 1.2 server flight, up to and including ServerHelloDone, which is all
+writes: our hello, our certificate, the ECDHE parameters if the suite needs
+them, and the message that says our turn to read."
+  (let ((cipher-suite (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
+    (send-server-hello-and-certificates stream hs-state ctx cipher-suite)
+    ;; For RSA, set the private key on handshake state
+    (when (and (rsa-cipher-suite-p cipher-suite) (tls-context-private-key ctx))
+      (setf (cl-ssl.handshake::handshake-state-private-key hs-state)
+            (tls-context-private-key ctx)))))
+
+(defun tls-server-handshake-step (ctx stream)
+  "One resumable step of a server handshake, of whichever version the peer's
+ClientHello asks for. Returns :done, :starved when the peer has not sent enough
+yet, or :peer-gone when the connection ended first.
+
+The ClientHello is read here rather than by the caller, because a step that
+started after it would only help a caller who could already wait for it."
+  (block step
+    (let ((progress (tls-server-progress-of ctx)))
+      (when (eq (tls-server-progress-phase progress) :client-hello)
+        (ecase (read-server-client-hello ctx stream progress)
+          (:peer-gone (return-from step :peer-gone))
+          (:need-more (return-from step :starved))
+          (:read (setf (tls-server-progress-phase progress)
+                       (if (tls13-version-p ctx) :server-flight :tls12-flight))))))
+    (if (tls13-version-p ctx)
+        (tls13-server-handshake-step ctx stream)
+        (if (tls12-server-handshake-step ctx stream) :done :starved))))
+
+(defun tls13-version-p (ctx)
+  "True when the ClientHello has settled the handshake on TLS 1.3."
+  (= #x0304 (cl-ssl.handshake::handshake-state-version
+             (tls-context-handshake-state ctx))))
+
+(defun tls13-one-client-message (step stream hs-state ctx progress)
   "Read the STEPth message of the client flight, or say why we cannot yet.
 Returns :read, :need-more when the peer has not sent it all, or :peer-gone.
 Nothing is recorded for a message that did not arrive, so the same step can be
-run again from the beginning when the rest of it does."
-  (handler-case
-      (progn
-        (tls13-client-flight-step step stream hs-state ctx)
-        :read)
-    (cl-ssl::tls-need-more-input () :need-more)
-    (cl-ssl::tls-peer-closed () :peer-gone)))
+run again from the beginning when the rest of it does, and the record reader is
+the connection's own so the part of a record that did arrive is kept."
+  (let ((cl-ssl.record::*record-reader* (tls-server-progress-reader progress)))
+    (handler-case
+        (progn
+          (tls13-client-flight-step step stream hs-state ctx)
+          :read)
+      (cl-ssl::tls-need-more-input () :need-more)
+      (cl-ssl::tls-peer-closed () :peer-gone))))
 
 (defun tls13-client-flight-complete-p (progress ctx hs-state)
   "True once every client message has been read, with the application keys in
@@ -1509,7 +1682,7 @@ that can simply keeps calling it."
                (tls-server-progress-client-step progress) 0))
         (:client-flight
          (ecase (tls13-one-client-message (tls-server-progress-client-step progress)
-                                          stream hs-state ctx)
+                                          stream hs-state ctx progress)
            ;; A peer that has gone is not a peer that is slow: a caller on an
            ;; event loop closes the connection instead of waiting on it.
            (:peer-gone (return :peer-gone))
@@ -1529,9 +1702,10 @@ this is that loop for a caller with nothing better to do than wait. A caller on
 an event loop calls the step function directly and comes back when its stream
 has more in it, which is the same conversation with the peer spread over
 several turns."
-  ;; A context can serve more than one connection in turn, and the second one
-  ;; must not resume into the first one's position.
-  (setf (tls-context-server-progress ctx) nil)
+  ;; The ClientHello has already been read by the caller, so this handshake
+  ;; starts at the flight, and it starts again from scratch for each connection
+  ;; a context serves in turn.
+  (reset-server-progress ctx :server-flight)
   (loop
     (case (tls13-server-handshake-step ctx stream)
       (:done (return ctx))
