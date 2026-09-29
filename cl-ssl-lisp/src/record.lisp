@@ -85,45 +85,49 @@ says whether a peer is sending data or empty records.")
   (version 0)
   (length 0))
 
+(defun read-available-once (stream)
+  "One octet from STREAM, or NIL at the end of the connection."
+  (let ((byte (read-byte stream)))
+    (and byte (if (> byte 255) (logand byte #xFF) byte))))
+
+(defun %read-available-bytes (buffer stream start count total)
+  "Fill BUFFER from START with up to COUNT octets, COUNT being what is still
+wanted and TOTAL how many are already there. A byte at a time, and a NIL from
+the stream is the end of the connection rather than an octet."
+  (loop while (< total count)
+        do (let ((byte (read-available-once stream)))
+             (if (null byte)
+                 (return-from %read-available-bytes total)
+                 (progn
+                   (setf (aref buffer (+ start total)) byte)
+                   (incf total)))))
+  total)
+
+(defun %read-available-buffered (buffer stream start count)
+  "The same for a buffered stream, which is asked for what it has and reports
+what it handed over rather than what it was asked for."
+  (if (or (zerop count)
+          (>= start (length buffer))
+          (cl-ssl::tls-buffered-stream-closed-p stream))
+      0
+      (let ((before (cl-ssl::tls-buffered-stream-position stream)))
+        (handler-case (read-sequence buffer stream
+                                     :start start :end (+ start count))
+          (cl-ssl::tls-need-more-input () nil))
+        (- (cl-ssl::tls-buffered-stream-position stream) before))))
+
 (defun read-available (buffer stream start count)
   "Copy up to COUNT bytes into BUFFER starting at START. Returns how many.
-Never signals. A stream that says it needs more input is treated as having
-nothing more, which is what it means for a buffered stream, and a stream that
-returns no bytes is at end of input, which the caller distinguishes by asking
-again. What a socket stream does is the same thing by blocking, so this returns
-only when the request is satisfied or the connection is over.
+Never signals: a stream that says it needs more input is treated as having no
+more for now, and a stream that has ended is treated the same way.
 
-It measures what it got on a buffered stream rather than trusting the count
-READ-SEQUENCE returns. On a byte-array destination SBCL implements READ-SEQUENCE
-as a loop over READ-BYTE, so when the stream runs dry after copying part of the
-request the condition comes out of READ-SEQUENCE and the count never arrives,
-with the bytes already in the buffer: the stream knows how many it handed over
-and its own position says so."
+On a buffered stream it measures what the stream handed over rather than
+trusting the count that comes back from READ-SEQUENCE, because on a byte array
+of known element type SBCL implements that as a loop over READ-BYTE and the
+condition comes out of the call with the bytes already copied and no count."
   (if (typep stream 'cl-ssl::tls-buffered-stream)
-      (progn
-        ;; Nothing to copy is nothing to ask the stream for, and a closed stream
-        ;; is nothing to ask at all: READ-SEQUENCE on a byte array is implemented
-        ;; as a READ-BYTE loop, READ-BYTE on a closed stream answers EOF with
-        ;; NIL, and SBCL stores that NIL into the destination array before it
-        ;; ever looks at the end-of-file flag.
-        (if (or (zerop count)
-                (>= start (length buffer))
-                (cl-ssl::tls-buffered-stream-closed-p stream))
-            0
-            (let ((before (cl-ssl::tls-buffered-stream-position stream)))
-              (handler-case (read-sequence buffer stream
-                                           :start start :end (+ start count))
-                (cl-ssl::tls-need-more-input () nil))
-              (- (cl-ssl::tls-buffered-stream-position stream) before))))
-      (let ((total 0))
-        (loop while (< total count)
-              do (let ((n (read-sequence buffer stream
-                                         :start (+ start total) :end (+ start count))))
-                   (if (zerop n)
-                       (return-from read-available total)
-                       (incf total n))))
-        total)))
-
+      (%read-available-buffered buffer stream start count)
+      (%read-available-bytes buffer stream start count 0)))
 (defun read-record-header (reader stream)
   "Fill in the five header bytes of READER, resuming where it stopped.
 Returns how many are still wanted, so NIL-free to read: zero means the header
