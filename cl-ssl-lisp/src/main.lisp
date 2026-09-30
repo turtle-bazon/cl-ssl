@@ -1432,7 +1432,11 @@ itself, so the hash is captured before the message is read."
   (hello nil)
   ;; The transcript hash through our Finished, snapshotted once, because the
   ;; application secrets are derived from it and the transcript moves on after.
-  (after-finished-hash nil))
+  (after-finished-hash nil)
+  ;; The peer's key exchange, kept for the step that turns it into keys. On the
+  ;; event loop the ClientKeyExchange and the Finished that needs it are two
+  ;; turns apart, so the value cannot live in a local of one step.
+  (key-exchange nil))
 
 (defun tls-server-progress-of (ctx)
   "The progress record for CTX, started if this is the first step of this
@@ -1581,20 +1585,27 @@ started after it would only help a caller who could already wait for it."
       ;; context reused for a second connection starts this one from scratch.
       (setf (tls-context-handshake-state ctx)
             (cl-ssl.handshake::init-handshake-state)))
+    ;; Which end of the connection we are, for DERIVE-KEYS to send the right
+    ;; keys to each side. TLS-HANDSHAKE sets this for a caller that can wait,
+    ;; and the TLS 1.3 step sets it for itself, but nothing set it here, so a
+    ;; stepped TLS 1.2 handshake wrote with the client's keys and read with the
+    ;; server's - the reverse of both - and the client's Finished did not
+    ;; decrypt. The field is named for 1.3 and is not about 1.3.
+    (setf (cl-ssl.handshake::handshake-state-tls13-is-server
+           (tls-context-handshake-state ctx))
+          t)
     (let ((progress (tls-server-progress-of ctx)))
       (when (eq (tls-server-progress-phase progress) :client-hello)
         (ecase (read-server-client-hello ctx stream progress)
           (:peer-gone (return-from step :peer-gone))
           (:need-more (return-from step :starved))
           (:read (setf (tls-server-progress-phase progress) :server-flight)))))
-    (unless (tls13-version-p ctx)
-      ;; TLS 1.2 is not stepped, and saying so is better than answering with a
-      ;; path that has not been run end to end. Its server flight, key exchange,
-      ;; ChangeCipherSpec and Finished are four reads that can each come up
-      ;; short. A caller that can wait still has TLS-SERVER-HANDSHAKE, which
-      ;; reads the same messages in one go.
-      (cl-ssl::peer-closed "a TLS 1.2 handshake, which cannot be stepped yet"))
-    (tls13-server-handshake-step ctx stream)))
+    ;; The ClientHello says which version this is, and the two have different
+    ;; flights, so the rest of the step follows the hello rather than the
+    ;; context's own list of what it would accept.
+    (if (tls13-version-p ctx)
+        (tls13-server-handshake-step ctx stream)
+        (tls12-server-handshake-step ctx stream))))
 
 (defun tls13-version-p (ctx)
   "True when the ClientHello has settled the handshake on TLS 1.3."
@@ -1654,6 +1665,113 @@ that can simply keeps calling it."
            (:read
             (incf (tls-server-progress-client-step progress))
             (when (tls13-client-flight-complete-p progress ctx hs-state)
+              (setf (tls-server-progress-phase progress) :done)))))
+        (:done (return :done)))
+      (when (eq (tls-server-progress-phase progress) :done)
+        (return :done)))))
+
+(defun tls12-send-server-flight (stream hs-state ctx)
+  "Everything a TLS 1.2 server sends before it waits: ServerHello, Certificate,
+ServerKeyExchange when the suite needs one, and ServerHelloDone.
+
+Nothing in here reads, so it runs to completion or not at all, which is what
+lets it be one resumable step. The RSA case also needs the private key on the
+handshake state, because the key exchange decrypts with it rather than
+agreeing on it."
+  (let ((cipher-suite (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
+    (when (and (rsa-cipher-suite-p cipher-suite) (tls-context-private-key ctx))
+      (setf (cl-ssl.handshake::handshake-state-private-key hs-state)
+            (tls-context-private-key ctx)))
+    (send-server-hello-and-certificates stream hs-state ctx cipher-suite)))
+
+(defun tls12-derive-keys (progress hs-state ctx)
+  "Turn the peer's key exchange into the master secret, and record it.
+
+This is a step of its own even though it reads nothing, because the read that
+follows it is the peer's Finished: a step that derived and then ran out of
+bytes would have to derive again on the next turn, and deriving is not a
+function of nothing."
+  (setf (cl-ssl.handshake::handshake-state-shared-secret hs-state)
+        (client-pre-master-secret hs-state
+                                  (cl-ssl.handshake::handshake-state-cipher-suite
+                                   hs-state)
+                                  (tls-server-progress-key-exchange progress)))
+  (setf (cl-ssl.handshake::handshake-state-master-secret hs-state)
+        (derive-keys hs-state
+                     (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+                     (cl-ssl.handshake::handshake-state-shared-secret hs-state)
+                     ctx
+                     (cl-ssl.handshake::handshake-state-version hs-state))))
+
+(defun tls12-client-flight-step (step stream hs-state ctx progress)
+  "Do the STEPth thing of the client flight, reading the peer's messages in the
+order RFC 5246 7.3 puts them: key exchange, ChangeCipherSpec, then a Finished
+that arrives encrypted. The ChangeCipherSpec is a step of its own because it is a
+message of its own, and a step that had read it and run out of bytes before the
+Finished would read it a second time on the next turn."
+  (case step
+    (0 (setf (tls-server-progress-key-exchange progress)
+             (read-client-key-exchange stream hs-state)))
+    (1 (read-client-changespec stream))
+    (2 (tls12-derive-keys progress hs-state ctx))
+    (3 (verify-finished-message
+        stream hs-state ctx
+        (cl-ssl.handshake::handshake-state-master-secret hs-state)
+        "client finished"
+        (cl-ssl.handshake::handshake-state-version hs-state)))))
+
+(defun tls12-client-flight-complete-p (progress hs-state)
+  "True once the peer\'s Finished has been read, at which point we owe it our
+own ChangeCipherSpec and Finished."
+  (>= (tls-server-progress-client-step progress) 4))
+
+(defun tls12-one-client-message (step stream hs-state ctx progress)
+  "Run one step of the TLS 1.2 client flight, or say why we cannot yet.
+Returns :read, :need-more when the peer has not sent it all, or :peer-gone.
+Nothing is recorded for a step that did not finish, so the same step runs again
+from the beginning, and the record reader is the connection\'s own so the part of
+a record that did arrive is kept rather than lost."
+  (let ((cl-ssl.record::*record-reader* (connection-record-reader ctx)))
+    (handler-case
+        (progn
+          (tls12-client-flight-step step stream hs-state ctx progress)
+          :read)
+      (cl-ssl::tls-need-more-input () :need-more)
+      (cl-ssl::tls-peer-closed () :peer-gone))))
+
+(defun tls12-server-handshake-step (ctx stream)
+  "One resumable step of the server-side TLS 1.2 handshake (RFC 5246).
+Returns :done when the client flight has been read and our own Finished has
+gone out, :starved when the peer has not sent enough yet, or :peer-gone when the
+connection ended.
+
+The step is where the peer stopped talking, not where the code is written, and
+that is the same rule the TLS 1.3 step follows. Here the whole server flight is
+one step because none of it reads, and each client message is its own step
+because each can arrive in pieces. Between them sits the key derivation, which
+reads nothing and is still a step: it is what the Finished depends on, and it
+must not be repeated when the Finished does not arrive."
+  (let* ((hs-state (tls-context-handshake-state ctx))
+         (progress (tls-server-progress-of ctx)))
+    (loop
+      (ecase (tls-server-progress-phase progress)
+        (:server-flight
+         (tls12-send-server-flight stream hs-state ctx)
+         (setf (tls-server-progress-phase progress) :client-flight
+               (tls-server-progress-client-step progress) 0))
+        (:client-flight
+         (ecase (tls12-one-client-message (tls-server-progress-client-step progress)
+                                          stream hs-state ctx progress)
+           (:peer-gone (return :peer-gone))
+           (:need-more (return :starved))
+           (:read
+            (incf (tls-server-progress-client-step progress))
+            (when (tls12-client-flight-complete-p progress hs-state)
+              ;; Our own flight: ChangeCipherSpec then an encrypted Finished.
+              ;; Both are writes, so both go out in this turn.
+              (send-server-finished stream hs-state ctx
+                                    (cl-ssl.handshake::handshake-state-version
+                                     hs-state))
               (setf (tls-server-progress-phase progress) :done)))))
         (:done (return :done)))
       (when (eq (tls-server-progress-phase progress) :done)
