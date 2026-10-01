@@ -805,19 +805,273 @@ ClientHello for the group it named and read the real ServerHello."
             (t (error "Unsupported cipher suite: ~A" negotiated-suite))))
 )
 
-(defun tls-client-handshake (ctx stream)
-  "Perform client-side TLS handshake."
+;;; ---- resumable client handshake ----
+;;;
+;;; The mirror of TLS-SERVER-HANDSHAKE-STEP, and it exists because without it a
+;;; client can only be built the blocking way: TLS-CLIENT-HANDSHAKE was one chain
+;;; from ClientHello to Finished, so every client made with this library waited
+;;; for the whole handshake in a single call. On an event loop that is fatal in
+;;; the same process as the peer - the wait blocks in a read, the read holds the
+;;; GVL, and the loop that owes this connection a reply never runs. It is also
+;;; why a client in one of our own test suites could pass or hang depending on
+;;; which thread reached a blocking read first.
+;;;
+;;; So the chain is cut at its message boundaries. Each phase is one message, one
+;;; read or one write, and a phase that finds the peer has not finished sending
+;;; returns :STARVED with the cursor left where it was. The next call re-enters
+;;; that same phase and the record layer finishes the message from the reader's
+;;; own saved phase, so a record that arrived in three pieces is read once.
+;;;
+;;; The boundaries are not cosmetic. A phase that has already appended to the
+;;; transcript must never run twice, or the transcript hash covers doubled
+;;; messages and neither side's Finished verifies. Message boundaries are where
+;;; that cannot happen: everything a phase appends, it appends after the read
+;;; that completes it.
+
+(defstruct tls-client-progress
+  ;; Which message this handshake is on. :CLIENT-HELLO through :HELLO-RETRY are
+  ;; the run before the version is known, so nothing after them can be chosen
+  ;; until the ServerHello says which it is. Everything after that is namespaced
+  ;; by version, which is how %CLIENT-STEP knows which branch to hand it to.
+  (phase :client-hello)
+  ;; The master secret, for TLS 1.2 and earlier.
+  ;;
+  ;; The two key-exchange arms - RSA and ECDHE - each produce one and both then
+  ;; need it for the Finished that follows, so on an event loop that Finished is a
+  ;; later turn than the arm that made it. It cannot live in a local of the arm
+  ;; that produced it, which is why this is here rather than the branch simply
+  ;; being one phase.
+  (master-secret nil))
+
+(defun tls-client-progress-of (ctx)
+  (or (tls-context-client-progress ctx)
+      (setf (tls-context-client-progress ctx) (make-tls-client-progress))))
+
+(defun reset-client-progress (ctx)
+  "Start this context's next client handshake from the beginning."
+  (setf (tls-context-client-progress ctx) (make-tls-client-progress)))
+
+(defun %client-phase-in-version-p (phase prefix)
+  "Whether PHASE belongs to the named version's run of messages."
+  (let ((name (and (keywordp phase) (symbol-name phase))))
+    (and name (> (length name) (length prefix))
+         (string= prefix name :end2 (length prefix)))))
+
+(defun %client-after-server-hello (progress ctx)
+  "The phase that follows the ServerHello, which is where the version is known."
+  (setf (tls-client-progress-phase progress)
+        (if (= (cl-ssl.handshake::handshake-state-version
+                (tls-context-handshake-state ctx))
+               #x0304)
+            :tls13-keys
+            :tls12-certificate)))
+
+(defun %client-step-pre-server-hello (phase ctx stream)
+  "The messages before the version is known: ClientHello, ServerHello, and the
+HelloRetryRequest that may follow it.
+
+Nothing after these can be chosen until the ServerHello says which version the
+peer wants, so they are a run of their own and share no code with either branch."
   (let ((hs-state (tls-context-handshake-state ctx)))
-    (tls-client-init-state ctx hs-state)
-    (send-handshake-record stream hs-state
-                           (cl-ssl.handshake::encode-client-hello hs-state))
-    (read-server-hello-for-client stream hs-state ctx)
-    (tls-client-maybe-hello-retry-request ctx stream hs-state)
-    ;; TLS 1.3 has a completely different flow after ServerHello.
-    (if (= (cl-ssl.handshake::handshake-state-version hs-state) #x0304)
-        (tls13-client-handshake ctx stream)
-        (tls-client-finish-pre13 ctx stream hs-state))
-    ctx))
+    (case phase
+      (:client-hello
+       (tls-client-init-state ctx hs-state)
+       (send-handshake-record stream hs-state
+                              (cl-ssl.handshake::encode-client-hello hs-state))
+       :server-hello)
+      (:server-hello
+       (read-server-hello-for-client stream hs-state ctx)
+       :hello-retry)
+      (:hello-retry
+       (tls-client-maybe-hello-retry-request ctx stream hs-state)
+       (%client-after-server-hello (tls-client-progress-of ctx) ctx))
+      (t (error "Unknown pre-ServerHello client phase ~S" phase)))))
+
+(defun %client-tls13-finish (ctx stream hs-state)
+  "Our Certificate and Finished, then the switch to application keys.
+
+One phase, because the transcript hash the application secrets are derived from is
+snapshotted here and must be the hash through the *server's* Finished and not our
+own (RFC 8446 7.1). Splitting it would let a resume take the snapshot a second
+time, after our own Finished had already moved the transcript."
+  (let ((th (copy-seq
+             (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state))))
+    (setf (cl-ssl.handshake::handshake-state-tls13-th-after-server-fin hs-state)
+          th)
+    (tls13-client-send-certificate stream hs-state ctx)
+    (tls13-client-send-finished stream hs-state)
+    (tls13-switch-to-app-keys hs-state th)
+    (setf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state) 0
+          (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state) 0
+          (tls-context-write-state ctx) :tls13
+          (tls-context-read-state ctx) :tls13)
+    :done))
+
+(defun %client-step-tls13 (phase ctx stream progress)
+  "The TLS 1.3 client messages, in the order RFC 8446 has them.
+
+One phase each, at message boundaries, so a resume cannot append anything to the
+transcript twice."
+  (let ((hs-state (tls-context-handshake-state ctx)))
+    (case phase
+      (:tls13-keys
+       (setf (cl-ssl.handshake::handshake-state-tls13-is-server hs-state) nil
+             (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)
+             (tls13-suite-hash-type
+              (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
+       (tls13-recompute-transcript hs-state)
+       (tls13-client-key-agreement hs-state)
+       ;; Handshake traffic keys protect everything the server sends from here.
+       (tls13-derive-handshake-keys hs-state)
+       :tls13-encrypted-extensions)
+      (:tls13-encrypted-extensions
+       (tls13-client-read-encrypted-extensions stream hs-state ctx)
+       :tls13-certificate-request)
+      (:tls13-certificate-request
+       (tls13-client-maybe-read-cert-request stream hs-state)
+       :tls13-certificate)
+      (:tls13-certificate
+       (process-tls13-certificate
+        (tls13-recv-handshake-message stream hs-state
+                                      cl-ssl.handshake::+handshake-certificate+)
+        hs-state ctx)
+       :tls13-certificate-verify)
+      (:tls13-certificate-verify
+       (tls13-client-verify-certificate-verify stream hs-state)
+       :tls13-server-finished)
+      (:tls13-server-finished
+       (tls13-client-verify-server-finished stream hs-state)
+       :tls13-client-finished)
+      (:tls13-client-finished
+       (%client-tls13-finish ctx stream hs-state))
+      (t (error "Unknown TLS 1.3 client phase ~S" phase)))))
+
+(defun %client-tls12-secret (ctx stream hs-state)
+  "Do the TLS 1.2 key exchange and leave the master secret on the progress.
+
+The two arms of what was one branch. RSA encrypts a pre-master secret with the
+server's key; ECDHE does a Diffie-Hellman and sends the public half. Either way
+the result is a master secret that the Finished after it needs, which is why it
+is kept on the progress rather than in a local of this function."
+  (let* ((negotiated-suite (cl-ssl.handshake::handshake-state-cipher-suite hs-state))
+         (version (cl-ssl.handshake::handshake-state-version hs-state))
+         (progress (tls-client-progress-of ctx)))
+    (cond
+      ((rsa-cipher-suite-p negotiated-suite)
+       (let* ((pms (cl-ssl.crypto:generate-pre-master-secret version))
+              (server-pub (cl-ssl.handshake::handshake-state-server-key-pub hs-state))
+              (encrypted (cl-ssl.crypto:rsa-encrypt-pre-master-secret server-pub pms)))
+         (send-client-key-exchange-rsa stream hs-state encrypted)
+         (setf (tls-client-progress-master-secret progress)
+               (derive-keys hs-state negotiated-suite pms ctx version))))
+      ((ecdhe-cipher-suite-p negotiated-suite)
+       (let ((group (curve-id-to-group
+                     (or (cl-ssl.handshake::handshake-state-server-curve hs-state)
+                         #x0017))))
+         (multiple-value-bind (private-key-x public-key-bytes)
+             (cl-ssl.crypto:ecdh-generate-key group)
+           (setf (cl-ssl.handshake::handshake-state-private-key hs-state)
+                 private-key-x)
+           (let ((pms (cl-ssl.crypto:ecdh-agree
+                       private-key-x
+                       (cl-ssl.handshake::handshake-state-shared-secret hs-state)
+                       group)))
+             (send-client-key-exchange stream hs-state public-key-bytes)
+             (setf (tls-client-progress-master-secret progress)
+                   (derive-keys hs-state negotiated-suite pms ctx version))))))
+      (t (error "Unsupported cipher suite: ~A" negotiated-suite)))))
+
+(defun %client-step-tls12 (phase ctx stream progress)
+  "The TLS 1.2 and earlier client messages.
+
+The key exchange is its own phase because its two arms produce a master secret
+the Finished after it needs, and on an event loop those are two turns apart."
+  (let ((hs-state (tls-context-handshake-state ctx)))
+    (case phase
+      (:tls12-certificate
+       (process-server-certificate stream hs-state ctx)
+       :tls12-key-exchange)
+      (:tls12-key-exchange
+       ;; ServerKeyExchange is only sent for ECDHE suites, so for RSA this phase
+       ;; does nothing and the next one follows straight on.
+       (when (ecdhe-cipher-suite-p
+              (cl-ssl.handshake::handshake-state-cipher-suite hs-state))
+         (process-server-key-exchange stream hs-state))
+       :tls12-server-hello-done)
+      (:tls12-server-hello-done
+       (read-server-hello-done stream hs-state)
+       :tls12-client-key-exchange)
+      (:tls12-client-key-exchange
+       (%client-tls12-secret ctx stream hs-state)
+       :tls12-client-finished)
+      (:tls12-client-finished
+       (send-client-finished stream hs-state ctx
+                             (tls-client-progress-master-secret progress))
+       ;; Both key-exchange arms come through here, not only RSA: the server's
+       ;; ChangeCipherSpec and Finished are read after ours in either, and
+       ;; reading them is also what switches this context into its application
+       ;; read state. Routing ECDHE straight to :done skipped that, so the
+       ;; handshake reported success and every later record was decoded with the
+       ;; pre-application keys - quietly, and as garbage.
+       :tls12-server-finished)
+      (:tls12-server-finished
+       (read-server-changespec-and-finished
+        stream hs-state ctx (tls-client-progress-master-secret progress))
+       :done)
+      (t (error "Unknown TLS 1.2 client phase ~S" phase)))))
+
+(defun %client-step (phase ctx stream progress)
+  "Do one message of the client handshake. Non-blocking: nothing here waits."
+  (cond
+    ((%client-phase-in-version-p phase "TLS13")
+     (%client-step-tls13 phase ctx stream progress))
+    ((%client-phase-in-version-p phase "TLS12")
+     (%client-step-tls12 phase ctx stream progress))
+    (t (%client-step-pre-server-hello phase ctx stream))))
+
+(defun tls-client-handshake-step (ctx stream)
+  "One resumable step of the client handshake in CTX over STREAM.
+
+Returns (values CTX STATUS), where STATUS is:
+
+  :done      - the handshake is finished and CTX is ready for application data
+  :starved   - the peer has not sent the next message yet; feed STREAM and call
+               again
+  :peer-gone - the connection ended part way through
+
+A caller on an event loop calls this from its read callback, gives the GVL back
+between calls, and gets on with something else while the peer is still talking.
+The cursor is on CTX, not in a local here, because a handshake that returns to
+its caller between messages has nowhere else to keep it."
+  (let ((progress (tls-client-progress-of ctx)))
+    (loop
+      (let ((phase (tls-client-progress-phase progress)))
+        (when (eq phase :done)
+          (return (values ctx :done)))
+        (handler-case
+            (setf (tls-client-progress-phase progress)
+                  (%client-step phase ctx stream progress))
+          ;; A message that is not all here yet. The cursor has not moved, so the
+          ;; next call re-enters this phase and read-record finishes the record
+          ;; from the reader's saved phase rather than from its first byte.
+          (cl-ssl::tls-need-more-input ()
+            (return (values ctx :starved)))
+          (cl-ssl::tls-peer-closed ()
+            (return (values ctx :peer-gone))))))))
+
+(defun tls-client-handshake (ctx stream)
+  "Perform client-side TLS handshake, waiting for each message.
+
+The loop around TLS-CLIENT-HANDSHAKE-STEP, for a caller with nothing better to do
+than wait. On an event loop the step function is called directly instead, which
+is the only reason the step function exists."
+  (reset-client-progress ctx)
+  (loop
+    (multiple-value-bind (c status) (tls-client-handshake-step ctx stream)
+      (case status
+        (:done (return c))
+        (:peer-gone (cl-ssl::peer-closed "TLS handshake"))
+        (t nil)))))
 
 (defparameter +tls13-debug-transcript-path+ nil
   "When non-nil (a pathname string), the raw handshake transcript bytes

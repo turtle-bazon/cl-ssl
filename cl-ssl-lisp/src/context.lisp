@@ -29,6 +29,14 @@
   ;; defined in main.lisp, which this file loads before, so a default value
   ;; naming its constructor would be a function that does not exist yet.
   (server-progress nil)
+  ;; The client handshake's place in its own sequence, a tls-client-progress, or
+  ;; NIL before one has been started. The mirror of SERVER-PROGRESS: a client on
+  ;; an event loop needs the same thing a server does - to stop between messages
+  ;; and come back when the peer has sent the next one - and without it the only
+  ;; client this library could build blocked until the handshake finished, which
+  ;; in the same process as the event loop holds the GVL and stops the very loop
+  ;; that owes it a reply.
+  (client-progress nil)
   ;; The record reader for this connection, a tls-record-reader, or NIL before
   ;; one has been needed. It belongs to the connection rather than to a
   ;; handshake phase, because a record that is only half sent when a step
