@@ -1029,6 +1029,23 @@ the Finished after it needs, and on an event loop those are two turns apart."
      (%client-step-tls12 phase ctx stream progress))
     (t (%client-step-pre-server-hello phase ctx stream))))
 
+(defun %client-handshake-ensure-state (ctx)
+  "Make the handshake state this context needs, if it has not got one.
+
+TLS-HANDSHAKE does this before it picks a role, and the client went through it.
+A step function cannot rely on that: an event-loop caller holds a context it
+made itself and calls the step directly, which is the whole reason the step
+exists, so there is no TLS-HANDSHAKE in its path to have done it.
+
+The role marker is set here for the same reason: a client is not a server, and
+key assignment branches on it."
+  (unless (tls-context-handshake-state ctx)
+    (setf (tls-context-handshake-state ctx)
+          (cl-ssl.handshake::init-handshake-state))
+    (setf (cl-ssl.handshake::handshake-state-tls13-is-server
+           (tls-context-handshake-state ctx))
+          nil)))
+
 (defun tls-client-handshake-step (ctx stream)
   "One resumable step of the client handshake in CTX over STREAM.
 
@@ -1043,7 +1060,18 @@ A caller on an event loop calls this from its read callback, gives the GVL back
 between calls, and gets on with something else while the peer is still talking.
 The cursor is on CTX, not in a local here, because a handshake that returns to
 its caller between messages has nowhere else to keep it."
-  (let ((progress (tls-client-progress-of ctx)))
+  (%client-handshake-ensure-state ctx)
+  ;; The record reader is bound for the whole step, not per phase: it is what
+  ;; carries a half-read record from one turn of the loop to the next, and the
+  ;; record layer makes a fresh one when this is unbound. A record that arrives
+  ;; in two pieces would then be started again from its first byte on the second
+  ;; turn, and a handshake whose peer did that would simply never finish - with
+  ;; no error to say so, since each attempt was individually well formed.
+  (let ((cl-ssl.record::*record-reader*
+          (or (tls-context-record-reader ctx)
+              (setf (tls-context-record-reader ctx)
+                    (cl-ssl.record::make-tls-record-reader))))
+        (progress (tls-client-progress-of ctx)))
     (loop
       (let ((phase (tls-client-progress-phase progress)))
         (when (eq phase :done)
