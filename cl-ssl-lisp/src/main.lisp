@@ -1791,22 +1791,42 @@ for one length."
   (let ((body (handshake-body-length bytes)))
     (and body (<= (+ 4 body) (length bytes)))))
 
+(defconstant +tls-max-client-hello+ 65536
+  "Ceiling on the handshake bytes of one ClientHello. The message length is
+three bytes, so a peer may announce 16 MiB and dribble it in a record at a
+time; a real ClientHello carrying a full certificate chain is a few tens of
+kilobytes at most, and 64 KiB is what the common TLS stacks cap a handshake
+message at. Past this the hello is refused rather than buffered.
+
+Refused with an error rather than an alert: this is decided before any keys
+exist, so there is no encrypted channel yet to carry a decode_error
+(RFC 8446 6.2) to the peer.")
+
 (defun keep-hello-bytes (progress payload)
   "Add PAYLOAD, one record's worth of handshake bytes, to what has been kept of
 the ClientHello. Kept as one growable vector so the transcript can be given the
-message whole rather than in the pieces the network happened to deliver it."
+message whole rather than in the pieces the network happened to deliver it.
+
+The buffer grows geometrically and in place: a peer dribbling a 16 MiB hello in
+16 KiB records would otherwise cost a full copy of everything kept so far per
+record, which is quadratic in what the peer chose to send."
   (let* ((old (tls-server-progress-hello progress))
          (at (if old (length old) 0))
-         (total (+ at (length payload)))
-         ;; The fill pointer is the whole thing from the start: it is what
-         ;; LENGTH reports, and a vector whose length is still AT would look
-         ;; like no hello had arrived at all.
-         (new (make-array total :element-type '(unsigned-byte 8)
-                          :adjustable t :fill-pointer total)))
-    (when old (replace new old :end1 at))
-    (replace new payload :start1 at)
-    (setf (tls-server-progress-hello progress) new)
-    new))
+         (total (+ at (length payload))))
+    (when (> total +tls-max-client-hello+)
+      (error "ClientHello of ~D bytes exceeds the ~D byte limit"
+             total +tls-max-client-hello+))
+    (let ((new (if (and old (>= (length old) total))
+                  ;; Room to spare in the existing vector: append in place.
+                  (progn (setf (fill-pointer old) total) old)
+                  (let ((grown (max total (if old (* 2 (length old)) 4096))))
+                    (let ((v (make-array grown :element-type '(unsigned-byte 8)
+                                         :adjustable t :fill-pointer total)))
+                      (when old (replace v old :end1 at))
+                      v)))))
+      (replace new payload :start1 at)
+      (setf (tls-server-progress-hello progress) new)
+      new)))
 
 (defun hello-bytes-so-far (progress record)
   "The handshake bytes to keep from RECORD, having checked that it is the sort of

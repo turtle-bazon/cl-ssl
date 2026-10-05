@@ -1026,6 +1026,43 @@ rather than being answered by a path that has not been run end to end."
         (step-says ctx stream)
       (error (e) (and (search "1.2" (princ-to-string e)) t)))))
 
+(defun run-client-hello-limit-tests (check)
+  ;; The ClientHello length is three bytes, so a peer can announce 16 MiB and
+  ;; dribble it in a record at a time. The server used to keep every byte it was
+  ;; given and re-copy all of it per record, so that cost 16 MB of residency and
+  ;; gigabytes of memcpy per connection, before a certificate was checked.
+  (funcall check "A ClientHello past the size limit is refused"
+    (lambda ()
+      (let ((progress (cl-ssl::make-tls-server-progress)))
+        (handler-case
+            (dotimes (i 8)
+              (declare (ignore i))
+              (cl-ssl::keep-hello-bytes
+               progress (make-array 16384 :element-type '(unsigned-byte 8)
+                                    :initial-element 0)))
+          (error (e) (and (search "exceeds" (princ-to-string e)) t))))))
+  (funcall check "A ClientHello under the limit is kept whole"
+    (lambda ()
+      (let ((progress (cl-ssl::make-tls-server-progress)))
+        (dotimes (i 4)
+          (cl-ssl::keep-hello-bytes
+           progress (make-array 4096 :element-type '(unsigned-byte 8)
+                                :initial-element 0)))
+        (= 16384 (length (cl-ssl::tls-server-progress-hello progress))))))
+  (funcall check "Hello bytes arrive in the order they were sent"
+    ;; The buffer now grows geometrically and is reused in place, so this is
+    ;; what says the copy-on-grow still preserves every byte in order.
+    (lambda ()
+      (let ((progress (cl-ssl::make-tls-server-progress)))
+        (dotimes (i 20)
+          (cl-ssl::keep-hello-bytes
+           progress (make-array 1000 :element-type '(unsigned-byte 8)
+                                :initial-element (mod i 256))))
+        (let ((kept (cl-ssl::tls-server-progress-hello progress)))
+          (and (= 20000 (length kept))
+               (= 19 (aref kept 19000))
+               (= 3 (aref kept 3000))))))))
+
 (defun run-resumable-handshake-tests (check)
   (funcall check "A step reads the ClientHello and sends the flight"
            (lambda () (e2e-step-reads-the-hello-and-sends-the-flight)))

@@ -360,6 +360,8 @@ hands CAR the record, which is not a list."
     (run-nst-tests check)
     (format t "~%--- Resumption Tests ---~%")
     (run-resumption-tests check)
+    (format t "~%--- ClientHello Limit Tests ---~%")
+    (run-client-hello-limit-tests check)
     (format t "~%--- ChaCha20 Tests ---~%")
     (run-chacha-tests check)
     (run-stream-tests check)
