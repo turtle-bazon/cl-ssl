@@ -16,6 +16,11 @@
   hostname          ; server hostname for verification
   session-cache     ; session cache for resumption
   (session-cache-lock (bordeaux-threads:make-lock "session-cache"))
+  ;; When true, a session ticket may be resumed only once: the server burns the
+  ;; entry when it accepts an offer with it, and a replay of that same offer
+  ;; is declined like an expired ticket. Off by default, because RFC 8446
+  ;; leaves multi-use tickets legal and clients do resume more than once.
+  single-use-tickets
   pending-psk       ; plist for next client handshake resumption offer
   ocsp-response     ; DER-encoded OCSP response for stapling (or NIL)
   peer-ocsp-response ; OCSP response stapled by the peer (client side, or NIL)
@@ -69,9 +74,11 @@
 (defun make-tls-context (&key certificate private-key
                               (protocols '(:tls-1.2 :tls-1.3))
                               cipher-suites alpn-protocols hostname
-                              verify-mode ca-certificates session-cache)
+                              verify-mode ca-certificates session-cache
+                              single-use-tickets)
   "Create a TLS context with optional PEM certificate/key paths,
-allowed protocol versions, cipher suites, ALPN protocols, and hostname."
+allowed protocol versions, cipher suites, ALPN protocols, and hostname.
+SINGLE-USE-TICKETS makes a session ticket resumable once only."
   (let ((ctx (make-default-context)))
     (setf (tls-context-certificate ctx) nil)
     (setf (tls-context-private-key ctx) nil)
@@ -93,6 +100,8 @@ allowed protocol versions, cipher suites, ALPN protocols, and hostname."
       (tls-context-set-verify-mode ctx verify-mode))
     (when session-cache
       (setf (tls-context-session-cache ctx) session-cache))
+    (when single-use-tickets
+      (setf (tls-context-single-use-tickets ctx) single-use-tickets))
     ctx))
 
 (defun tls-context-add-protocol (ctx protocol)

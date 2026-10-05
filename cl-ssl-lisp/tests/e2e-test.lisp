@@ -361,11 +361,17 @@ Returns the client body result; signals if either side failed."
            (lambda () (e2e-session-ticket-exchange))))
 
 
+(defparameter *single-use-server* nil
+  "When this is set, e2e-resumption-conn1's server burns each ticket it issues.
+Set with let-binding so one test cannot leak the policy into another.")
+
 (defun e2e-resumption-conn1 ()
   "Full handshake + NST. Returns (values client-ctx server-ctx ticket-hex)."
   (let ((client-ctx (make-client-context :hostname "localhost"))
         (server-ctx (make-server-context))
         (ticket-hex nil))
+    (when *single-use-server*
+      (setf (cl-ssl::tls-context-single-use-tickets server-ctx) t))
     ;; --- Connection 1: full handshake, exchange NST ---
     (multiple-value-bind (cs ss) (make-mem-stream-pair)
       (let ((server-error nil)
@@ -466,6 +472,37 @@ declined, the handshake still completes full and carries traffic."
         (bordeaux-threads:wait-on-semaphore done)
         (when server-error (error "Conn2 server: ~A" server-error))
         (equalp plain (utf8 "full"))))))
+
+(defun e2e-offer-ticket-again (client-ctx server-ctx ticket-hex what)
+  "Handshake again on a fresh stream, offering TICKET-HEX, and exchange one
+record each way so the handshake is known to carry traffic. Returns T when the
+handshake resumed on the ticket, NIL when it went full - which is what an
+expired or already-spent ticket has to produce. WHAT names the step in errors."
+  (cl-ssl:tls13-set-resumption-ticket client-ctx ticket-hex)
+  (multiple-value-bind (cs ss) (make-mem-stream-pair)
+    (let ((server-error nil)
+          (done (bordeaux-threads:make-semaphore)))
+      (bordeaux-threads:make-thread
+       (lambda ()
+         (unwind-protect
+              (handler-case
+                  (progn
+                    (cl-ssl:tls-handshake server-ctx ss :server)
+                    (let* ((r (cl-ssl.record::decode-record ss))
+                           (plain (cl-ssl:tls-decrypt server-ctx r)))
+                      (cl-ssl:tls-encrypt server-ctx plain)))
+                (error (e) (setf server-error e)
+                       (format t "[~A-SRV] ~A~%" what e)))
+           (ignore-errors (close ss))
+           (bordeaux-threads:signal-semaphore done))))
+      (cl-ssl:tls-handshake client-ctx cs :client)
+      (unless (cl-ssl:tls13-resumption-offered-p client-ctx)
+        (error "~A: client did not offer the ticket" what))
+      (let ((resumed (cl-ssl:tls13-resumption-accepted-p client-ctx)))
+        (cl-ssl:tls-encrypt client-ctx (utf8 what))
+        (bordeaux-threads:wait-on-semaphore done)
+        (when server-error (error "~A server: ~A" what server-error))
+        resumed))))
 
 (defun e2e-resumption-conn2-declined (client-ctx server-ctx ticket-hex)
   "Second handshake offering TICKET-HEX that the server must decline: the
@@ -590,6 +627,34 @@ one, and data must still flow back the other way."
         (when server-error (error server-error))
         t))))
 
+(defun %e2e-replay-resumed-p (single-use)
+  "Resume a ticket, then offer that same ticket again. Returns T when the
+second offer resumed, i.e. the replay was honored. Under SINGLE-USE the server
+spends the ticket when it accepts, so the replay is declined."
+  (let ((*single-use-server* single-use))
+    (multiple-value-bind (client-ctx server-ctx ticket-hex)
+        (e2e-resumption-conn1)
+      (unless (e2e-offer-ticket-again client-ctx server-ctx ticket-hex "first")
+        (error "First resumption was declined (single-use=~S)" single-use))
+      ;; The second offer must be declined exactly when the first one spent the
+      ;; ticket, so the flag is read before this connection: the accept path
+      ;; burns the entry, and with nothing left the offer cannot resume.
+      (e2e-offer-ticket-again client-ctx server-ctx ticket-hex "replay"))))
+
+(defun e2e-ticket-replay-declined ()
+  "A single-use ticket is resumed once and then declined.
+
+With single-use tickets the server burns a ticket when it accepts an offer, so
+the same ticket offered again is declined like an expired one. Without them
+the replay resumes again, which is what RFC 8446 allows and what a client that
+resumes more than once needs. Both modes are exercised so neither can regress
+into the other."
+  (when (%e2e-replay-resumed-p t)
+    (error "Single-use mode: a replayed ticket resumed again"))
+  (unless (%e2e-replay-resumed-p nil)
+    (error "Multi-use mode: a replayed ticket was declined"))
+  t)
+
 (defun run-resumption-tests (check)
   (funcall check "TLS 1.3 PSK session resumption across connections"
            (lambda () (e2e-psk-resumption)))
@@ -600,7 +665,9 @@ one, and data must still flow back the other way."
   (funcall check "TLS 1.3 handshake record in data phase is skipped"
            (lambda () (e2e-data-phase-handshake-skipped)))
   (funcall check "TLS 1.3 KeyUpdate rotates keys and traffic keeps flowing"
-           (lambda () (e2e-key-update))))
+           (lambda () (e2e-key-update)))
+  (funcall check "TLS 1.3 single-use ticket is declined when replayed"
+           (lambda () (e2e-ticket-replay-declined))))
 
 
 (defun e2e-tls13-chacha20 ()

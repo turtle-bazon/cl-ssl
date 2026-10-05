@@ -488,6 +488,15 @@ full."
            (and add obf
                 (< (mod (- obf add) (ash 1 32)) (* lifetime 1000)))))))
 
+(defun %tls13-burn-ticket (ctx ticket)
+  "Spend TICKET in CTX's cache once an offer naming it has been accepted, when
+the context is in single-use mode. The PSK lives in the ticket the client
+already holds, so burning it cannot revoke the copy in flight - it only stops
+the same ticket being replayed at us again. Returns nothing."
+  (when (tls-context-single-use-tickets ctx)
+    (bordeaux-threads:with-lock-held ((tls-context-session-cache-lock ctx))
+      (remhash (bytes->hex-string ticket) (tls-context-session-cache ctx)))))
+
 (defun tls13-accept-psk-offer (ctx hs-state client-hello payload)
   "Check a pre_shared_key offer against the session cache. On success record
 the PSK in HS-STATE and return the cached session's cipher suite, which
@@ -521,6 +530,7 @@ does not check out - and a NIL is a full handshake, not a failure."
             (when (tls13-psk-binder-matches-p hs-state psk hash-type prefix
                                              (first binders))
               (setf (cl-ssl.handshake::handshake-state-tls13-psk hs-state) psk)
+              (%tls13-burn-ticket ctx ticket)
               cached-suite)))))))
 
 (defun read-client-hello (stream hs-state ctx)
