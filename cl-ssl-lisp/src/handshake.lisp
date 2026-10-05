@@ -427,14 +427,24 @@ payload is built, because the binders hash the message that precedes them."
                                '(#x01))))))
       exts)))
 
+(defun %octets->uint32 (x)
+  "X as a 32-bit unsigned integer, or NIL when it is not one.
+
+X is either an integer - the form the PSK extension decoder produces for
+obfuscated_ticket_age - or four octets, the form the session cache stores for
+age_add. Both spellings turn up on the same check, so both are read here
+rather than each caller guessing."
+  (cond ((and (integerp x) (<= 0 x #xFFFFFFFF)) x)
+        ((and (or (vectorp x) (listp x)) (eql 4 (length x))
+              (every (lambda (o) (and (integerp o) (<= 0 o 255))) x))
+         (logior (ash (elt x 0) 24) (ash (elt x 1) 16)
+                 (ash (elt x 2) 8) (elt x 3)))
+        (t nil)))
+
 (defun psk-obfuscated-ticket-age (state)
   "RFC 8446 4.2.11: ticket_age plus the per-ticket age_add, in milliseconds."
-  (let* ((age-add (handshake-state-tls13-psk-age-add state))
-         (age-add-int (if (= (length age-add) 4)
-                          (logior (ash (aref age-add 0) 24)
-                                  (ash (aref age-add 1) 16)
-                                  (ash (aref age-add 2) 8)
-                                  (aref age-add 3))
+  (let* ((age-add-int (or (%octets->uint32
+                           (handshake-state-tls13-psk-age-add state))
                           0)))
     (ldb (byte 32 0)
          (+ (* (- (get-universal-time)

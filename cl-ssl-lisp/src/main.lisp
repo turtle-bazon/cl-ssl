@@ -465,11 +465,35 @@ binder left those three in the hash, which is why no resumption offer was
 ever accepted."
   (subseq payload 0 (- (length payload) binder-len 3)))
 
+(defun tls13-psk-offer-age-ok-p (entry identities)
+  "T when the offer's obfuscated age fits the ticket's lifetime.
+
+RFC 8446 4.2.11: the client reports how long it held the ticket, obfuscated
+by age_add; the server deobfuscates and checks against the lifetime it
+issued. An age past the lifetime means the ticket expired in flight.
+
+Anything missing is declined rather than assumed good: the client always
+encodes both halves, so an entry without them cannot be one this handshake
+issued, and judging it would mean trusting an unknown ticket. The reported
+age is covered by the binder, so a forged one never reaches here - it fails
+the handshake instead. Declining is not failing: the handshake continues
+full."
+  (let ((lifetime (getf entry :lifetime))
+        (age-add (getf entry :age-add))
+        (obfuscated (cdar identities)))
+    (and (integerp lifetime)
+         (plusp lifetime)
+         (let ((add (cl-ssl.handshake::%octets->uint32 age-add))
+               (obf (cl-ssl.handshake::%octets->uint32 obfuscated)))
+           (and add obf
+                (< (mod (- obf add) (ash 1 32)) (* lifetime 1000)))))))
+
 (defun tls13-accept-psk-offer (ctx hs-state client-hello payload)
   "Check a pre_shared_key offer against the session cache. On success record
 the PSK in HS-STATE and return the cached session's cipher suite, which
 RFC 8446 4.2.11 requires us to resume with. Returns NIL if there is no offer,
-no matching ticket, or the binder does not check out."
+no matching ticket, an expired ticket, an out-of-lifetime age, or the binder
+does not check out - and a NIL is a full handshake, not a failure."
   (let ((psk-offer (getf client-hello :pre-shared-key)))
     (when psk-offer
       (let* ((identities (getf psk-offer :identities))
@@ -478,7 +502,9 @@ no matching ticket, or the binder does not check out."
              (cache (tls-context-session-cache ctx))
              (entry (and cache ticket
                          (gethash (bytes->hex-string ticket) cache))))
-        (when (and entry binders (getf entry :psk))
+        (when (and entry binders (getf entry :psk)
+                   (tls13-session-entry-valid-p entry)
+                   (tls13-psk-offer-age-ok-p entry identities))
           ;; The binder was computed with the hash of the session being
           ;; resumed, not of whatever suite this handshake just picked, so the
           ;; hash has to come from the cached suite. Using the new one makes
@@ -2138,6 +2164,10 @@ a later ClientHello offering this ticket can resume the session."
                     :age-add age-add
                     :nonce nonce
                     :psk psk
+                    ;; When this ticket may stop being honored. The accept
+                    ;; path checks it: a ticket with no stamp here is
+                    ;; unexpirable, which is how replays lived forever.
+                    :issue-time (get-universal-time)
                     :cipher-suite
                     (cl-ssl.handshake::handshake-state-cipher-suite hs-state))))))
     ticket))
@@ -2655,7 +2685,11 @@ then single write-sequence."
                            :content-type cl-ssl.record::+content-application-data+)))))))
 
 (defun tls-decrypt (ctx record)
-  "Decrypt received record. Returns plaintext bytes or NIL for non-data records."
+  "Decrypt received record. Returns (values plaintext content-type) - the
+content type is the inner one for TLS 1.3, which hides it inside the
+encryption, and the outer one otherwise. Callers in single-value position
+see only the plaintext, as before. Returns NIL plaintext when there are no
+read keys yet (pre-keys passthrough, with the outer type)."
   (let ((hs-state (tls-context-handshake-state ctx)))
     (if (= (or (cl-ssl.handshake::handshake-state-version hs-state) #x0303) #x0304)
         ;; TLS 1.3 path
@@ -2670,21 +2704,22 @@ then single write-sequence."
                      (cl-ssl.record::tls-record-payload record)
                      (tls13-suite-aead
                       (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
-                  (declare (ignore ct))
                   (when plaintext
                     (incf (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state))
-                    plaintext))))))
+                    (values plaintext ct)))))))
         ;; TLS 1.2 and earlier
         (let ((read-state (tls-context-read-state ctx)))
           (if read-state
               (let* ((version (cl-ssl.handshake::handshake-state-version hs-state)))
-                (cl-ssl.crypto:record-decrypt
-                 (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
-                 read-state
-                 (cl-ssl.record::tls-record-content-type record)
-                 (cl-ssl.record::tls-record-payload record)
-                 version))
-              (cl-ssl.record::tls-record-payload record))))))
+                (values (cl-ssl.crypto:record-decrypt
+                         (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+                         read-state
+                         (cl-ssl.record::tls-record-content-type record)
+                         (cl-ssl.record::tls-record-payload record)
+                         version)
+                        (cl-ssl.record::tls-record-content-type record)))
+              (values (cl-ssl.record::tls-record-payload record)
+                      (cl-ssl.record::tls-record-content-type record)))))))
 
 (defun tls-close (ctx)
   "Close TLS connection by sending close_notify alert."
@@ -2833,31 +2868,73 @@ Returns plist with :master-secret, :cipher-suite, :version or NIL."
   (cl-ssl.handshake::handshake-state-cipher-suite
    (tls-context-handshake-state ctx)))
 
-(defun tls-receive-application-data (ctx &optional (max-size 16384))
+(defun %tls-alert-close-notify-p (payload)
+  "True when the decrypted alert PAYLOAD is a close_notify, the peer's clean
+shutdown signal. It is not an error: the peer is simply done."
+  (and payload (>= (length payload) 2) (zerop (aref payload 1))))
+
+(defun %tls-check-alert (payload)
+  "Report the peer alert in PAYLOAD, unless it is a clean close_notify. A
+close_notify means the peer finished normally, so NIL is returned and the
+caller reports end of connection."
+  (unless (%tls-alert-close-notify-p payload)
+    (error "TLS alert: level=~A description=~A"
+           (and payload (plusp (length payload)) (aref payload 0))
+           (and payload (> (length payload) 1) (aref payload 1))))
+  nil)
+
+(defun %tls-application-record-plaintext (ctx record)
+  "The plaintext of the application-data RECORD when it really is application
+data, and NIL when the application must not see it.
+
+TLS 1.3 hides the real content type inside the encryption, so an outer
+application_data record can carry an inner handshake message (NewSessionTicket,
+KeyUpdate) or an alert. Handing those to the application as bytes would be a
+confusion, not a delivery, so they are filtered here; an inner alert is
+reported, a clean close_notify ends the connection. Returns (values plaintext
+alert-p): ALERT-P means the caller should report end of connection."
+  (multiple-value-bind (plain inner-ct) (tls-decrypt ctx record)
+    (unless plain
+      (error "TLS record decryption failed"))
+    (cond ((= inner-ct cl-ssl.record::+content-application-data+)
+           (values plain nil))
+          ((= inner-ct cl-ssl.record::+content-alert+)
+           (%tls-check-alert plain)
+           (values nil t))
+          (t (values nil nil)))))
+
+(defun tls-receive-application-data (ctx &optional max-size)
   "Read one TLS record from the connection, decrypt it, and return
-the plaintext. Returns NIL on clean close or alert."
-  (let* ((hs-state (tls-context-handshake-state ctx))
-         (version (if hs-state
-                      (cl-ssl.handshake::handshake-state-version hs-state)
-                      #x0303))
-         (record (cl-ssl.record::decode-record (tls-context-stream ctx))))
-    (unless record (return-from tls-receive-application-data nil))
-    (let ((ct (cl-ssl.record::tls-record-content-type record)))
-      (cond
-        ;; Application data: decrypt and return
-        ((= ct cl-ssl.record::+content-application-data+)
-         (let ((plain (tls-decrypt ctx record)))
-           (unless plain
-             (error "TLS record decryption failed"))
-           plain))
-        ;; Alert: report and return NIL
-        ((= ct cl-ssl.record::+content-alert+)
-         (let ((payload (cl-ssl.record::tls-record-payload record)))
-           (when (and payload (>= (length payload) 2))
-             (error "TLS alert: level=~A description=~A"
-                    (aref payload 0) (aref payload 1)))))
-        ;; Handshake during data phase (e.g., KeyUpdate, NST): skip and recurse
-        ((= ct cl-ssl.record::+content-handshake+)
-         (tls-receive-application-data ctx max-size))
-        ;; Unknown: skip
-        (t nil)))))
+the plaintext. Returns NIL on clean close or alert. MAX-SIZE bounds the
+plaintext returned; it is kept for callers that pass it, but a TLS record
+cannot exceed +tls-max-record-payload+ anyway, so it never truncates.
+Post-handshake handshake records are skipped, so the application never sees
+a NewSessionTicket or KeyUpdate as if it were data."
+  (declare (ignore max-size))
+  (let ((record nil))
+    ;; One record per iteration, never by recursion: a peer flooding handshake
+    ;; records would otherwise grow the stack a frame per record.
+    (loop
+      (setf record (cl-ssl.record::decode-record (tls-context-stream ctx)))
+      (unless record (return-from tls-receive-application-data nil))
+      (let ((ct (cl-ssl.record::tls-record-content-type record)))
+        (cond
+          ;; Application data: deliver it only if the inner type agrees.
+          ((= ct cl-ssl.record::+content-application-data+)
+           (multiple-value-bind (plain alert-p)
+               (%tls-application-record-plaintext ctx record)
+             (cond (plain (return-from tls-receive-application-data plain))
+                   (alert-p (return-from tls-receive-application-data nil)))))
+          ;; Alert: report and return NIL
+          ((= ct cl-ssl.record::+content-alert+)
+           (%tls-check-alert (cl-ssl.record::tls-record-payload record))
+           (return-from tls-receive-application-data nil))
+          ;; Handshake during data phase (e.g., KeyUpdate, NST): skip and take
+          ;; the next record above. The skip itself is unchanged - KeyUpdate is
+          ;; still not applied (keys desync and the connection fails closed on
+          ;; the next decrypt) and an NST here is still not stored (use
+          ;; tls13-recv-new-session-ticket for that).
+          ((= ct cl-ssl.record::+content-handshake+)
+           nil)
+          ;; Unknown: skip
+          (t (return-from tls-receive-application-data nil)))))))

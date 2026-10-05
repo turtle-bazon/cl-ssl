@@ -4,7 +4,10 @@
 ;;; No sockets: cl-ssl operates on binary streams, and these tests
 ;;; feed it two cross-connected in-memory streams.
 
-(defparameter *cert-dir* #p"/home/turtle/pesekey/cl-ssl-lisp/tests/certs/")
+(defparameter *cert-dir*
+  (merge-pathnames "tests/certs/"
+                   (asdf:system-source-directory :cl-ssl-lisp))
+  "This suite's certificates, wherever the checkout lives.")
 
 (defun cert-file (name)
   (merge-pathnames name *cert-dir*))
@@ -358,8 +361,8 @@ Returns the client body result; signals if either side failed."
            (lambda () (e2e-session-ticket-exchange))))
 
 
-(defun e2e-psk-resumption ()
-  "Full handshake + NST, then a second connection resuming via PSK."
+(defun e2e-resumption-conn1 ()
+  "Full handshake + NST. Returns (values client-ctx server-ctx ticket-hex)."
   (let ((client-ctx (make-client-context :hostname "localhost"))
         (server-ctx (make-server-context))
         (ticket-hex nil))
@@ -391,6 +394,12 @@ Returns the client body result; signals if either side failed."
         (when server-error (error "Conn1 server: ~A" server-error))))
     (unless ticket-hex
       (error "No session ticket received"))
+    (values client-ctx server-ctx ticket-hex)))
+
+(defun e2e-psk-resumption ()
+  "Full handshake + NST, then a second connection resuming via PSK."
+  (multiple-value-bind (client-ctx server-ctx ticket-hex)
+      (e2e-resumption-conn1)
     ;; --- Connection 2: resume with PSK ---
     (multiple-value-bind (cs ss) (make-mem-stream-pair)
       (let ((server-error nil)
@@ -425,9 +434,119 @@ Returns the client body result; signals if either side failed."
             (when server-error (error "Conn2 server: ~A" server-error))
             (equalp plain (utf8 "resumed"))))))))
 
+(defun e2e-resumption-conn2-declined-inner (client-ctx server-ctx)
+  "Second handshake with the pending offer already arranged: it must be
+declined, the handshake still completes full and carries traffic."
+  (multiple-value-bind (cs ss) (make-mem-stream-pair)
+    (let ((server-error nil)
+          (done (bordeaux-threads:make-semaphore)))
+      (bordeaux-threads:make-thread
+       (lambda ()
+         (unwind-protect
+              (handler-case
+                  (progn
+                    (cl-ssl:tls-handshake server-ctx ss :server)
+                    (let* ((r (cl-ssl.record::decode-record ss))
+                           (plain (cl-ssl:tls-decrypt server-ctx r)))
+                      (unless (equalp plain (utf8 "full"))
+                        (error "bad full-handshake ping"))
+                      (cl-ssl:tls-encrypt server-ctx plain)))
+                (error (e) (setf server-error e)
+                       (format t "[S2-ERR] ~A~%" e)))
+           (ignore-errors (close ss))
+           (bordeaux-threads:signal-semaphore done))))
+      (cl-ssl:tls-handshake client-ctx cs :client)
+      (unless (cl-ssl:tls13-resumption-offered-p client-ctx)
+        (error "Client did not offer PSK"))
+      (when (cl-ssl:tls13-resumption-accepted-p client-ctx)
+        (error "Server resumed on a ticket it must have declined"))
+      (cl-ssl:tls-encrypt client-ctx (utf8 "full"))
+      (let ((plain (cl-ssl:tls-decrypt client-ctx
+                                       (cl-ssl.record::decode-record cs))))
+        (bordeaux-threads:wait-on-semaphore done)
+        (when server-error (error "Conn2 server: ~A" server-error))
+        (equalp plain (utf8 "full"))))))
+
+(defun e2e-resumption-conn2-declined (client-ctx server-ctx ticket-hex)
+  "Second handshake offering TICKET-HEX that the server must decline: the
+handshake still completes full and carries traffic, but nothing resumes.
+Returns T when the decline was clean."
+  (cl-ssl:tls13-set-resumption-ticket client-ctx ticket-hex)
+  (e2e-resumption-conn2-declined-inner client-ctx server-ctx))
+
+(defun e2e-psk-resumption-expired ()
+  "An expired ticket is declined, not resumed: the entry's lifetime has
+passed since its issue stamp."
+  (multiple-value-bind (client-ctx server-ctx ticket-hex)
+      (e2e-resumption-conn1)
+    (let ((entry (gethash ticket-hex
+                          (cl-ssl:tls-context-session-cache server-ctx))))
+      (unless entry (error "No server cache entry for the ticket"))
+      ;; Age the ticket past its lifetime, deterministically: no sleeping.
+      (setf (getf entry :issue-time) (- (get-universal-time) 100000)))
+    (e2e-resumption-conn2-declined client-ctx server-ctx ticket-hex)))
+
+(defun e2e-psk-resumption-over-age ()
+  "A ticket whose reported age exceeds its lifetime is declined, even with
+a valid binder: the pending offer is arranged with an impossible age while
+both caches stay fresh, isolating the server's age gate."
+  (multiple-value-bind (client-ctx server-ctx ticket-hex)
+      (e2e-resumption-conn1)
+    (let ((entry (gethash ticket-hex
+                          (cl-ssl:tls-context-session-cache client-ctx))))
+      (unless entry (error "No client cache entry for the ticket"))
+      (setf (cl-ssl::tls-context-pending-psk client-ctx)
+            (list :psk (getf entry :psk)
+                  :ticket-hex ticket-hex
+                  :age-add (getf entry :age-add)
+                  ;; Held far longer than any lifetime: the deobfuscated
+                  ;; age exceeds it by orders of magnitude.
+                  :issue-time (- (get-universal-time) 100000)
+                  :cipher-suite (getf entry :cipher-suite))))
+    (e2e-resumption-conn2-declined-inner client-ctx server-ctx)))
+
+(defun e2e-data-phase-handshake-skipped ()
+  "A handshake record arriving in the data phase is skipped without disturbing
+the connection: the server sends a NewSessionTicket and then real application
+data, so the client must consume the NST and deliver only the bytes behind it,
+reading record by record rather than recursing."
+  (let ((client-ctx (make-client-context :hostname "localhost"))
+        (server-ctx (make-server-context)))
+    (multiple-value-bind (cs ss) (make-mem-stream-pair)
+      (let ((server-error nil)
+            (done (bordeaux-threads:make-semaphore)))
+        (bordeaux-threads:make-thread
+         (lambda ()
+           (unwind-protect
+                (handler-case
+                    (progn
+                      (cl-ssl:tls-handshake server-ctx ss :server)
+                      ;; A post-handshake NST first, then application data:
+                      ;; the client must skip the ticket, not deliver it.
+                      (cl-ssl:tls13-send-new-session-ticket server-ctx)
+                      (cl-ssl:tls-encrypt server-ctx (utf8 "after-nst"))
+                      (sleep 0.5))
+                  (error (e) (setf server-error e)
+                         (format t "[S-ERR] ~A~%" e)))
+             (ignore-errors (close ss))
+             (bordeaux-threads:signal-semaphore done))))
+        (cl-ssl:tls-handshake client-ctx cs :client)
+        ;; The first record met is the encrypted NST; the data-phase read
+        ;; must skip it and return the application bytes behind it.
+        (let ((plain (cl-ssl:tls-receive-application-data-step client-ctx)))
+          (bordeaux-threads:wait-on-semaphore done)
+          (when server-error (error "Server: ~A" server-error))
+          (equalp plain (utf8 "after-nst")))))))
+
 (defun run-resumption-tests (check)
   (funcall check "TLS 1.3 PSK session resumption across connections"
-           (lambda () (e2e-psk-resumption))))
+           (lambda () (e2e-psk-resumption)))
+  (funcall check "TLS 1.3 expired ticket is declined, handshake goes full"
+           (lambda () (e2e-psk-resumption-expired)))
+  (funcall check "TLS 1.3 over-age ticket is declined, handshake goes full"
+           (lambda () (e2e-psk-resumption-over-age)))
+  (funcall check "TLS 1.3 handshake record in data phase is skipped"
+           (lambda () (e2e-data-phase-handshake-skipped))))
 
 
 (defun e2e-tls13-chacha20 ()
