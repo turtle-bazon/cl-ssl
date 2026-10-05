@@ -538,6 +538,58 @@ reading record by record rather than recursing."
           (when server-error (error "Server: ~A" server-error))
           (equalp plain (utf8 "after-nst")))))))
 
+(defun e2e-key-update ()
+  "A KeyUpdate moves both directions' keys and traffic keeps flowing.
+
+The server sends a KeyUpdate first, so the client meets it before any
+application data; the client must apply it and still read what comes behind,
+which only works if the read keys really advanced. Then the client asks for
+one, and data must still flow back the other way."
+  (let ((client-ctx (make-client-context :hostname "localhost"))
+        (server-ctx (make-server-context)))
+    (multiple-value-bind (cs ss) (make-mem-stream-pair)
+      (let ((server-error nil)
+            (done (bordeaux-threads:make-semaphore)))
+        (bordeaux-threads:make-thread
+         (lambda ()
+           (unwind-protect
+                (handler-case
+                    (progn
+                      (cl-ssl:tls-handshake server-ctx ss :server)
+                      (cl-ssl:tls13-send-key-update server-ctx)
+                      (cl-ssl:tls-encrypt server-ctx (utf8 "after-update"))
+                      (sleep 0.3)
+                      (let ((plain (cl-ssl:tls-receive-application-data-step
+                                    client-ctx)))
+                        (unless (equalp plain (utf8 "after-update"))
+                          (error "Server read ~S, wanted after-update" plain)))
+                      (cl-ssl:tls13-send-key-update client-ctx :request-update t)
+                      (cl-ssl:tls-encrypt client-ctx (utf8 "after-request"))
+                      (sleep 0.3)
+                      (let ((plain (cl-ssl:tls-receive-application-data-step
+                                    server-ctx)))
+                        (unless (equalp plain (utf8 "after-request"))
+                          (error "Server read ~S, wanted after-request" plain)))
+                      ;; Reading that request must have made the server answer
+                      ;; with its own KeyUpdate, so the next record the client
+                      ;; meets is the answer and the one behind it is data
+                      ;; encrypted under the answer's keys.
+                      (sleep 0.2)
+                      (cl-ssl:tls-encrypt server-ctx (utf8 "reply-behind"))
+                      (sleep 0.3)
+                      (let ((plain (cl-ssl:tls-receive-application-data-step
+                                    client-ctx)))
+                        (unless (equalp plain (utf8 "reply-behind"))
+                          (error "Client read ~S, wanted reply-behind" plain))))
+                  (error (e) (setf server-error e)
+                         (format t "[S-ERR] ~A~%" e)))
+             (ignore-errors (close ss))
+             (bordeaux-threads:signal-semaphore done))))
+        (cl-ssl:tls-handshake client-ctx cs :client)
+        (bordeaux-threads:wait-on-semaphore done)
+        (when server-error (error server-error))
+        t))))
+
 (defun run-resumption-tests (check)
   (funcall check "TLS 1.3 PSK session resumption across connections"
            (lambda () (e2e-psk-resumption)))
@@ -546,7 +598,9 @@ reading record by record rather than recursing."
   (funcall check "TLS 1.3 over-age ticket is declined, handshake goes full"
            (lambda () (e2e-psk-resumption-over-age)))
   (funcall check "TLS 1.3 handshake record in data phase is skipped"
-           (lambda () (e2e-data-phase-handshake-skipped))))
+           (lambda () (e2e-data-phase-handshake-skipped)))
+  (funcall check "TLS 1.3 KeyUpdate rotates keys and traffic keeps flowing"
+           (lambda () (e2e-key-update))))
 
 
 (defun e2e-tls13-chacha20 ()

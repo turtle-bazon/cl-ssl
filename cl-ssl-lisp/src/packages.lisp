@@ -118,7 +118,6 @@
            #:tls13-resumption-offered-p
            #:tls13-resumption-accepted-p
            #:tls13-send-key-update
-           #:tls13-recv-key-update
            #:tls12-store-session
            #:tls12-lookup-session
            #:tls-context-session-cache

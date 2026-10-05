@@ -2756,79 +2756,145 @@ read keys yet (pre-keys passthrough, with the outer type)."
   "Get negotiated ALPN protocol."
   (tls-context-negotiated-alpn ctx))
 
+(defun %tls13-app-key-iv (hs-state secret)
+  "The KEY and IV that SECRET implies for this connection's cipher suite."
+  (let* ((hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
+         (suite (cl-ssl.handshake::handshake-state-cipher-suite hs-state))
+         (key-len (tls13-suite-key-length suite hash-type)))
+    (values (cl-ssl.crypto:tls13-derive-traffic-key secret hash-type key-len)
+            (cl-ssl.crypto:tls13-derive-traffic-iv secret hash-type))))
+
+(defun %tls13-next-app-secret (secret hash-type)
+  "The next application traffic secret after SECRET.
+
+RFC 8446 7.2: application_traffic_secret_N+1 =
+HKDF-Expand-Label(secret_N, \"tls13 upd\", \"\", Hash.length). The context
+is empty, not the running transcript, and tls13-expand-secret prefixes the
+label with \"tls13 \" itself, so the label here is just \"upd\"."
+  (cl-ssl.crypto:tls13-derive-traffic-secret secret "upd" "" hash-type))
+
+(defun %tls13-rotate-own-keys (ctx)
+  "Advance our own application traffic keys one step, for a KeyUpdate we send.
+Stores the new secret so a second KeyUpdate advances again instead of
+repeating keys, and resets the write sequence number."
+  (let* ((hs-state (tls-context-handshake-state ctx))
+         (is-server (cl-ssl.handshake::handshake-state-tls13-is-server hs-state))
+         (hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
+         (old (if is-server
+                  (cl-ssl.handshake::handshake-state-tls13-s-ap-traffic-secret
+                   hs-state)
+                  (cl-ssl.handshake::handshake-state-tls13-c-ap-traffic-secret
+                   hs-state))))
+    (unless old
+      (error "TLS 1.3 KeyUpdate before application keys were derived"))
+    (let ((new (%tls13-next-app-secret old hash-type)))
+      (multiple-value-bind (key iv) (%tls13-app-key-iv hs-state new)
+        (if is-server
+            (setf (cl-ssl.handshake::handshake-state-tls13-s-ap-traffic-secret
+                   hs-state) new
+                  (cl-ssl.handshake::handshake-state-tls13-server-app-key
+                   hs-state) key
+                  (cl-ssl.handshake::handshake-state-tls13-server-app-iv
+                   hs-state) iv)
+            (setf (cl-ssl.handshake::handshake-state-tls13-c-ap-traffic-secret
+                   hs-state) new
+                  (cl-ssl.handshake::handshake-state-tls13-client-app-key
+                   hs-state) key
+                  (cl-ssl.handshake::handshake-state-tls13-client-app-iv
+                   hs-state) iv))
+        (setf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state) 0)
+        new))))
+
+(defun %tls13-rotate-peer-keys (ctx)
+  "Advance the keys we read with, for a KeyUpdate the peer sent. The secret
+rotated is the peer's write secret, which is the one our role does not own,
+and the read sequence number restarts under it."
+  (let* ((hs-state (tls-context-handshake-state ctx))
+         (is-server (cl-ssl.handshake::handshake-state-tls13-is-server hs-state))
+         (hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
+         (old (if is-server
+                  (cl-ssl.handshake::handshake-state-tls13-c-ap-traffic-secret
+                   hs-state)
+                  (cl-ssl.handshake::handshake-state-tls13-s-ap-traffic-secret
+                   hs-state))))
+    (unless old
+      (error "TLS 1.3 KeyUpdate before application keys were derived"))
+    (let ((new (%tls13-next-app-secret old hash-type)))
+      (multiple-value-bind (key iv) (%tls13-app-key-iv hs-state new)
+        (if is-server
+            (setf (cl-ssl.handshake::handshake-state-tls13-c-ap-traffic-secret
+                   hs-state) new
+                  (cl-ssl.handshake::handshake-state-tls13-client-app-key
+                   hs-state) key
+                  (cl-ssl.handshake::handshake-state-tls13-client-app-iv
+                   hs-state) iv)
+            (setf (cl-ssl.handshake::handshake-state-tls13-s-ap-traffic-secret
+                   hs-state) new
+                  (cl-ssl.handshake::handshake-state-tls13-server-app-key
+                   hs-state) key
+                  (cl-ssl.handshake::handshake-state-tls13-server-app-iv
+                   hs-state) iv))
+        (setf (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state) 0)
+        new))))
+
 (defun tls13-send-key-update (ctx &key request-update)
-  "Send a KeyUpdate message and switch write keys (RFC 8446 Section 4.6.3)."
-  (let ((hs-state (tls-context-handshake-state ctx))
-        (hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
-        (key-len (if (= (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
-                         #x1303)
-                     32
-                     (ecase hash-type (:sha256 16) (:sha384 32))))
-        (is-server (cl-ssl.handshake::handshake-state-tls13-is-server hs-state)))
-    ;; Send under CURRENT keys
+  "Send a KeyUpdate and switch our write keys (RFC 8446 Section 4.6.3).
+
+The record goes out under the keys in force now and everything after it goes
+out under the next ones, which is the order the peer reads them in. With
+REQUEST-UPDATE the peer is asked to update too, and then it owes us one
+answering KeyUpdate - which it sends only if it has not already sent one."
+  (let ((hs-state (tls-context-handshake-state ctx)))
+    (unless (and hs-state
+                 (= (cl-ssl.handshake::handshake-state-version hs-state) #x0304))
+      (error "KeyUpdate needs a finished TLS 1.3 handshake"))
     (tls13-send-record
      (tls-context-stream ctx) hs-state cl-ssl.record::+content-handshake+
-     (cl-ssl.handshake::encode-key-update
-      (if request-update 1 0))
+     (cl-ssl.handshake::encode-key-update (if request-update 1 0))
      :application)
-    ;; Rotate WRITE keys: new_secret = HKDF-Expand(old_secret, "tls13 upd"||00, len)
-    (let* ((old-secret (if is-server
-                           (cl-ssl.handshake::handshake-state-tls13-s-ap-traffic-secret hs-state)
-                           (cl-ssl.handshake::handshake-state-tls13-c-ap-traffic-secret hs-state)))
-           (label (flexi-streams:string-to-octets "tls13 upd" :external-format :ascii))
-           (info (concatenate '(vector (unsigned-byte 8))
-                              (vector 0 0) ;; length placeholder filled by expand-label
-                              label
-                              #(0)))
-           (new-key-iv (cl-ssl.crypto:hkdf-expand
-                        old-secret info (+ key-len 12))))
-      (let ((new-key (subseq new-key-iv 0 key-len))
-            (new-iv (subseq new-key-iv key-len (+ key-len 12))))
-        (if is-server
-            (setf (cl-ssl.handshake::handshake-state-tls13-server-app-key hs-state) new-key
-                  (cl-ssl.handshake::handshake-state-tls13-server-app-iv hs-state) new-iv)
-            (setf (cl-ssl.handshake::handshake-state-tls13-client-app-key hs-state) new-key
-                  (cl-ssl.handshake::handshake-state-tls13-client-app-iv hs-state) new-iv))
-        (setf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state) 0)))))
+    (%tls13-rotate-own-keys ctx)
+    ctx))
 
-(defun tls13-recv-key-update (ctx)
-  "Read a KeyUpdate from the peer, rotate read keys.
-Returns :requested if we should also send our own KeyUpdate, or :not-sent."
-  (let* ((hs-state (tls-context-handshake-state ctx))
-         (hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
-         (key-len (if (= (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
-                          #x1303)
-                      16 32))
-         (is-server (cl-ssl.handshake::handshake-state-tls13-is-server hs-state)))
-    (multiple-value-bind (rkey riv) (tls13-app-read-keys hs-state)
-      (multiple-value-bind (ct plaintext)
-          (cl-ssl.crypto:tls13-record-decrypt
-           rkey riv
-           (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state)
-           (cl-ssl.record::tls-record-payload
-            (or (cl-ssl.record::decode-record (tls-context-stream ctx))
-                (error "No record for KeyUpdate")))
-           hash-type)
-        (when (and (= ct cl-ssl.record::+content-handshake+)
-                   (= (aref plaintext 0) cl-ssl.handshake::+handshake-key-update+))
-          ;; application_traffic_secret_N+1 = HKDF-Expand(secret_N, label, "")
-          (let* ((old-secret (if is-server
-                                 (cl-ssl.handshake::handshake-state-tls13-c-ap-traffic-secret
-                                  hs-state)
-                                 (cl-ssl.handshake::handshake-state-tls13-s-ap-traffic-secret
-                                  hs-state)))
-                 (label (flexi-streams:string-to-octets "tls13 upd"
-                                                        :external-format :ascii))
-                 (new-key-iv (cl-ssl.crypto:hkdf-expand
-                              old-secret
-                              (concatenate '(vector (unsigned-byte 8))
-                                           (vector 0 0) label #(0))
-                              (+ key-len 12))))
-            (tls13-set-app-read-key-and-iv hs-state is-server
-                                           (subseq new-key-iv 0 key-len)
-                                           (subseq new-key-iv key-len (+ key-len 12)))
-            (setf (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state) 0)
-            (cl-ssl.handshake::decode-key-update (subseq plaintext 4))))))))
+(defun %tls13-answer-key-update-request-p (hs-state)
+  "T when a peer's KeyUpdate asked for one and we have not answered yet.
+RFC 8446 4.6.3: answer the first request, and only that one - answering every
+request would have the two sides trade them forever."
+  (not (cl-ssl.handshake::handshake-state-tls13-key-update-replied hs-state)))
+
+(defun %tls13-apply-key-update (ctx body)
+  "Rotate the keys we read with, for a KeyUpdate whose one-byte body is BODY,
+answering the peer when it asked for an update and we have not answered yet.
+Returns nothing."
+  (%tls13-rotate-peer-keys ctx)
+  (when (and (%tls13-answer-key-update-request-p
+              (tls-context-handshake-state ctx))
+             (= (and (plusp (length body)) (elt body 0))
+                cl-ssl.handshake::+key-update-requested+))
+    (setf (cl-ssl.handshake::handshake-state-tls13-key-update-replied
+           (tls-context-handshake-state ctx))
+          t)
+    (tls13-send-key-update ctx)))
+
+(defun %tls13-post-handshake (ctx plaintext)
+  "Act on the post-handshake handshake messages in PLAINTEXT.
+
+A KeyUpdate moves the read keys, so the records behind it decrypt again; that
+is the only message acted on here. A NewSessionTicket is left for the
+application to collect with tls13-recv-new-session-ticket: taking a ticket
+nobody asked for is not this layer's call."
+  (let ((pos 0)
+        (total (length plaintext)))
+    (loop while (< (+ pos 4) total)
+          for type = (elt plaintext pos)
+          for body-start = (+ pos 4)
+          for size = (logior (ash (elt plaintext (1+ pos)) 16)
+                             (ash (elt plaintext (+ pos 2)) 8)
+                             (elt plaintext (+ pos 3)))
+          do (when (and (= type cl-ssl.handshake::+handshake-key-update+)
+                        (<= size (- total body-start)))
+               (%tls13-apply-key-update ctx (subseq plaintext body-start
+                                                        (+ body-start size))))
+          do (incf pos (+ 4 size)))))
 
 (defun tls12-store-session (ctx)
   "After a successful TLS 1.2 handshake, store the session parameters
@@ -2884,15 +2950,15 @@ caller reports end of connection."
   nil)
 
 (defun %tls-application-record-plaintext (ctx record)
-  "The plaintext of the application-data RECORD when it really is application
-data, and NIL when the application must not see it.
+  "What the application makes of the application-data RECORD.
 
 TLS 1.3 hides the real content type inside the encryption, so an outer
 application_data record can carry an inner handshake message (NewSessionTicket,
 KeyUpdate) or an alert. Handing those to the application as bytes would be a
-confusion, not a delivery, so they are filtered here; an inner alert is
-reported, a clean close_notify ends the connection. Returns (values plaintext
-alert-p): ALERT-P means the caller should report end of connection."
+confusion, not a delivery, so they are handled here instead: a KeyUpdate is
+applied, an alert is reported, and a clean close_notify ends the connection.
+
+Returns (values plaintext alert-p) for the caller to act on."
   (multiple-value-bind (plain inner-ct) (tls-decrypt ctx record)
     (unless plain
       (error "TLS record decryption failed"))
@@ -2901,6 +2967,9 @@ alert-p): ALERT-P means the caller should report end of connection."
           ((= inner-ct cl-ssl.record::+content-alert+)
            (%tls-check-alert plain)
            (values nil t))
+          ((= inner-ct cl-ssl.record::+content-handshake+)
+           (%tls13-post-handshake ctx plain)
+           (values nil nil))
           (t (values nil nil)))))
 
 (defun tls-receive-application-data (ctx &optional max-size)

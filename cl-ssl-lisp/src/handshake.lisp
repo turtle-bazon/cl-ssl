@@ -113,6 +113,7 @@
   tls13-handshake-read-seq     ; handshake read sequence number
   tls13-app-write-seq           ; application write sequence number
   tls13-app-read-seq            ; application read sequence number
+  tls13-key-update-replied      ; we already answered a peer's update request
   tls13-client-app-key          ; client application traffic key
   tls13-server-app-key          ; server application traffic key
   tls13-client-app-iv           ; client application traffic IV
@@ -178,6 +179,7 @@
    :tls13-handshake-read-seq 0
    :tls13-app-write-seq 0
    :tls13-app-read-seq 0
+   :tls13-key-update-replied nil
    :tls13-hash-type :sha256))
 
 (defun append-handshake-message (state msg-bytes)
