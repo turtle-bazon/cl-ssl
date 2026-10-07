@@ -1068,29 +1068,14 @@ the previous two-pass version with flexi-streams:string-to-octets."
     payload))
 
 (defun decode-alpn (payload)
-  "Decode ALPN extension. Returns list of protocol strings."
-  (let ((pos 0))
-    ;; Skip extension type (2 bytes)
-    (incf pos 2)
-    ;; Skip extension length (2 bytes)
-    (incf pos 2)
-    ;; Protocol list length
-    (let ((list-len (logior (ash (aref payload pos) 8)
-                           (aref payload (+ pos 1)))))
-      (incf pos 2)
-      (let ((end (+ pos list-len))
-            (protocols nil))
-        (loop while (< pos end)
-              do (let ((proto-len (aref payload pos)))
-                   (incf pos)
-                   (let ((proto (flexi-streams:octets-to-string
-                                 (subseq payload pos (+ pos proto-len))
-                                 :external-format :utf-8)))
-                     (push proto protocols))
-                   (incf pos proto-len)))
-        (nreverse protocols)))))
+  "Decode ALPN extension. Returns list of protocol strings.
 
-;;; Message decoding
+Delegates to DECODE-ALPN-EXTENSION, which bounds-checks every length: this
+used to walk the lengths raw, so a truncated extension failed with an array
+error instead of decoding what is there."
+  (if (< (length payload) 4)
+      nil
+      (decode-alpn-extension payload 4 (- (length payload) 4))))
 
 (defun decode-handshake (bytes &optional (offset 0))
   "Decode handshake message. Returns (values msg-type payload)."
