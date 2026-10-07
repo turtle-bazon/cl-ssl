@@ -1,7 +1,7 @@
 ;;;; test-streams.lisp -- Tests for Gray streams integration
 ;;;;
 ;;;; Copyright 2026 cl-ssl-ffi contributors
-;;;; License: Apache License 2.0
+;;;; License: GPL-3.0 (see LICENSE)
 
 (in-package :cl-ssl-ffi/test)
 (in-suite :cl-ssl-ffi)
