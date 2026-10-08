@@ -1432,8 +1432,13 @@ or NIL when there are none.
 ALPN-PROTOCOL is the selected protocol, if any.
 TLS13-KEY-SHARE is (group . key-exchange) for TLS 1.3.
 PSK-ACCEPTED adds the pre_shared_key extension selecting identity 0."
+  ;; No ALPN here for TLS 1.3: RFC 8446 4.2 carries the selection in
+  ;; EncryptedExtensions, and repeating it in the ServerHello makes strict
+  ;; peers reject the ServerHello (OpenSSL: bad extension). TLS 1.2 and below
+  ;; keep it here, where it belongs for them.
   (let ((exts (append (server-hello-common-extensions
-                       alpn-protocol psk-accepted (and tls13-key-share t))
+                       (unless tls13-key-share alpn-protocol)
+                       psk-accepted (and tls13-key-share t))
                       (when tls13-key-share
                         (server-hello-tls13-extensions tls13-key-share)))))
     (when exts (%ub8-vector exts))))
