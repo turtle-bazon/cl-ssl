@@ -137,6 +137,23 @@ Each entry is (stream read-fn write-fn).")
     (bio-meth-set-destroy *custom-bio-method* (callback bio-destroy-callback)))
   *custom-bio-method*)
 
+#+sbcl
+(progn
+  (defun reset-bio-foreign-state-for-save ()
+    "Forget the custom BIO method and its stream table before a core is
+written.
+
+The method lives in C malloc, which does not survive save/restore: after a
+restart the cached pointer dangles, but the UNLESS guard above sees non-NIL
+and hands OpenSSL garbage - every BIO made from it is stillborn. NILing it
+here makes the next use recreate it fresh. The stream table goes with it:
+its keys are BIO addresses from the dying process, and malloc reuse after
+restart could map a live BIO onto a stale entry."
+    (setf *custom-bio-method* nil)
+    (clrhash *bio-streams*)
+    (values))
+  (pushnew 'reset-bio-foreign-state-for-save sb-ext:*save-hooks*))
+
 (defun bio-new (&optional stream read-fn write-fn ctrl-fn)
   "Create a new BIO that delegates to Lisp functions.
 When STREAM is provided, stores the stream mapping for callbacks."
