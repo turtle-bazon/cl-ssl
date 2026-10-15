@@ -189,18 +189,15 @@ OpenSSL returns 1 on success, 0 on failure."
 
 (defun context-set-alpn-protocols (ctx protocols)
   "Set ALPN protocols for CTX.
-PROTOCOLS is a list of strings, e.g., (\"h2\" \"http/1.1\").
-Uses SSL_CTX_ctrl with SSL_CTRL_SET_ALPN_PROTOS (163) directly
-because SSL_CTX_set_alpn_protos() has an inverted return convention."
+PROTOCOLS is a list of strings, e.g., (\"h2\" \"http/1.1\")."
   (let* ((proto-data (encode-alpn-protocols protocols))
          (proto-len (length proto-data)))
     (with-foreign-pointer (buf proto-len)
       (loop for i below proto-len
             do (setf (mem-ref buf :unsigned-char i) (aref proto-data i)))
-      (let ((result (ssl-ctx-ctrl (ssl-context-pointer ctx)
-                                  163 ; SSL_CTRL_SET_ALPN_PROTOS
-                                  proto-len
-                                  buf)))
+      (let ((result (ssl-ctx-set-alpn-protos (ssl-context-pointer ctx)
+                                             buf
+                                             proto-len)))
         (unless (zerop result)
           (error 'ssl-context-error
                  :error-message "Failed to set ALPN protocols"))))))
@@ -211,7 +208,9 @@ because SSL_CTX_set_alpn_protos() has an inverted return convention."
 
 (defun encode-alpn-protocols (protocols)
   "Encode a list of ALPN protocol strings into the wire format.
-Each protocol is prefixed with its length byte, terminated by a zero byte."
+Each protocol is prefixed with its length byte. This is not a C string: there
+is no zero terminator, and a trailing zero is a zero-length protocol to
+OpenSSL."
   (let ((encoded (make-array 0 :element-type '(unsigned-byte 8) :adjustable t
                                     :fill-pointer 0)))
     (dolist (proto protocols)
@@ -219,5 +218,4 @@ Each protocol is prefixed with its length byte, terminated by a zero byte."
         (vector-push-extend len encoded)
         (loop for ch across proto
               do (vector-push-extend (char-code ch) encoded))))
-    (vector-push-extend 0 encoded)
     encoded))

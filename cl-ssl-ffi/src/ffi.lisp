@@ -148,8 +148,9 @@ Return type goes LAST (CFFI convention: arg-type arg-val ... return-type)."
 (defconstant +bio-flags-write+   #x02)
 (defconstant +bio-flags-iospecial+ #x04)
 (defconstant +bio-noclose+       #x08)
-(defconstant +bio-should-read+   #x02)
-(defconstant +bio-should-write+  #x04)
+(defconstant +bio-should-read+   #x01)
+(defconstant +bio-should-write+  #x02)
+(defconstant +bio-should-retry+  #x08)
 
 ;;; ---------------------------------------------------------------------------
 ;;; Version-dependent state
@@ -247,6 +248,26 @@ Return type goes LAST (CFFI convention: arg-type arg-val ... return-type)."
   (biom :pointer)
   (cb :pointer))
 
+(defcfun-late-bound ("BIO_set_flags" %call-bio-set-flags)
+    :void
+  (b :pointer)
+  (flags :int))
+
+(defcfun-late-bound ("BIO_set_init" %call-bio-set-init)
+    :void
+  (b :pointer)
+  (v :int))
+
+(defcfun-late-bound ("BIO_meth_set_write_ex" %call-bio-meth-set-write-ex)
+    :int
+  (biom :pointer)
+  (cb :pointer))
+
+(defcfun-late-bound ("BIO_meth_set_read_ex" %call-bio-meth-set-read-ex)
+    :int
+  (biom :pointer)
+  (cb :pointer))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Version-aware wrappers
 ;;; ---------------------------------------------------------------------------
@@ -311,6 +332,17 @@ Return type goes LAST (CFFI convention: arg-type arg-val ... return-type)."
   (unless (>= *openssl-version-num* #x10100000)
     (error 'ssl-error :error-message "BIO_meth_set_write requires OpenSSL 1.1.0+"))
   (%call-bio-meth-set-write biom-ptr cb-ptr))
+
+(defun bio-meth-set-write-ex (biom-ptr cb-ptr)
+  "Set the OpenSSL 3 write-ex callback on BIO_METHOD. This is the one
+BIO_write actually walks on OpenSSL 3; setting only the historic callback
+silently leaves a method with no write."
+  (%call-bio-meth-set-write-ex biom-ptr cb-ptr))
+
+(defun bio-meth-set-read-ex (biom-ptr cb-ptr)
+  "Set the OpenSSL 3 read-ex callback on BIO_METHOD, for the same reason as
+BIO_meth_set-write-ex."
+  (%call-bio-meth-set-read-ex biom-ptr cb-ptr))
 
 (defun bio-meth-set-read (biom-ptr cb-ptr)
   "Set read callback on BIO_METHOD (1.1.0+)."
@@ -440,7 +472,12 @@ Return type goes LAST (CFFI convention: arg-type arg-val ... return-type)."
 (defcfun ("SSL_get_version" ssl-get-version-raw) :string
   (ssl ssl-pointer))
 
-(defcfun ("SSL_get_cipher_name" ssl-get-cipher-name) :string
+(defcfun-late-bound ("SSL_CIPHER_get_name" %call-ssl-cipher-get-name)
+    :string
+  (cipher :pointer))
+
+(defcfun-late-bound ("SSL_get_current_cipher" %call-ssl-get-cipher)
+    :pointer
   (ssl ssl-pointer))
 
 (defcfun ("SSL_get_verify_result" ssl-get-verify-result-raw) :long
@@ -455,6 +492,11 @@ Return type goes LAST (CFFI convention: arg-type arg-val ... return-type)."
   (ssl ssl-pointer)
   (out :pointer)
   (outlen :pointer))
+
+(defcfun-late-bound ("SSL_CTX_set_alpn_select_cb" %call-ssl-ctx-set-alpn-select-cb)
+    :void
+  (ctx :pointer)
+  (cb :pointer))
 
 ;;; ---------------------------------------------------------------------------
 ;;; BIO functions

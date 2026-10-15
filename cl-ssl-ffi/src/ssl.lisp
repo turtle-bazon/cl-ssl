@@ -217,8 +217,16 @@ BUFFER must be a foreign pointer. Returns the number of bytes written."
   (ssl-get-version-raw (ssl-connection-pointer conn)))
 
 (defun ssl-get-cipher (conn)
-  "Get the cipher name used by the connection."
-  (ssl-get-cipher-name (ssl-connection-pointer conn)))
+  "Get the cipher name used by the connection. OpenSSL 3 makes the old
+SSL_get_cipher_name function an internal macro, so this walks the public
+SSL_get_current_cipher / SSL_CIPHER_get_name pair instead."
+  (let ((ssl (ssl-connection-pointer conn)))
+    (if (cffi:null-pointer-p ssl)
+        nil
+        (let ((cipher (%call-ssl-get-cipher ssl)))
+          (if (cffi:null-pointer-p cipher)
+              nil
+              (%call-ssl-cipher-get-name cipher))))))
 
 (defun ssl-get-peer-certificate (conn)
   "Get the peer's certificate. Returns a pointer to X509."
@@ -234,18 +242,15 @@ Returns 0 (X509_V_OK) if verification succeeded."
 ;;; ---------------------------------------------------------------------------
 
 (defun ssl-set-alpn-protocols (conn protocols)
-  "Set ALPN protocols for a connection.
-Uses SSL_ctrl with SSL_CTRL_SET_ALPN_PROTOS (163) directly
-because SSL_set_alpn_protos() has an inverted return convention."
+  "Set ALPN protocols for a connection."
   (let* ((proto-data (encode-alpn-protocols protocols))
          (proto-len (length proto-data)))
     (with-foreign-pointer (buf proto-len)
       (loop for i below proto-len
             do (setf (mem-ref buf :unsigned-char i) (aref proto-data i)))
-      (let ((result (ssl-ctrl (ssl-connection-pointer conn)
-                              163 ; SSL_CTRL_SET_ALPN_PROTOS
-                              proto-len
-                              buf)))
+      (let ((result (ssl-set-alpn-protos-raw (ssl-connection-pointer conn)
+                                             buf
+                                             proto-len)))
         (unless (zerop result)
           (error 'ssl-connection-error
                  :error-message "Failed to set ALPN protocols"))))))
@@ -258,7 +263,85 @@ because SSL_set_alpn_protos() has an inverted return convention."
       (let ((len (mem-ref outlen-ptr :unsigned-int)))
         (when (plusp len)
           (let ((out (mem-ref out-ptr :pointer)))
-            (foreign-string-to-lisp out :count len)))))))
+(foreign-string-to-lisp out :count len)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Server-side ALPN selection
+;;; ---------------------------------------------------------------------------
+
+(defvar *server-alpn-protocols* (make-hash-table :test 'eql)
+  "The server's ALPN offer, keyed by the SSL connection pointer. OpenSSL's
+server API is a callback, not a list like the client's, and the callback needs
+this list to choose from.")
+
+(defvar *alpn-select-callback* nil
+  "The pinned C callback for the ALPN select function above.")
+
+(defun ssl-set-server-alpn-protocols (conn protocols)
+  "Remember the server's ALPN protocols for CONN until the handshake is done."
+  (let ((bytes (encode-alpn-protocols protocols)))
+    (when bytes
+      (setf (gethash (pointer-address (ssl-connection-pointer conn))
+                     *server-alpn-protocols*)
+            bytes))
+    bytes))
+
+(defun %ssl-alpn-select-callback-pointer ()
+  (unless *alpn-select-callback*
+    (setf *alpn-select-callback*
+          (callback alpn-select-callback)))
+  *alpn-select-callback*)
+
+(defun %alpn-parse-list (bytes)
+  "The (BYTES . OFFSET) entries of an ALPN wire-format list."
+  (loop for pos = 0 then (1+ (+ pos len))
+        while (< pos (length bytes))
+        for len = (aref bytes pos)
+        for start = (1+ pos)
+        collect (cons (subseq bytes start (min (length bytes)
+                                               (+ start len)))
+                      start)))
+
+(defcallback alpn-select-callback :int
+    ((ssl ssl-pointer)
+     (out :pointer)
+     (outlen :pointer)
+     (in :pointer)
+     (inlen :unsigned-int)
+     (arg :pointer))
+  "Choose one protocol from the client's list, preferring the server's list.
+OpenSSL drives this as server side ALPN; the client-side API has no callback."
+  (declare (ignore arg))
+  (let* ((addr (pointer-address ssl))
+         (server (gethash addr *server-alpn-protocols*))
+         (chosen nil))
+    (when server
+      (let ((client (make-array inlen :element-type '(unsigned-byte 8)))
+            (server-list (%alpn-parse-list server)))
+        (dotimes (i inlen)
+          (setf (aref client i) (mem-ref in :unsigned-char i)))
+        (setf chosen
+              (find-if (lambda (candidate)
+                         (assoc (car candidate) server-list :test #'equalp))
+                       (%alpn-parse-list client)))))
+    (if chosen
+        (progn
+          (setf (mem-ref out :pointer)
+                (cffi:inc-pointer in (cdr chosen)))
+          (setf (mem-ref outlen :unsigned-char)
+                (length (car chosen)))
+          0)
+        ;; NOACK: no ALPN, which is a legal outcome, not a fatal alert.
+        3)))
+
+(defun ssl-set-alpn-select-cb (conn protocols)
+  "Install the server ALPN callback for CONN's context and remember PROTOCOLS."
+  (ssl-set-server-alpn-protocols conn protocols)
+  (%call-ssl-ctx-set-alpn-select-cb
+   (ssl-context-pointer (ssl-connection-context conn))
+   (%ssl-alpn-select-callback-pointer))
+  0)
+
 
 ;;; ---------------------------------------------------------------------------
 ;;; Error string helper

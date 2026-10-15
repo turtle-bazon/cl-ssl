@@ -85,6 +85,7 @@
            #:ssl-get-peer-certificate
            #:ssl-get-verify-result
            #:ssl-set-alpn-protocols
+           #:ssl-set-alpn-select-cb
            #:ssl-get-alpn-selected
            #:ssl-set-fd
            #:with-ssl-connection)
