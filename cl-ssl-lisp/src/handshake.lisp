@@ -95,6 +95,7 @@
   write-state                    ; active write state
   read-state                     ; active read state
   handshake-messages            ; concatenation of handshake messages
+  handshake-fragment            ; handshake message read so far, across records
   negotiated-alpn               ; negotiated ALPN protocol string
   hostname                       ; target hostname for SNI extension
   ;; TLS 1.3 fields

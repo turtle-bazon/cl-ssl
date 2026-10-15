@@ -631,20 +631,56 @@ key, or a full ServerHello selecting a group we never sent a share for."
                         hs-state)
                        :test #'=)))))
 
-(defun read-server-hello-record (stream)
-  "Read records until the next handshake record, and check it is a ServerHello.
+(defun fragment-add (buffer bytes)
+  "BUFFER followed by BYTES as a simple octet vector."
+  (let* ((old-length (length buffer))
+         (total (+ old-length (length bytes)))
+         (out (make-array total :element-type '(unsigned-byte 8))))
+    (replace out buffer)
+    (replace out bytes :start1 old-length)
+    out))
+
+(defun server-hello-fragment-length (fragment)
+  "The full handshake message length a partial fragment is waiting for, or NIL
+before the 4-byte header is complete."
+  (when (>= (length fragment) 4)
+    (+ 4 (logior (ash (aref fragment 1) 16)
+                 (ash (aref fragment 2) 8)
+                 (aref fragment 3)))))
+
+(defun read-server-hello-record (stream hs-state)
+  "Read records until a complete ServerHello handshake message is assembled.
 Returns the full handshake message, header included, since the transcript
-needs it. Compatibility ChangeCipherSpec records, which OpenSSL sends around
-HelloRetryRequest, are skipped."
-  (let* ((record (loop for r = (cl-ssl.record::decode-record stream)
-                       unless r do (error "Failed to read ServerHello")
-                       when (/= (cl-ssl.record::tls-record-content-type r)
-                                cl-ssl.record::+content-change-cipher-spec+)
-                         return r))
-         (payload (cl-ssl.record::tls-record-payload record)))
-    (unless (= (aref payload 0) cl-ssl.handshake::+handshake-server-hello+)
-      (error "Expected ServerHello"))
-    payload))
+needs it. Compatibility ChangeCipherSpec records are skipped.
+
+Handshake messages do not have to arrive one per record: a peer may split one
+after any byte, and public peers do. A record that carries only part of a
+message is kept in the handshake state and joined to what comes next rather
+than mistaken for the whole message."
+  (let ((fragment (or (cl-ssl.handshake::handshake-state-handshake-fragment
+                       hs-state)
+                      #())))
+    (loop
+      (let ((need (server-hello-fragment-length fragment)))
+        (when (and need (>= (length fragment) need))
+          (setf (cl-ssl.handshake::handshake-state-handshake-fragment hs-state)
+                nil)
+          (return-from read-server-hello-record fragment)))
+      (let ((record (cl-ssl.record::decode-record stream)))
+        (unless record
+          (error "Failed to read ServerHello"))
+        (let ((content-type (cl-ssl.record::tls-record-content-type record)))
+          (cond ((= content-type cl-ssl.record::+content-handshake+)
+                 (setf fragment
+                       (fragment-add
+                        fragment
+                        (cl-ssl.record::tls-record-payload record))
+                       (cl-ssl.handshake::handshake-state-handshake-fragment
+                        hs-state)
+                       fragment))
+                ((/= content-type cl-ssl.record::+content-change-cipher-spec+)
+                 (error "Expected ServerHello handshake record, got record ~A"
+                        content-type))))))))
 
 (defun read-server-hello-note-psk (sh-data hs-state)
   "Record whether the server selected our PSK, and drop the PSK if not: an
@@ -670,7 +706,7 @@ HelloRetryRequest, which is the one ServerHello that carries no key."
 
 (defun read-server-hello-for-client (stream hs-state ctx)
   "Read ServerHello, store cipher suite, server random, ALPN, negotiated version."
-  (let ((payload (read-server-hello-record stream)))
+  (let ((payload (read-server-hello-record stream hs-state)))
     (cl-ssl.handshake:append-handshake-message hs-state payload)
     (let* ((sh-payload (subseq payload 4))
            (sh-data (cl-ssl.handshake::decode-server-hello sh-payload)))
