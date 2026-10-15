@@ -19,6 +19,8 @@
   session-cache
   ffi-ctx
   ffi-conn
+  ffi-rbio
+  ffi-wbio
   stream
   negotiated-version
   negotiated-cipher)
@@ -183,6 +185,16 @@
 (defun tls-close (ctx)
   (when (and ctx (tls-context-ffi-conn ctx))
     (ignore-errors (cl-ssl-ffi:ssl-shutdown (tls-context-ffi-conn ctx)))
+    ;; Shutdown writes the close_notify to the memory BIO, and the caller's
+    ;; flush can only send what the buffered stream has. Drain it before the
+    ;; SSL object takes the BIOs with it.
+    (when (and (tls-context-ffi-wbio ctx)
+               (typep (tls-context-stream ctx) 'tls-buffered-stream))
+      (ignore-errors (%drain-step-output ctx (tls-context-stream ctx))))
+    (ignore-errors
+      (remhash (cffi:pointer-address (cl-ssl-ffi:ssl-connection-pointer
+                                      (tls-context-ffi-conn ctx)))
+               cl-ssl-ffi::*server-alpn-protocols*))
     (ignore-errors (cl-ssl-ffi:free-ssl-connection (tls-context-ffi-conn ctx)))
     (setf (tls-context-ffi-conn ctx) nil))
   (when (and ctx (tls-context-stream ctx))
@@ -193,6 +205,18 @@
   (or (tls-context-negotiated-alpn ctx)
       (when (tls-context-ffi-conn ctx)
         (cl-ssl-ffi:ssl-get-alpn-selected (tls-context-ffi-conn ctx)))))
+
+(defun tls-context-handshake-state (ctx)
+  "OpenSSL owns the handshake state, unlike the pure-Lisp backend's cursor, so
+there is no Lisp handshake state to report here."
+  (declare (ignore ctx))
+  nil)
+
+(defun tls-context-read-state (ctx)
+  "OpenSSL owns the record reader, so the unified API reports the same absence
+it reports for the handshake state."
+  (declare (ignore ctx))
+  nil)
 
 (defun tls-negotiated-version (ctx)
   (or (tls-context-negotiated-version ctx) :tls-1.2))
@@ -212,7 +236,14 @@
           (setf (cffi:mem-aref buf :unsigned-char i) (aref data (+ start i))))
         (handler-case (cl-ssl-ffi:ssl-write conn buf len)
           (cl-ssl-ffi:ssl-error (e) (error 'tls-io-error :message (format nil "~A" e)))
-          (error (e) (error 'tls-io-error :message (format nil "~A" e))))))))
+          (error (e) (error 'tls-io-error :message (format nil "~A" e)))))
+      ;; The write goes to a memory BIO in the stepped path; the records are
+      ;; only useful once they leave it, and the caller's flush takes them from
+      ;; the stream. A blocking handshake over a plain stream has no memory BIO
+      ;; here: its custom BIO already wrote to the stream.
+      (when (and (tls-context-ffi-wbio ctx)
+                 (typep (tls-context-stream ctx) 'tls-buffered-stream))
+        (%drain-step-output ctx (tls-context-stream ctx))))))
 
 (defun tls-receive-application-data (ctx &optional (max-size 16384))
   (let ((conn (tls-context-ffi-conn ctx)))
@@ -226,7 +257,10 @@
                  (dotimes (i n) (setf (aref out i) (cffi:mem-aref buf :unsigned-char i)))
                  out))
               (t nil)))
-        (cl-ssl-ffi:ssl-error (e) (error 'tls-io-error :message (format nil "~A" e)))
+        (cl-ssl-ffi:ssl-error (e)
+          (error 'tls-io-error
+                 :message (format nil "~A: ~A" e
+                                  (ignore-errors (cl-ssl-ffi::collect-error-info)))))
         (error (e) nil)))))
 
 (defun tls-encrypt (ctx data &key (start 0) (end (length data)))
@@ -266,3 +300,364 @@
     (setf (slot-value stream (quote closed-p)) t)
     (tls-close (tls-stream-context stream)))
   t)
+
+;;; ---------------------------------------------------------------------------
+;;; OpenSSL incremental backend
+;;;
+;;; The lisp backend has a buffered TLS stream and a stepped handshake, and
+;;; cl-pnet-tls is built on that API. The FFI backend is not behind here:
+;;; the same stepped shape is what OpenSSL wants from a nonblocking loop.
+;;; ---------------------------------------------------------------------------
+
+(define-condition tls-need-more-input (tls-error)
+  ((stream :initarg :stream :initform nil :reader tls-need-more-input-stream))
+  (:report (lambda (c s)
+             (format s "TLS stream needs more input"))))
+
+(define-condition tls-peer-closed (tls-error)
+  ((what :initarg :what :initform nil :reader tls-peer-closed-what))
+  (:report (lambda (c s)
+             (format s "TLS peer closed: ~S" (tls-peer-closed-what c)))))
+
+(defclass tls-buffered-stream (trivial-gray-streams:fundamental-binary-input-stream
+                                trivial-gray-streams:fundamental-binary-output-stream)
+  ((buffer :initarg :buffer :initform #())
+   (position :initform 0 :accessor tls-buffered-stream-position)
+   (output :initform nil :initarg :output :accessor tls-buffered-stream-output)
+   (closed-p :initform nil :accessor tls-buffered-stream-closed-p))
+  (:documentation "Bytes from the peer plus bytes the TLS layer has written."))
+
+(defmethod print-object ((stream tls-buffered-stream) s)
+  (print-unreadable-object (s s :type t)
+    (format s "~A/~A"
+            (tls-buffered-stream-position stream)
+            (slot-value stream (quote buffer)))))
+
+(defmethod close ((stream tls-buffered-stream) &key &allow-other-keys)
+  (setf (tls-buffered-stream-closed-p stream) t)
+  t)
+
+(defmethod trivial-gray-streams:stream-read-byte ((stream tls-buffered-stream))
+  (with-slots (buffer position) stream
+    (if (< position (length buffer))
+        (prog1 (aref buffer position)
+          (incf position))
+        nil)))
+
+(defmethod trivial-gray-streams:stream-read-sequence ((stream tls-buffered-stream)
+                                                       sequence
+                                                       start
+                                                       end
+                                                       &key)
+  (with-slots (buffer position) stream
+    (let ((count (min (- end start) (- (length buffer) position))))
+      (cond
+        ((zerop count) 0)
+        (t
+         (replace sequence buffer :start1 start :end1 (+ start count)
+                                :start2 position :end2 (+ position count))
+         (incf position count)
+         count)))))
+
+(defmethod trivial-gray-streams:stream-write-byte ((stream tls-buffered-stream) byte)
+  (push (make-array 1 :element-type '(unsigned-byte 8)
+                     :initial-contents (list byte))
+        (tls-buffered-stream-output stream))
+  1)
+
+(defmethod trivial-gray-streams:stream-write-sequence ((stream tls-buffered-stream)
+                                                        sequence
+                                                        start
+                                                        end
+                                                        &key)
+  (let ((copy (make-array (- end start) :element-type '(unsigned-byte 8))))
+    (replace copy sequence :start2 start :end2 end)
+    (push copy (tls-buffered-stream-output stream))
+    end))
+
+(defmethod trivial-gray-streams:stream-force-output ((stream tls-buffered-stream))
+  (declare (ignore stream))
+  nil)
+
+(defmethod trivial-gray-streams:stream-finish-output ((stream tls-buffered-stream))
+  (declare (ignore stream))
+  nil)
+
+(defmethod trivial-gray-streams:stream-listen ((stream tls-buffered-stream))
+  (with-slots (buffer position) stream
+    (< position (length buffer))))
+
+(defun make-tls-buffered-stream (data &optional output)
+  "A stream over DATA, bytes the caller has already received, and OUTPUT for
+bytes OpenSSL has written. The compat optional OUTPUT is ignored."
+  (declare (ignore output))
+  (let ((buffer (make-array (length data)
+                            :element-type '(unsigned-byte 8))))
+    (when (plusp (length data))
+      (replace buffer data))
+    (make-instance (quote tls-buffered-stream)
+                   :buffer buffer
+                   :output nil)))
+
+(defun tls-buffered-feed (stream data)
+  "Append DATA to the bytes STREAM has not yet given OpenSSL."
+  (with-slots (buffer position) stream
+    (let* ((data (coerce data '(vector (unsigned-byte 8))))
+           (unread (- (length buffer) position))
+           (total (+ unread (length data)))
+           (merged (make-array total :element-type '(unsigned-byte 8))))
+      (replace merged buffer :start2 position)
+      (replace merged data :start1 unread)
+      (setf buffer merged
+            position 0)
+      stream)))
+
+(defun tls-buffered-drain-buffer (stream)
+  "Drop the prefix of STREAM's buffer that OpenSSL has already read."
+  (with-slots (buffer position) stream
+    (when (plusp position)
+      (let ((remaining (make-array (- (length buffer) position)
+                                   :element-type '(unsigned-byte 8))))
+        (replace remaining buffer :start2 position)
+        (setf buffer remaining
+              position 0)))
+    stream))
+
+(defun tls-buffered-pending-p (stream)
+  "True when STREAM still holds bytes OpenSSL has not read."
+  (with-slots (buffer position) stream
+    (< position (length buffer))))
+
+(defun tls-buffered-starved-p (stream)
+  "True when STREAM is waiting for more bytes rather than closed."
+  (and (not (tls-buffered-pending-p stream))
+       (not (tls-buffered-stream-closed-p stream))))
+
+(defun tls-buffered-output (stream)
+  "Return what OpenSSL has written since the last drain, in order, and clear."
+  (let ((chunks (reverse (tls-buffered-stream-output stream))))
+    (setf (tls-buffered-stream-output stream) nil)
+    (when chunks
+      (let* ((total (reduce (function +) chunks
+                            :key (function length)
+                            :initial-value 0))
+             (out (make-array total :element-type '(unsigned-byte 8)))
+             (at 0))
+        (dolist (chunk chunks out)
+          (replace out chunk :start1 at)
+          (incf at (length chunk)))))))
+
+(defun tls-buffered-take-pending (stream)
+  "Return the bytes STREAM has not handed to OpenSSL, and mark them handed
+over. The memory BIO owns them from here, so the stream's read methods are not
+part of the step any more."
+  (with-slots (buffer position) stream
+    (let ((start position)
+          (end (length buffer)))
+      (setf position end)
+      (if (<= start end)
+          (let ((pending (make-array (- end start)
+                                     :element-type '(unsigned-byte 8))))
+            (replace pending buffer :start2 start)
+            pending)
+          #()))))
+
+(defun %make-memory-bio ()
+  "A plain OpenSSL memory BIO. Memory BIOs implement the non-blocking contract
+the SSL state machine wants: a short read is WANT_READ, not a clean EOF, and a
+write to a full BIO is WANT_WRITE. The caller moves bytes between those BIOs and
+the buffered stream around each step, which keeps the SSL cursor in OpenSSL."
+  (cl-ssl-ffi::bio-new-raw (cl-ssl-ffi::bio-s-mem)))
+
+(defun %bio-write-bytes (bio bytes)
+  "Hand BYTES to OpenSSL's memory BIO. Returns the number copied."
+  (let ((len (length bytes)))
+    (if (zerop len)
+        0
+        (cffi:with-foreign-object (buf :unsigned-char len)
+          (dotimes (i len)
+            (setf (cffi:mem-aref buf :unsigned-char i) (aref bytes i)))
+          (cl-ssl-ffi::bio-write-raw bio buf len)))))
+
+(defun %bio-take-bytes (bio)
+  "Take everything OpenSSL has written to BIO, preserving order, and clear it."
+  (let ((chunks nil)
+        (done nil))
+    (loop while (not done)
+          do (cffi:with-foreign-object (buf :unsigned-char 4096)
+               (let ((n (cl-ssl-ffi::bio-read-raw bio buf 4096)))
+                 (cond
+                   ((and n (plusp n))
+                    (let ((chunk (make-array n :element-type '(unsigned-byte 8))))
+                      (dotimes (i n)
+                        (setf (aref chunk i) (cffi:mem-aref buf :unsigned-char i)))
+                      (push chunk chunks)))
+                   (t (setf done t))))))
+    (setf chunks (nreverse chunks))
+    (cond
+      ((null chunks) nil)
+      (t
+       (let* ((total (reduce #'+ chunks :key #'length :initial-value 0))
+              (out (make-array total :element-type '(unsigned-byte 8)))
+              (at 0))
+         (dolist (chunk chunks out)
+           (replace out chunk :start1 at)
+           (incf at (length chunk))))))))
+
+(defun %feed-step-input (ctx stream)
+  "Move the bytes this step has not seen from STREAM into the read BIO."
+  (let ((rbio (tls-context-ffi-rbio ctx))
+        (pending (tls-buffered-take-pending stream)))
+    (when (and pending (plusp (length pending)))
+      (let ((written (%bio-write-bytes rbio pending)))
+        (unless (= written (length pending))
+          (error 'tls-io-error
+                 :message (format nil "OpenSSL memory BIO accepted ~A of ~A bytes"
+                                  written (length pending))))
+        written))))
+
+(defun %drain-step-output (ctx stream)
+  "Move bytes OpenSSL wrote out of the write BIO into STREAM's output side."
+  (let ((wbio (tls-context-ffi-wbio ctx)))
+    (let ((out (%bio-take-bytes wbio)))
+      (when out
+        (push out (tls-buffered-stream-output stream)))
+      out)))
+
+(defun %ensure-stepped-ffi-conn (ctx stream role)
+  "Create the SSL connection behind CTX once, with memory BIOs on STREAM."
+  (unless (tls-context-ffi-conn ctx)
+    (let ((ffi-ctx (%ensure-ffi-ctx ctx :method role)))
+      (let ((conn (cl-ssl-ffi:make-ssl-connection ffi-ctx)))
+        (setf (tls-context-ffi-conn ctx) conn
+              (tls-context-stream ctx) stream)
+        (let ((rbio (%make-memory-bio))
+              (wbio (%make-memory-bio)))
+          (setf (tls-context-ffi-rbio ctx) rbio
+                (tls-context-ffi-wbio ctx) wbio)
+          (cl-ssl-ffi::ssl-set-bio conn rbio wbio))
+        (when (tls-context-alpn-protocols ctx)
+          ;; Client and server do not have the same API here: the client sets
+          ;; a list, the server installs a selection callback.
+          (if (eq role :client)
+              (cl-ssl-ffi:ssl-set-alpn-protocols
+               conn (tls-context-alpn-protocols ctx))
+              (cl-ssl-ffi:ssl-set-alpn-select-cb
+               conn (tls-context-alpn-protocols ctx))))
+        (ecase role
+          (:client (cl-ssl-ffi::ssl-set-connect-state
+                    (cl-ssl-ffi:ssl-connection-pointer conn)))
+          (:server (cl-ssl-ffi::ssl-set-accept-state
+                    (cl-ssl-ffi:ssl-connection-pointer conn)))))))
+  (tls-context-ffi-conn ctx))
+
+(defun %note-negotiated (ctx)
+  (let ((conn (tls-context-ffi-conn ctx)))
+    (setf (tls-context-negotiated-alpn ctx)
+          (cl-ssl-ffi:ssl-get-alpn-selected conn))
+    (setf (tls-context-negotiated-version ctx)
+          (let ((v (cl-ssl-ffi:ssl-get-version conn)))
+            (cond ((search "1.3" v) :tls-1.3)
+                  ((search "1.2" v) :tls-1.2)
+                  ((search "1.1" v) :tls-1.1)
+                  ((search "1.0" v) :tls-1.0)
+                  (t v))))
+    (let ((cipher (cl-ssl-ffi:ssl-get-cipher conn)))
+      (setf (tls-context-negotiated-cipher ctx)
+            (or (cipher-suite-id cipher) cipher))))
+  ctx)
+
+(defun %ssl-error-code (conn result)
+  (cl-ssl-ffi::ssl-get-error-raw (cl-ssl-ffi:ssl-connection-pointer conn) result))
+
+(defun %handshake-step (ctx stream role raw-fn)
+  (let ((conn (%ensure-stepped-ffi-conn ctx stream role)))
+    (%feed-step-input ctx stream)
+    (let ((result (funcall raw-fn conn)))
+      (%drain-step-output ctx stream)
+      (flet ((finish (status)
+               ;; The client's stepped API answers with the context as well,
+               ;; because its cursor lives in the context. The server's does
+               ;; not, and both callers ecase on those respective values.
+               (if (eq role :client)
+                   (values ctx status)
+                   status)))
+        (cond
+          ((= result 1)
+           (%note-negotiated ctx)
+           (finish :done))
+          ((zerop result)
+           (error 'tls-handshake-error :message "TLS handshake failed"))
+          (t
+           (let ((code (%ssl-error-code conn result)))
+             (cond
+               ((member code (list cl-ssl-ffi::+ssl-error-want-read+
+                                   cl-ssl-ffi::+ssl-error-want-write+))
+                (finish :starved))
+               ((member code (list cl-ssl-ffi::+ssl-error-zero-return+
+                                   cl-ssl-ffi::+ssl-error-syscall+))
+                (finish :peer-gone))
+               (t
+                (error 'tls-handshake-error
+                       :message (format nil "TLS handshake error ~A: ~A" code
+                                        (ignore-errors
+                                         (cl-ssl-ffi::collect-error-info)))))))))))))
+
+(defun tls-server-handshake-step (ctx stream)
+  "One resumable server handshake step; see cl-ssl-lisp's stepped API."
+  (%handshake-step
+   ctx stream :server
+   (lambda (conn)
+     (cl-ssl-ffi::ssl-accept-raw (cl-ssl-ffi:ssl-connection-pointer conn)))))
+
+(defun tls-client-handshake-step (ctx stream)
+  "One resumable client handshake step; see cl-ssl-lisp's stepped API."
+  (%handshake-step
+   ctx stream :client
+   (lambda (conn)
+     (cl-ssl-ffi::ssl-connect-raw (cl-ssl-ffi:ssl-connection-pointer conn)))))
+
+(defun tls-receive-application-data-step (ctx)
+  "Read one application record, or say starved/eof; see cl-ssl-lisp's API."
+  (let* ((conn (tls-context-ffi-conn ctx))
+         (stream (tls-context-stream ctx)))
+    (unless conn
+      (return-from tls-receive-application-data-step (values nil :eof)))
+    ;; A blocking handshake over a plain stream has no memory BIOs: OpenSSL's
+    ;; SSL_read is already talking to that stream, so this is a direct read.
+    ;; Only the stepped path moves bytes between the stream and the BIOs.
+    (unless (typep stream 'tls-buffered-stream)
+      (return-from tls-receive-application-data-step
+        (let ((data (tls-receive-application-data ctx)))
+          (if data
+              (values data :ok)
+              ;; The blocking path has already waited in SSL_read for more
+              ;; data, so nil is the peer being gone rather than a short read.
+              (values nil :eof)))))
+    (%feed-step-input ctx stream)
+    (cffi:with-foreign-object (buf :unsigned-char 16384)
+      (let ((result (cl-ssl-ffi::ssl-read-raw
+                     (cl-ssl-ffi:ssl-connection-pointer conn)
+                     buf
+                     16384)))
+        (%drain-step-output ctx stream)
+        (cond
+          ((plusp result)
+           (let ((out (make-array result :element-type '(unsigned-byte 8))))
+             (dotimes (i result)
+               (setf (aref out i) (cffi:mem-aref buf :unsigned-char i)))
+             (values out :ok)))
+          (t
+           (let ((code (%ssl-error-code conn result)))
+             (cond
+               ((member code (list cl-ssl-ffi::+ssl-error-want-read+
+                                   cl-ssl-ffi::+ssl-error-want-write+))
+                 (values nil :starved))
+               ((member code (list cl-ssl-ffi::+ssl-error-zero-return+
+                                   cl-ssl-ffi::+ssl-error-syscall+))
+                 (values nil :eof))
+               (t
+                (error 'tls-io-error
+                       :message (format nil "TLS read error ~A: ~A" code
+                                        (ignore-errors
+                                         (cl-ssl-ffi::collect-error-info)))))))))))))

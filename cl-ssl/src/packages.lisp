@@ -36,6 +36,10 @@
            #:tls-context-load-certificate
            #:tls-context-load-private-key
            #:tls-context-load-ca-certificates
+           #:tls-context-stream
+           #:tls-context-handshake-state
+           #:tls-context-private-key-plist
+           #:tls-context-read-state
            #:tls-context-set-verify-mode
            #:tls-context-set-hostname
            #:tls-context-set-alpn
@@ -49,10 +53,22 @@
            #:tls-receive-application-data
            #:tls-encrypt
            #:tls-decrypt
+           #:tls-server-handshake-step
+           #:tls-client-handshake-step
+           #:tls-receive-application-data-step
+           #:tls-need-more-input
+           #:tls-peer-closed
            ;; streams
            #:tls-stream
            #:make-tls-stream
            #:with-tls-stream
+           #:tls-buffered-stream
+           #:make-tls-buffered-stream
+           #:tls-buffered-feed
+           #:tls-buffered-output
+           #:tls-buffered-drain-buffer
+           #:tls-buffered-pending-p
+           #:tls-buffered-starved-p
            ;; constants (re-exported)
            #:+tls-version-1-0+
            #:+tls-version-1-1+
