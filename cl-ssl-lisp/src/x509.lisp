@@ -82,7 +82,7 @@ allows between the subject and the extensions."
   (when (and remaining
              (eql (cl-ssl.asn1:asn1-tag-class
                    (cl-ssl.asn1:asn1-element-tag (first remaining)))
-                  :context-specific)
+                  2)
              (= (cl-ssl.asn1:asn1-tag-number
                  (cl-ssl.asn1:asn1-element-tag (first remaining)))
                 3))
@@ -245,28 +245,111 @@ failed on the DER header bytes rather than on a date."
 
 ;;; X.509 Extensions parsing (SAN, CN for hostname verification)
 
+(defun san-ipv4-address (octets)
+  (when (= (length octets) 4)
+    (format nil "~A.~A.~A.~A"
+            (aref octets 0) (aref octets 1)
+            (aref octets 2) (aref octets 3))))
+
+(defun san-longest-zero-run (groups)
+  "VALUES start index and length of the longest run of at least two zero
+groups, or NIL when there is no run to compress."
+  (let ((best-start nil)
+        (best-length 0)
+        (start nil)
+        (length 0))
+    (dotimes (i (1+ (length groups)))
+      (let ((zero-group (and (< i (length groups))
+                             (zerop (nth i groups)))))
+        (cond (zero-group
+               (unless start
+                 (setf start i
+                       length 0))
+               (incf length))
+              (start
+               (when (> length best-length)
+                 (setf best-start start
+                       best-length length))
+               (setf start nil
+                     length 0)))))
+    (when (> best-length 1)
+      (list best-start best-length))))
+
+(defun san-ipv6-address (octets)
+  "RFC 5952-style compressed IPv6 text for sixteen SAN octets."
+  (let* ((groups (loop for i from 0 below 16 by 2
+                       collect (+ (ash (aref octets i) 8)
+                                  (aref octets (1+ i)))))
+         (run (san-longest-zero-run groups)))
+    (flet ((group-text (group)
+             (string-downcase (format nil "~X" group))))
+      (if (null run)
+          (format nil "~{~A~^-~}"
+                  (mapcar #'group-text groups))
+          (destructuring-bind (run-start run-length) run
+            (let* ((left (subseq groups 0 run-start))
+                   (right (subseq groups (+ run-start run-length)))
+                   (left-text (when left
+                                (format nil "~{~A~^-~}"
+                                        (mapcar #'group-text left))))
+                   (right-text (when right
+                                 (format nil "~{~A~^-~}"
+                                         (mapcar #'group-text right)))))
+              (cond
+                ((and left-text right-text)
+                 (concatenate 'string left-text "::" right-text))
+                (left-text
+                 (concatenate 'string left-text "::"))
+                (right-text
+                 (concatenate 'string "::" right-text))
+                (t "::"))))))))
+
+(defun san-ip-address (octets)
+  "NIL for lengths that are neither 4 nor 16 octets."
+  (when (and (typep octets '(vector (unsigned-byte 8)))
+             (member (length octets) '(4 16)))
+    (if (= (length octets) 4)
+        (san-ipv4-address octets)
+        (san-ipv6-address octets))))
+
+(defun san-general-name-value (element)
+  "The textual value of a GeneralName as hostname verification uses it:
+dNSName octets as a string, iPAddress octets as a decimal address."
+  (let ((tag (cl-ssl.asn1:asn1-element-tag element)))
+    (when (and (= (cl-ssl.asn1:asn1-tag-class tag) 2)
+               (not (cl-ssl.asn1:asn1-tag-constructed tag)))
+      (let ((number (cl-ssl.asn1:asn1-tag-number tag))
+            (value (cl-ssl.asn1:asn1-element-value element)))
+        (cond ((= number 2)
+               (map 'string #'code-char value))
+              ((= number 7)
+               (san-ip-address value))
+              (t nil))))))
+
 (defun parse-subject-alt-names (certificate)
   "Parse Subject Alternative Names from certificate extensions.
-Returns list of dNSName strings or NIL."
+Returns the list of dNSName and iPAddress identities as hostname strings, or
+NIL when the certificate has neither."
   (let ((extensions (x509-certificate-extensions certificate))
         (san-oid '(2 5 29 17))
         (result nil))
     (dolist (ext extensions)
       (let ((ext-children (cl-ssl.asn1:asn1-sequence ext)))
         (when (and ext-children (>= (length ext-children) 2))
-          (let ((oid (cl-ssl.asn1:asn1-object-identifier (first ext-children))))
+          (let ((oid (cl-ssl.asn1:asn1-object-identifier
+                      (first ext-children))))
             (when (equal oid san-oid)
-              (let* ((extn-value (cl-ssl.asn1:asn1-octet-string (second ext-children)))
-                     (san-seq (cl-ssl.asn1:parse-asn1-sequence extn-value 0)))
+              (let* ((extn-value
+                      (cl-ssl.asn1:asn1-octet-string
+                       (second ext-children)))
+                     (san-seq
+                      (cl-ssl.asn1:parse-asn1-sequence extn-value 0)))
                 (when san-seq
-                  (dolist (name (cl-ssl.asn1:asn1-sequence san-seq))
-                    ;; dNSName is context-specific [2], primitive
-                    (when (and (= (cl-ssl.asn1:asn1-tag-class (cl-ssl.asn1:asn1-element-tag name)) 2)
-                               (= (cl-ssl.asn1:asn1-tag-number (cl-ssl.asn1:asn1-element-tag name)) 2)
-                               (not (cl-ssl.asn1:asn1-tag-constructed (cl-ssl.asn1:asn1-element-tag name))))
-                      (push (map 'string #'code-char
-                                 (cl-ssl.asn1:asn1-element-value name))
-                            result))))))))))
+                  (dolist (name
+                           (cl-ssl.asn1:asn1-sequence san-seq))
+                    (let ((value (san-general-name-value name)))
+                      (when value
+                        (push value result)))))))))))
     (nreverse result)))
 
 (defun extract-cn (name-alist)
