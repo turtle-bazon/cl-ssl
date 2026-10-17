@@ -3,7 +3,7 @@
   :author "Azamat S. Kalimoulline"
   :version "0.0.1.0"
   :license "GPL-3.0"
-  :depends-on (#:cl-ssl #:fiveam #:ironclad)
+  :depends-on (#:cl-ssl #:fiveam)
   :serial t
   :components ((:module "tests"
                 :serial t

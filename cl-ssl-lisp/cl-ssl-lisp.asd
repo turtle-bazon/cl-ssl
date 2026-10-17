@@ -11,8 +11,15 @@
   :author "Azamat S. Kalimoulline"
   :version "0.0.1.0"
   :license "GPL-3.0"
-  :depends-on (#:ironclad #:flexi-streams #:bordeaux-threads #:cl-base64
-               #:trivial-gray-streams)
+  :depends-on (#:flexi-streams #:bordeaux-threads #:cl-base64
+               #:trivial-gray-streams
+               ;; Narrow leaf subsystems, not the "ironclad" aggregate.
+               "ironclad/cipher/aes"
+               "ironclad/digest/sha1" "ironclad/digest/sha256"
+               "ironclad/digest/sha512" "ironclad/digest/md5"
+               "ironclad/mac/hmac" "ironclad/mac/poly1305"
+               "ironclad/public-key/rsa" "ironclad/public-key/curve25519"
+               "ironclad/public-key/secp256r1" "ironclad/public-key/secp384r1")
   :serial t
   :components ((:module "src"
                 :serial t
