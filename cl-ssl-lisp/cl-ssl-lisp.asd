@@ -13,13 +13,13 @@
   :license "GPL-3.0"
   :depends-on (#:flexi-streams #:bordeaux-threads #:cl-base64
                #:trivial-gray-streams
-               ;; Narrow leaf subsystems, not the "ironclad" aggregate.
-               "ironclad/cipher/aes"
-               "ironclad/digest/sha1" "ironclad/digest/sha256"
-               "ironclad/digest/sha512" "ironclad/digest/md5"
-               "ironclad/mac/hmac" "ironclad/mac/poly1305"
-               "ironclad/public-key/rsa" "ironclad/public-key/curve25519"
-               "ironclad/public-key/secp256r1" "ironclad/public-key/secp384r1")
+               ;; Narrow leaf subsystems, not the "ironclad-unsafe" aggregate.
+               "ironclad-unsafe/cipher/aes"
+               "ironclad-unsafe/digest/sha1" "ironclad-unsafe/digest/sha256"
+               "ironclad-unsafe/digest/sha512" "ironclad-unsafe/digest/md5"
+               "ironclad-unsafe/mac/hmac" "ironclad-unsafe/mac/poly1305"
+               "ironclad-unsafe/public-key/rsa" "ironclad-unsafe/public-key/curve25519"
+               "ironclad-unsafe/public-key/secp256r1" "ironclad-unsafe/public-key/secp384r1")
   :serial t
   :components ((:module "src"
                 :serial t

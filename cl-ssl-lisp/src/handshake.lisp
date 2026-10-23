@@ -218,7 +218,7 @@ already contain CH1 || HRR-PAYLOAD; they are rewritten in place."
          (ch1-len (- total hrr-len))
          (ch1 (make-array ch1-len :element-type '(unsigned-byte 8))))
     (replace ch1 msgs :end2 ch1-len)
-    (let* ((ch1-hash (ironclad:digest-sequence digest-name ch1))
+    (let* ((ch1-hash (ironclad-unsafe:digest-sequence digest-name ch1))
            ;; synthetic handshake header: msg_type=message_hash (254),
            ;; 3-byte length = Hash.length, body = H(ClientHello1)
            (header (vector #xFE

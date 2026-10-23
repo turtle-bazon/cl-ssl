@@ -93,13 +93,13 @@
   ;; --- HKDF test vectors (RFC 5869 Section A.1 Test Case 1) ---
   (funcall check "HKDF test vector (RFC 5869 A.1)"
     (lambda ()
-      (let ((ikm (ironclad:hex-string-to-byte-array
+      (let ((ikm (ironclad-unsafe:hex-string-to-byte-array
                   "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"))
-            (salt (ironclad:hex-string-to-byte-array "000102030405060708090a0b0c"))
-            (info (ironclad:hex-string-to-byte-array "f0f1f2f3f4f5f6f7f8f9"))
-            (expected-prk (ironclad:hex-string-to-byte-array
+            (salt (ironclad-unsafe:hex-string-to-byte-array "000102030405060708090a0b0c"))
+            (info (ironclad-unsafe:hex-string-to-byte-array "f0f1f2f3f4f5f6f7f8f9"))
+            (expected-prk (ironclad-unsafe:hex-string-to-byte-array
                            "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"))
-            (expected-okm (ironclad:hex-string-to-byte-array
+            (expected-okm (ironclad-unsafe:hex-string-to-byte-array
                            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")))
         (let ((prk (cl-ssl.crypto:hkdf-extract salt ikm :sha256)))
           (and (equalp prk expected-prk)

@@ -15,88 +15,88 @@
 
 (defun sha1 (data)
   "Compute SHA-1 hash."
-  (ironclad:digest-sequence :sha1 data))
+  (ironclad-unsafe:digest-sequence :sha1 data))
 
 (defun sha256 (data)
   "Compute SHA-256 hash."
   (if (and data (> (length data) 0))
-      (ironclad:digest-sequence :sha256 data)
+      (ironclad-unsafe:digest-sequence :sha256 data)
       ;; SHA-256("") = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-      (ironclad:hex-string-to-byte-array
+      (ironclad-unsafe:hex-string-to-byte-array
        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")))
 
 (defun sha384 (data)
   "Compute SHA-384 hash."
   (if (and data (> (length data) 0))
-      (ironclad:digest-sequence :sha384 data)
+      (ironclad-unsafe:digest-sequence :sha384 data)
       ;; SHA-384("") well-known value
-      (ironclad:hex-string-to-byte-array
+      (ironclad-unsafe:hex-string-to-byte-array
        "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b")))
 
 (defun sha512 (data)
   "Compute SHA-512 hash."
-  (ironclad:digest-sequence :sha512 data))
+  (ironclad-unsafe:digest-sequence :sha512 data))
 
 (defun md5 (data)
   "Compute MD5 hash."
-  (ironclad:digest-sequence :md5 data))
+  (ironclad-unsafe:digest-sequence :md5 data))
 
 (defun hmac-sha1 (key data)
   "Compute HMAC-SHA1."
-  (let ((hmac (ironclad:make-hmac key :sha1)))
-    (ironclad:update-hmac hmac data)
-    (ironclad:hmac-digest hmac)))
+  (let ((hmac (ironclad-unsafe:make-hmac key :sha1)))
+    (ironclad-unsafe:update-hmac hmac data)
+    (ironclad-unsafe:hmac-digest hmac)))
 
 (defun hmac-sha256 (key data)
   "Compute HMAC-SHA256."
-  (let ((hmac (ironclad:make-hmac key :sha256)))
-    (ironclad:update-hmac hmac data)
-    (ironclad:hmac-digest hmac)))
+  (let ((hmac (ironclad-unsafe:make-hmac key :sha256)))
+    (ironclad-unsafe:update-hmac hmac data)
+    (ironclad-unsafe:hmac-digest hmac)))
 
 (defun hmac-sha384 (key data)
   "Compute HMAC-SHA384."
-  (let ((hmac (ironclad:make-hmac key :sha384)))
-    (ironclad:update-hmac hmac data)
-    (ironclad:hmac-digest hmac)))
+  (let ((hmac (ironclad-unsafe:make-hmac key :sha384)))
+    (ironclad-unsafe:update-hmac hmac data)
+    (ironclad-unsafe:hmac-digest hmac)))
 
 (defun hmac-md5 (key data)
   "Compute HMAC-MD5."
-  (let ((hmac (ironclad:make-hmac key :md5)))
-    (ironclad:update-hmac hmac data)
-    (ironclad:hmac-digest hmac)))
+  (let ((hmac (ironclad-unsafe:make-hmac key :md5)))
+    (ironclad-unsafe:update-hmac hmac data)
+    (ironclad-unsafe:hmac-digest hmac)))
 
 (defun generate-random-bytes (n)
   "Generate N random bytes."
-  (ironclad:random-data n))
+  (ironclad-unsafe:random-data n))
 
 ;;; AES-CBC operations
 
 (defun aes-128-cbc-encrypt (key iv data)
   "Encrypt data with AES-128-CBC."
-  (let ((cipher (ironclad:make-cipher :aes :mode :cbc :key key :initialization-vector iv))
+  (let ((cipher (ironclad-unsafe:make-cipher :aes :mode :cbc :key key :initialization-vector iv))
         (encrypted (copy-seq data)))
-    (ironclad:encrypt-in-place cipher encrypted)
+    (ironclad-unsafe:encrypt-in-place cipher encrypted)
     encrypted))
 
 (defun aes-128-cbc-decrypt (key iv data)
   "Decrypt data with AES-128-CBC."
-  (let ((cipher (ironclad:make-cipher :aes :mode :cbc :key key :initialization-vector iv))
+  (let ((cipher (ironclad-unsafe:make-cipher :aes :mode :cbc :key key :initialization-vector iv))
         (decrypted (copy-seq data)))
-    (ironclad:decrypt-in-place cipher decrypted)
+    (ironclad-unsafe:decrypt-in-place cipher decrypted)
     decrypted))
 
 (defun aes-256-cbc-encrypt (key iv data)
   "Encrypt data with AES-256-CBC."
-  (let ((cipher (ironclad:make-cipher :aes :mode :cbc :key key :initialization-vector iv))
+  (let ((cipher (ironclad-unsafe:make-cipher :aes :mode :cbc :key key :initialization-vector iv))
         (encrypted (copy-seq data)))
-    (ironclad:encrypt-in-place cipher encrypted)
+    (ironclad-unsafe:encrypt-in-place cipher encrypted)
     encrypted))
 
 (defun aes-256-cbc-decrypt (key iv data)
   "Decrypt data with AES-256-CBC."
-  (let ((cipher (ironclad:make-cipher :aes :mode :cbc :key key :initialization-vector iv))
+  (let ((cipher (ironclad-unsafe:make-cipher :aes :mode :cbc :key key :initialization-vector iv))
         (decrypted (copy-seq data)))
-    (ironclad:decrypt-in-place cipher decrypted)
+    (ironclad-unsafe:decrypt-in-place cipher decrypted)
     decrypted))
 
 ;;; AES-GCM operations (RFC 5288)
@@ -462,13 +462,13 @@ as (values z0 z1 z2 z3)."
     (setf *aes-ecb-cipher-cache* (%make-sync-cache :test 'equalp)))
   (or (gethash key *aes-ecb-cipher-cache*)
       (setf (gethash key *aes-ecb-cipher-cache*)
-            (ironclad:make-cipher :aes :mode :ecb :key key))))
+            (ironclad-unsafe:make-cipher :aes :mode :ecb :key key))))
 
 (defun compute-aes-ecb-block (key block)
   "Encrypt a single 16-byte block with AES-ECB (cached key schedule)."
   (let ((cipher (get-ecb-cipher key))
         (out (copy-seq block)))
-    (ironclad:encrypt-in-place cipher out)
+    (ironclad-unsafe:encrypt-in-place cipher out)
     out))
 
 (defun build-ghash-length-block (aad-len ct-len)
@@ -533,9 +533,9 @@ reused buffer)."
     ;; AES-NI accelerated block function). Its :START handling is broken,
     ;; so non-zero starts fall back to our region implementation.
     (if (= start 0)
-        (let ((cipher (ironclad:make-cipher
+        (let ((cipher (ironclad-unsafe:make-cipher
                        :aes :mode :ctr :key key :initialization-vector ctr)))
-          (ironclad:encrypt cipher data data :start 0 :end end))
+          (ironclad-unsafe:encrypt cipher data data :start 0 :end end))
         (aes-ctr-xor-region key ctr data start end))
     (let ((tag (gcm-compute-tag key h j0 aad data end start)))
       (values data tag))))
@@ -554,8 +554,8 @@ Returns DATA, or NIL on authentication failure."
     (unless (constant-time-equalp tag expected-tag)
       (return-from aes-128-gcm-decrypt-in-place nil))
     (let* ((j0-inc (incf-counter (copy-seq j0)))
-           (cipher (ironclad:make-cipher :aes :mode :ctr :key key :initialization-vector j0-inc)))
-      (ironclad:decrypt-in-place cipher data)
+           (cipher (ironclad-unsafe:make-cipher :aes :mode :ctr :key key :initialization-vector j0-inc)))
+      (ironclad-unsafe:decrypt-in-place cipher data)
       data)))
 
 (defun aes-128-gcm-decrypt (key iv ciphertext tag &optional aad)
@@ -623,7 +623,7 @@ J0 = (base_iv XOR pad64(seq)) || 0x00000001."
 (defun %aes-block-fn ()
   (or *aes-block-fn*
       (setf *aes-block-fn*
-            (the function (fdefinition 'ironclad::aes-encrypt-block)))))
+            (the function (fdefinition 'ironclad-unsafe::aes-encrypt-block)))))
 
 ;;; (reverted to commit-89 body)
 (defun aes-ctr-xor-region (key counter data start end &optional (ctr-off 0))
@@ -649,7 +649,7 @@ mode-layer overhead. Works on any region offset."
                       ;; Increment COUNTER's trailing 32-bit word in place.
                       (%incf-counter-in-place counter (+ ctr-off 12))
                       (incf k 16))
-             (ironclad:encrypt-in-place ecb ks)
+             (ironclad-unsafe:encrypt-in-place ecb ks)
              (setf n (min (- end pos) 64)
                    j 0)
              (loop while (< j n)
@@ -1371,7 +1371,7 @@ value is WORK-OFFSET + ilen + 16."
               (let ((ecb (get-ecb-cipher key)))
                 (declare (type (simple-array (unsigned-byte 8) (*)) blk))
                 (replace blk sc :end2 16)
-                (ironclad:encrypt-in-place ecb blk)
+                (ironclad-unsafe:encrypt-in-place ecb blk)
                 (setf (aref buf (+ o ilen 0))  (logxor (logand #xFF (ash g0 -24)) (aref blk 0))
                       (aref buf (+ o ilen 1))  (logxor (logand #xFF (ash g0 -16)) (aref blk 1))
                       (aref buf (+ o ilen 2))  (logxor (logand #xFF (ash g0 -8))  (aref blk 2))
@@ -1623,9 +1623,9 @@ tag = Poly1305(poly_key, pad16(aad) || pad16(ciphertext) || LE64(len(aad)) || LE
                                   (funcall pad16 aad aad-len)
                                   (funcall pad16 ciphertext ct-len)
                                   lenblock)))
-      (let ((mac (ironclad:make-poly1305 mac-key)))
-        (ironclad:update-poly1305 mac mac-input)
-        (ironclad:poly1305-digest mac)))))
+      (let ((mac (ironclad-unsafe:make-poly1305 mac-key)))
+        (ironclad-unsafe:update-poly1305 mac mac-input)
+        (ironclad-unsafe:poly1305-digest mac)))))
 
 (defun chacha20-poly1305-aead-encrypt (key nonce aad plaintext)
   "AEAD_CHACHA20_POLY1305 encrypt. Returns (values ciphertext tag).
@@ -1715,14 +1715,14 @@ Algorithm is ecdsa_secp256r1_sha256 (#x0403) or rsa_pss_rsae_sha256 (#x0804)."
 
 (defun rsa-pss-mgf1 (digest-name seed length)
   "MGF1 mask generation (RFC 8017 section 9.1.1), on ironclad's digest."
-  (let* ((digest-len (ironclad:digest-length digest-name))
+  (let* ((digest-len (ironclad-unsafe:digest-length digest-name))
          (out (make-array length :element-type '(unsigned-byte 8)
                           :adjustable t :fill-pointer 0)))
     (loop for counter from 0 below (ceiling length digest-len)
-          for block = (ironclad:digest-sequence
+          for block = (ironclad-unsafe:digest-sequence
                        digest-name
                        (concatenate '(vector (unsigned-byte 8)) seed
-                                    (ironclad:integer-to-octets counter :n-bits 32)))
+                                    (ironclad-unsafe:integer-to-octets counter :n-bits 32)))
           do (loop for b across block
                    while (< (fill-pointer out) length)
                    do (vector-push-extend b out)))
@@ -1738,10 +1738,10 @@ size, which for a modulus that fills its top byte throws away a bit of the
 padding: half the signatures it produces are invalid, and openssl rejects
 them. Only the bits above the modulus may be cleared, and only when there are
 any."
-  (let* ((modulus (ironclad:rsa-key-modulus private-key))
+  (let* ((modulus (ironclad-unsafe:rsa-key-modulus private-key))
          (bits (integer-length modulus))
-         (digest-len (ironclad:digest-length digest-name))
-         (salt (or salt (ironclad:random-data digest-len)))
+         (digest-len (ironclad-unsafe:digest-length digest-name))
+         (salt (or salt (ironclad-unsafe:random-data digest-len)))
          (em-len (ceiling bits 8))
          ;; RFC 8017 9.1.1: emBits is modBits - 1, so the encoded message has
          ;; one spare bit in its first byte that has to be cleared. Using
@@ -1752,11 +1752,11 @@ any."
          (ps (make-array ps-len :element-type '(unsigned-byte 8)
                          :initial-element 0))
          (db (concatenate '(vector (unsigned-byte 8)) ps (vector 1) salt))
-         (h (ironclad:digest-sequence
+         (h (ironclad-unsafe:digest-sequence
              digest-name
              (concatenate '(vector (unsigned-byte 8))
                           (vector 0 0 0 0 0 0 0 0)
-                          (ironclad:digest-sequence digest-name message)
+                          (ironclad-unsafe:digest-sequence digest-name message)
                           salt)))
          (masked-db (map '(vector (unsigned-byte 8)) #'logxor db
                          (rsa-pss-mgf1 digest-name h db-len))))
@@ -1764,10 +1764,10 @@ any."
       (setf (aref masked-db 0)
             (logand (aref masked-db 0) (1- (ash 1 (- 8 unused))))))
     (let ((em (concatenate '(vector (unsigned-byte 8)) masked-db h (vector #xbc))))
-      (ironclad:make-signature
+      (ironclad-unsafe:make-signature
        :rsa
-       :s (ironclad:expt-mod (ironclad:octets-to-integer em)
-                            (ironclad:rsa-key-exponent private-key)
+       :s (ironclad-unsafe:expt-mod (ironclad-unsafe:octets-to-integer em)
+                            (ironclad-unsafe:rsa-key-exponent private-key)
                             modulus)
        :n-bits bits))))
 
@@ -1783,13 +1783,13 @@ public operation (expt-mod) and the digest. What was missing was the padding
 that joins them, and a peer that signs correctly would otherwise be turned
 away as an impostor."
   (handler-case
-      (let* ((modulus (ironclad:rsa-key-modulus public-key))
-             (exponent (ironclad:rsa-key-exponent public-key))
+      (let* ((modulus (ironclad-unsafe:rsa-key-modulus public-key))
+             (exponent (ironclad-unsafe:rsa-key-exponent public-key))
              (bits (integer-length modulus))
-             (digest-len (ironclad:digest-length digest-name))
+             (digest-len (ironclad-unsafe:digest-length digest-name))
              (em-len (ceiling bits 8))
-             (em (ironclad:integer-to-octets
-                  (ironclad:expt-mod (ironclad:octets-to-integer signature)
+             (em (ironclad-unsafe:integer-to-octets
+                  (ironclad-unsafe:expt-mod (ironclad-unsafe:octets-to-integer signature)
                                       exponent modulus)
                   :n-bits (* 8 em-len)))
              (db-len (- em-len digest-len 1))
@@ -1813,11 +1813,11 @@ away as an impostor."
                     (= (aref db ps-len) #x01)
                     (let ((salt (subseq db (1+ ps-len) db-len)))
                       (equalp h
-                              (ironclad:digest-sequence
+                              (ironclad-unsafe:digest-sequence
                                digest-name
                                (concatenate '(vector (unsigned-byte 8))
                                             (vector 0 0 0 0 0 0 0 0)
-                                            (ironclad:digest-sequence digest-name message)
+                                            (ironclad-unsafe:digest-sequence digest-name message)
                                             salt))))))))
     (error () nil)))
 
@@ -2130,7 +2130,7 @@ For TLS 1.0/1.1, Hash is MD5; for TLS 1.2, Hash depends on cipher suite."
   (mod x #xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551))
 
 (defun %ecdsa-int (bytes)
-  (ironclad:octets-to-integer bytes))
+  (ironclad-unsafe:octets-to-integer bytes))
 
 (defun %mod-exp (base exp modulus)
   "Modular exponentiation by square-and-multiply."
@@ -2158,7 +2158,7 @@ For TLS 1.0/1.1, Hash is MD5; for TLS 1.2, Hash depends on cipher suite."
   #xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551)
 
 (defun %p256-generator ()
-  (ironclad:ec-make-point :secp256r1 :x +p256-gx+ :y +p256-gy+))
+  (ironclad-unsafe:ec-make-point :secp256r1 :x +p256-gx+ :y +p256-gy+))
 
 (defun ecdsa-sign-manual (scalar-x digest)
   "ECDSA-P256 sign of DIGEST (32 bytes) with private scalar SCALAR-X
@@ -2167,13 +2167,13 @@ For TLS 1.0/1.1, Hash is MD5; for TLS 1.2, Hash depends on cipher suite."
          (z (%ecdsa-int digest))
          (n   +p256-n+))
     (loop
-      (let* ((k (ironclad:octets-to-integer
+      (let* ((k (ironclad-unsafe:octets-to-integer
                  (generate-random-bytes 32)))
              (Rp (ignore-errors
-                  (ironclad:ec-scalar-mult (%p256-generator) k)))
+                  (ironclad-unsafe:ec-scalar-mult (%p256-generator) k)))
              )
         (when Rp
-          (let* ((R (ironclad:ec-destructure-point Rp))
+          (let* ((R (ironclad-unsafe:ec-destructure-point Rp))
                  (r (mod (getf R :x) n)))
             (unless (zerop r)
               (let* ((k-inv (%mod-exp k (- n 2) n))
@@ -2198,11 +2198,11 @@ For TLS 1.0/1.1, Hash is MD5; for TLS 1.2, Hash depends on cipher suite."
                (u1 (mod (* z w) n))
                (u2 (mod (* r w) n))
                (G (%p256-generator))
-               (Q (ironclad:ec-decode-point :secp256r1 pub-point-bytes))
-               (p1 (ironclad:ec-scalar-mult G u1))
-               (p2 (ironclad:ec-scalar-mult Q u2))
-               (sum (ironclad:ec-add p1 p2))
-               (dec (ironclad:ec-destructure-point sum))
+               (Q (ironclad-unsafe:ec-decode-point :secp256r1 pub-point-bytes))
+               (p1 (ironclad-unsafe:ec-scalar-mult G u1))
+               (p2 (ironclad-unsafe:ec-scalar-mult Q u2))
+               (sum (ironclad-unsafe:ec-add p1 p2))
+               (dec (ironclad-unsafe:ec-destructure-point sum))
                (v (mod (getf dec :x) n)))
           (= v r)))
     (error () nil)))
@@ -2216,10 +2216,10 @@ Supported curves: :secp256r1 (65-byte uncompressed point), :secp384r1
   (ecase curve
     ((:secp256r1 :secp384r1)
      (let* ((size (if (eq curve :secp384r1) 48 32))
-            (x (ironclad:random-data size))
+            (x (ironclad-unsafe:random-data size))
             (pub (if (eq curve :secp384r1)
-                     (ironclad:secp384r1-public-key x)
-                     (ironclad:secp256r1-public-key x))))
+                     (ironclad-unsafe:secp384r1-public-key x)
+                     (ironclad-unsafe:secp256r1-public-key x))))
        (values x pub)))
     (:x25519
      ;; Generate a random scalar and clamp it per RFC 7748 Section 5:
@@ -2228,10 +2228,10 @@ Supported curves: :secp256r1 (65-byte uncompressed point), :secp384r1
      ;; curve25519-public-key does not clamp, while its X25519
      ;; Diffie-Hellman does -- publishing a public key derived from an
      ;; unclamped scalar would yield a different shared secret on the peer.
-     (let* ((priv (ironclad:random-data 32)))
+     (let* ((priv (ironclad-unsafe:random-data 32)))
        (setf (aref priv 0) (logand (aref priv 0) #xF8))
        (setf (aref priv 31) (logior (logand (aref priv 31) #x7F) #x40))
-       (let ((pub (ironclad:curve25519-public-key priv)))
+       (let ((pub (ironclad-unsafe:curve25519-public-key priv)))
          (values priv pub))))))
 
 (defun ecdh-agree (private-key-x peer-public-key-bytes &optional (curve :secp256r1))
@@ -2242,18 +2242,18 @@ Returns the shared secret used as TLS key material (X coordinate for
 NIST curves, raw DH output for :x25519)."
   (ecase curve
     ((:secp256r1 :secp384r1)
-     (let* ((s (ironclad:ec-decode-scalar curve private-key-x))
-            (p (ironclad:ec-decode-point curve peer-public-key-bytes))
-            (shared (ironclad:ec-scalar-mult p s)))
+     (let* ((s (ironclad-unsafe:ec-decode-scalar curve private-key-x))
+            (p (ironclad-unsafe:ec-decode-point curve peer-public-key-bytes))
+            (shared (ironclad-unsafe:ec-scalar-mult p s)))
        ;; Encode to affine uncompressed form (0x04 || X || Y) and return X.
        ;; ec-scalar-mult yields projective coordinates; encode-point normalizes.
-       (let* ((enc (ironclad:ec-encode-point shared))
+       (let* ((enc (ironclad-unsafe:ec-encode-point shared))
               (coord-len (/ (1- (length enc)) 2)))
          (subseq enc 1 (1+ coord-len)))))
     (:x25519
-     (let* ((ka (ironclad:make-private-key :curve25519 :x private-key-x))
-            (pb (ironclad:make-public-key :curve25519 :y peer-public-key-bytes)))
-       (ironclad:diffie-hellman ka pb)))))
+     (let* ((ka (ironclad-unsafe:make-private-key :curve25519 :x private-key-x))
+            (pb (ironclad-unsafe:make-public-key :curve25519 :y peer-public-key-bytes)))
+       (ironclad-unsafe:diffie-hellman ka pb)))))
 ;;; ECDSA signing (for ServerKeyExchange, RFC 5246 Section 4.7)
 
 (defun sign-ecdsa (private-key-x data &optional (curve :secp256r1))
@@ -2307,9 +2307,9 @@ zeros, prepend 0x00 when the high bit is set, wrap as a DER INTEGER."
              (children (and seq (cl-ssl.asn1:asn1-sequence seq))))
         (unless (and children (>= (length children) 2))
           (return-from decode-ecdsa-signature nil))
-        (values (ironclad:integer-to-octets
+        (values (ironclad-unsafe:integer-to-octets
                  (cl-ssl.asn1:asn1-integer (first children)))
-                (ironclad:integer-to-octets
+                (ironclad-unsafe:integer-to-octets
                  (cl-ssl.asn1:asn1-integer (second children)))))
     (error () nil)))
 
@@ -2452,20 +2452,20 @@ Returns decrypted PreMasterSecret octet vector."
 (defun int->octets (val)
   "Convert integer to octet vector for ironclad."
   (if (integerp val)
-      (ironclad:integer-to-octets val)
+      (ironclad-unsafe:integer-to-octets val)
       val))
 
 (defun int->integer (val)
   "Convert octet vector or integer to integer."
   (if (integerp val)
       val
-      (ironclad:octets-to-integer val)))
+      (ironclad-unsafe:octets-to-integer val)))
 
 (defun make-rsa-private-key (n e d p q &optional d-p d-q q-inv)
   "Create ironclad RSA private key from integer components.
 N, E, D, P, Q can be integers or octet vectors.
-Returns ironclad:rsa-private-key."
-  (ironclad:make-private-key :rsa
+Returns ironclad-unsafe:rsa-private-key."
+  (ironclad-unsafe:make-private-key :rsa
                              :n (int->integer n)
                              :e (int->integer e)
                              :d (int->integer d)
@@ -2475,20 +2475,20 @@ Returns ironclad:rsa-private-key."
 (defun make-rsa-public-key (n e)
   "Create ironclad RSA public key from integer components.
 N and E can be integers or octet vectors.
-Returns ironclad:rsa-public-key."
-  (ironclad:make-public-key :rsa
+Returns ironclad-unsafe:rsa-public-key."
+  (ironclad-unsafe:make-public-key :rsa
                             :n (int->integer n)
                             :e (int->integer e)))
 
 (defun rsa-decrypt (private-key ciphertext)
   "Decrypt ciphertext with RSA private key (PKCS#1 v1.5 padding).
 Returns plaintext octet vector."
-  (ironclad:decrypt-message private-key ciphertext))
+  (ironclad-unsafe:decrypt-message private-key ciphertext))
 
 (defun rsa-encrypt (public-key plaintext &optional (n-bits 2048))
   "Encrypt plaintext with RSA public key (PKCS#1 v1.5 padding).
 Returns ciphertext octet vector."
-  (ironclad:encrypt-message public-key plaintext :n-bits n-bits))
+  (ironclad-unsafe:encrypt-message public-key plaintext :n-bits n-bits))
 
 (defun digest-info-prefix (digest-name)
   "DER DigestInfo header (without digest octets) for EMSA-PKCS1-v1_5."
@@ -2505,7 +2505,7 @@ Returns ciphertext octet vector."
 
 (defun pkcs1-v15-encode (digest-name message k)
   "EMSA-PKCS1-v1_5 encoding (RFC 8017 Section 9.2). K is modulus length in bytes."
-  (let* ((digest (ironclad:digest-sequence digest-name message))
+  (let* ((digest (ironclad-unsafe:digest-sequence digest-name message))
          (prefix (digest-info-prefix digest-name))
          (t-len (+ (length prefix) (length digest)))
          (ps-len (- k t-len 3))
@@ -2522,18 +2522,18 @@ Returns ciphertext octet vector."
 (defun rsa-sign-pkcs1-v15 (private-key digest-name message)
   "Sign MESSAGE with RSA PKCS#1 v1.5 over DIGEST-NAME.
 ironclad without :pss treats its input as the raw encoded integer."
-  (let* ((nbits (integer-length (ironclad:rsa-key-modulus private-key)))
+  (let* ((nbits (integer-length (ironclad-unsafe:rsa-key-modulus private-key)))
          (k (ceiling nbits 8))
          (em (pkcs1-v15-encode digest-name message k)))
-    (ironclad:sign-message private-key em)))
+    (ironclad-unsafe:sign-message private-key em)))
 
 (defun rsa-verify-pkcs1-v15 (public-key digest-name message signature)
   "Verify RSA PKCS#1 v1.5 signature over MESSAGE using DIGEST-NAME."
-  (let* ((nbits (integer-length (ironclad:rsa-key-modulus public-key)))
+  (let* ((nbits (integer-length (ironclad-unsafe:rsa-key-modulus public-key)))
          (k (ceiling nbits 8))
          (em (pkcs1-v15-encode digest-name message k)))
     (and (= k (length signature))
-         (ironclad:verify-signature public-key em signature))))
+         (ironclad-unsafe:verify-signature public-key em signature))))
 
 (defun rsa-sign (private-key message)
   "Sign MESSAGE with RSA PKCS#1 v1.5 SHA-256. Returns signature bytes."
@@ -2544,9 +2544,9 @@ ironclad without :pss treats its input as the raw encoded integer."
 NIL or :pkcs1-sha256 = PKCS#1 v1.5 SHA-256; :pkcs1-sha1/384/512 likewise;
 :pss-sha256/:pss-sha384/:pss-sha512 = RSA-PSS with that digest."
   (case scheme
-    (:pss-sha256 (ironclad:verify-signature public-key message signature :pss :sha256))
-    (:pss-sha384 (ironclad:verify-signature public-key message signature :pss :sha384))
-    (:pss-sha512 (ironclad:verify-signature public-key message signature :pss :sha512))
+    (:pss-sha256 (ironclad-unsafe:verify-signature public-key message signature :pss :sha256))
+    (:pss-sha384 (ironclad-unsafe:verify-signature public-key message signature :pss :sha384))
+    (:pss-sha512 (ironclad-unsafe:verify-signature public-key message signature :pss :sha512))
     (:pkcs1-sha1   (rsa-verify-pkcs1-v15 public-key :sha1   message signature))
     (:pkcs1-sha384 (rsa-verify-pkcs1-v15 public-key :sha384 message signature))
     (:pkcs1-sha512 (rsa-verify-pkcs1-v15 public-key :sha512 message signature))
@@ -2554,6 +2554,6 @@ NIL or :pkcs1-sha256 = PKCS#1 v1.5 SHA-256; :pkcs1-sha1/384/512 likewise;
 
 (defun rsa-key-bits (key)
   "Get RSA key size in bits. KEY can be an ironclad public or private key."
-  (let ((n (ironclad:rsa-key-modulus key)))
+  (let ((n (ironclad-unsafe:rsa-key-modulus key)))
     (integer-length n)))
 

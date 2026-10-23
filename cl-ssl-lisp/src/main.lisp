@@ -758,7 +758,7 @@ rather than whether we offered."
       (setf (cl-ssl.handshake::handshake-state-tls13-psk hs-state)
             (getf pending :psk)
             (cl-ssl.handshake::handshake-state-tls13-psk-ticket hs-state)
-            (ironclad:hex-string-to-byte-array (getf pending :ticket-hex))
+            (ironclad-unsafe:hex-string-to-byte-array (getf pending :ticket-hex))
             (cl-ssl.handshake::handshake-state-tls13-psk-age-add hs-state)
             (or (getf pending :age-add) #(0 0 0 0))
             (cl-ssl.handshake::handshake-state-tls13-psk-issue-time hs-state)
