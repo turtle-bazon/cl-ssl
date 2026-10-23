@@ -38,6 +38,8 @@
            #:tls-context-load-ca-certificates
            #:tls-context-stream
            #:tls-context-handshake-state
+           #:tls-context-ocsp-response
+           #:tls-context-peer-ocsp-response
            #:tls-context-private-key-plist
            #:tls-context-read-state
            #:tls-context-set-verify-mode
@@ -100,7 +102,24 @@
            ;; cipher/protocol helpers
            #:cipher-suite-name
            #:cipher-suite-id
-           #:protocols->versions))
+           #:protocols->versions
+           ;; additional FFI backend symbols
+           #:tls-stream-context
+           #:tls13-send-key-update
+           #:tls13-server-handshake-step
+           #:tls12-store-session
+           #:tls-context-write-state
+           #:tls13-send-new-session-ticket
+           #:tls-context-preferred-group
+           #:tls12-lookup-session
+           #:tls-client-progress-of
+           #:tls13-recv-new-session-ticket
+           #:tls13-session-entry-valid-p
+           #:tls13-set-resumption-ticket
+           #:tls13-resumption-accepted-p
+           #:tls-peer-closed-what
+           #:tls13-resumption-offered-p))
+
 
 #-ssl-backend-ffi
 (progn
