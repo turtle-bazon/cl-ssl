@@ -8,7 +8,7 @@
   :version "0.0.1.0"
   :license "GPL-3.0"
   :author "cl-ssl-ffi contributors"
-  :depends-on (:cffi
+  :depends-on (:cl-ssl-conditions :cffi
                :trivial-gray-streams)
   :serial t
   :components ((:module "src"

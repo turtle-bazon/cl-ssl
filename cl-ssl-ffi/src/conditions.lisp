@@ -5,7 +5,7 @@
 
 (in-package :cl-ssl-ffi)
 
-(define-condition ssl-error (error)
+(define-condition ssl-error (cl-ssl:tls-error)
   ((error-code
     :initarg :error-code
     :initform nil

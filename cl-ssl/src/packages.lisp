@@ -9,12 +9,16 @@
   (:export #:*ssl-backend*
            #:with-ssl-backend
            #:ssl-backend
-           ;; conditions
+           ;; conditions (exported by cl-ssl-conditions)
            #:tls-error
            #:tls-error-message
            #:tls-handshake-error
            #:tls-io-error
            #:tls-certificate-error
+           #:tls-need-more-input
+           #:tls-need-more-input-stream
+           #:tls-peer-closed
+           #:tls-peer-closed-what
            ;; context
            #:make-tls-context
            #:make-default-context
@@ -58,8 +62,6 @@
            #:tls-server-handshake-step
            #:tls-client-handshake-step
            #:tls-receive-application-data-step
-           #:tls-need-more-input
-           #:tls-peer-closed
            ;; streams
            #:tls-stream
            #:make-tls-stream
@@ -117,7 +119,6 @@
            #:tls13-session-entry-valid-p
            #:tls13-set-resumption-ticket
            #:tls13-resumption-accepted-p
-           #:tls-peer-closed-what
            #:tls13-resumption-offered-p))
 
 

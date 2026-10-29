@@ -11,7 +11,7 @@
   :author "Azamat S. Kalimoulline"
   :version "0.0.1.0"
   :license "GPL-3.0"
-  :depends-on (#:flexi-streams #:bordeaux-threads #:cl-base64
+  :depends-on (#:cl-ssl-conditions #:flexi-streams #:bordeaux-threads #:cl-base64
                #:trivial-gray-streams
                ;; Narrow leaf subsystems, not the "ironclad-unsafe" aggregate.
                "ironclad-unsafe/cipher/aes"

@@ -82,9 +82,7 @@
 ;; its load; reuse it rather than redefining, so the lisp backend's
 ;; tls-need-more-input / tls-peer-closed (subtypes of tls-error) stay in
 ;; the same class hierarchy.
-(define-condition tls-error (error)
-  ((message :initarg :message :reader tls-error-message :initform nil))
-  (:report (lambda (c s) (format s "TLS error: ~A" (tls-error-message c)))))
+;; TLS-ERROR is defined by CL-SSL-CONDITIONS (loaded first). Re-exported here.
 
 (define-condition tls-handshake-error (tls-error) ())
 (define-condition tls-io-error (tls-error) ())

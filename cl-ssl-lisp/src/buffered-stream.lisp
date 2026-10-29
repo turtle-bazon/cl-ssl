@@ -21,22 +21,6 @@
 
 (in-package #:cl-ssl)
 
-(define-condition tls-error (error)
-  ((message :initarg :message :reader tls-error-message :initform nil))
-  (:report (lambda (c s) (format s "TLS error: ~A" (tls-error-message c)))))
-
-(define-condition tls-need-more-input (tls-error)
-  ((stream :initarg :stream :reader tls-need-more-input-stream))
-  (:report (lambda (c s)
-             (declare (ignore c))
-             (format s "TLS: the peer has not sent the next record yet"))))
-
-(define-condition tls-peer-closed (tls-error)
-  ((what :initarg :what :reader tls-peer-closed-what))
-  (:report (lambda (c s)
-             (format s "Connection closed while reading ~A"
-                     (tls-peer-closed-what c)))))
-
 (defun peer-closed (what)
   "The connection ended in the middle of WHAT, which is not the same as WHAT
 never having arrived: a caller that waits for more input would wait forever."
