@@ -19,7 +19,8 @@
                "ironclad-unsafe/digest/sha512" "ironclad-unsafe/digest/md5"
                "ironclad-unsafe/mac/hmac" "ironclad-unsafe/mac/poly1305"
                "ironclad-unsafe/public-key/rsa" "ironclad-unsafe/public-key/curve25519"
-               "ironclad-unsafe/public-key/secp256r1" "ironclad-unsafe/public-key/secp384r1")
+               "ironclad-unsafe/public-key/secp256r1" "ironclad-unsafe/public-key/secp384r1"
+               "ironclad-unsafe/public-key/ed25519")
   :serial t
   :components ((:module "src"
                 :serial t

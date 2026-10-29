@@ -45,6 +45,7 @@ binary DER input never trips the UTF-8 decoder."
 (defvar *sha384-with-rsa-encryption-oid* '(1 2 840 113549 1 1 12))
 (defvar *sha512-with-rsa-encryption-oid* '(1 2 840 113549 1 1 13))
 (defvar *ec-public-key-oid* '(1 2 840 10045 2 1))
+(defvar *ed25519-oid* '(1 3 101 112))
 (defvar *ecdsa-with-sha256-oid* '(1 2 840 10045 4 3 2))
 (defvar *ecdsa-with-sha384-oid* '(1 2 840 10045 4 3 3))
 
@@ -241,6 +242,7 @@ failed on the DER header bytes rather than on a date."
     ((equal alg-oid *ec-public-key-oid*) :ec)
     ((equal alg-oid *ecdsa-with-sha256-oid*) :ecdsa-sha256)
     ((equal alg-oid *ecdsa-with-sha384-oid*) :ecdsa-sha384)
+    ((equal alg-oid *ed25519-oid*) :ed25519)
     (t :unknown)))
 
 ;;; X.509 Extensions parsing (SAN, CN for hostname verification)
@@ -509,6 +511,7 @@ Returns :rsa, :ecdsa, or :unknown."
       (cond
         ((equal oid *rsa-encryption-oid*) :rsa)
         ((equal oid *ec-public-key-oid*) :ecdsa)
+        ((equal oid *ed25519-oid*) :ed25519)
         (t :unknown)))))
 
 (defun parse-rsa-public-key (der-or-pem-bytes)
@@ -582,6 +585,7 @@ RSAPublicKey DER (the BIT STRING content). Returns plist with :n :e or NIL."
       ((or (equal algo *ecdsa-with-sha256-oid*)
            (equal algo *ecdsa-with-sha384-oid*))
        :ecdsa)
+      ((equal algo *ed25519-oid*) :ed25519)
       (t nil))))
 
 (defun verify-rsa-certificate-signature (issuer-pub hash-type tbs-bytes sig-bytes)
@@ -610,24 +614,26 @@ certificate signature ever verified and no CA-signed chain was accepted."
         (issuer-pub (x509-certificate-public-key issuer-cert)))
     (unless (and sig-alg tbs-bytes sig-bytes issuer-pub)
       (return-from verify-certificate-signature nil))
-    (let ((hash-type (signature-algorithm-hash sig-alg))
-          (sig-type (signature-algorithm-type sig-alg)))
-      (unless (and hash-type sig-type)
+    (let ((sig-type (signature-algorithm-type sig-alg)))
+      (unless sig-type
         (return-from verify-certificate-signature nil))
-      (let ((digest (ecase hash-type
-                      (:sha256 (cl-ssl.crypto:sha256 tbs-bytes))
-                      (:sha384 (cl-ssl.crypto:sha384 tbs-bytes))
-                      (:sha512 (cl-ssl.crypto:sha512 tbs-bytes)))))
-        (case sig-type
-          (:rsa (verify-rsa-certificate-signature issuer-pub hash-type
-                                                  tbs-bytes sig-bytes))
-          (:ecdsa
-           (multiple-value-bind (r s)
+      (case sig-type
+        (:rsa
+         (let ((hash-type (signature-algorithm-hash sig-alg)))
+           (verify-rsa-certificate-signature issuer-pub hash-type tbs-bytes sig-bytes)))
+        (:ecdsa
+         (let ((hash-type (signature-algorithm-hash sig-alg)))
+           (multiple-value-bind (r s-val)
                (cl-ssl.crypto:decode-ecdsa-signature sig-bytes)
              (cl-ssl.crypto:verify-ecdsa
               (if (listp issuer-pub) (getf issuer-pub :key-bytes) issuer-pub)
-              tbs-bytes r s)))
-          (t nil))))))
+              tbs-bytes r s-val))))
+        (:ed25519
+         (let ((pub-bytes (if (listp issuer-pub) (getf issuer-pub :key-bytes) issuer-pub)))
+           (when (and pub-bytes (= (length pub-bytes) 32))
+             (let ((pub-key (ironclad-unsafe:make-public-key :ed25519 :y pub-bytes)))
+               (ironclad-unsafe:verify-signature pub-key tbs-bytes sig-bytes)))))
+        (t nil)))))
 
 ;;; Validity checking
 
@@ -902,3 +908,5 @@ Without HOSTNAME, returns T if the certificate has any identity (SAN or CN)."
       (verify-hostname cert hostname)
       (or (parse-subject-alt-names cert)
           (extract-cn (x509-certificate-subject cert)))))
+
+
