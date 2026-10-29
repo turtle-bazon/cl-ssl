@@ -35,4 +35,5 @@
                              (:file "handshake")
                              (:file "context")
                              (:file "main")
-                             (:file "stream")))))
+                             (:file "stream")
+                             (:file "certificate")))))

@@ -168,6 +168,9 @@
            #:tls-need-more-input
            #:tls-peer-closed
            #:tls-peer-closed-what
+           ;; X.509 certificate creation (certificate.lisp)
+           #:make-self-signed-certificate
+           #:der-to-pem
            ;; A handshake that is called back as bytes arrive, rather than one
            ;; that waits: call the step, and come back when it says :starved.
            #:tls-server-handshake-step
