@@ -47,8 +47,8 @@ Existing code using `cl-ssl-lisp` directly should change its ASDF dependency fro
 
 ## TODO (API unification)
 
-* Normalize `protocols` <-> `min-version`/`max-version` and `cipher-suites` <-> OpenSSL cipher strings.
-* Expose `ca-file`/`ca-path` via unified `ca-certificates` (pathname, list, or `ca-store`).
-* Unify error conditions (`tls-error` vs `ssl-error`).
-* Complete `tls-stream` Gray methods for the FFI backend (currently minimal).
-* Add `cl-ssl/tests` that run the same e2e suite against both backends via `with-ssl-backend`.
+* [done] Normalize `protocols` <-> `min-version`/`max-version` and `cipher-suites` <-> OpenSSL cipher strings.
+* [partial] Expose `ca-file`/`ca-path` via unified `ca-certificates` (pathname, list, or `ca-store`).
+* [partial] Unify error conditions (`tls-error` vs `ssl-error`).
+* [open] Complete `tls-stream` Gray methods for the FFI backend (currently minimal).
+* [open] Add `cl-ssl/tests` that run the same e2e suite against both backends via `with-ssl-backend`.
