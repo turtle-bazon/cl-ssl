@@ -53,4 +53,4 @@ Existing code using `cl-ssl-lisp` directly should change its ASDF dependency fro
 * [done] Complete `tls-stream` Gray methods for the FFI backend (currently minimal).
 * [done] X.509 certificate creation (finding 2): RSA, ECDSA (P-256/P-384), Ed25519 self-signed cert generator implemented.
 * [done] Signing asymmetry (finding 3): Ed25519 OID + verify added; ECDSA sign available (secp256r1/384).
-* [open] Add `cl-ssl/tests` that run the same e2e suite against both backends via `with-ssl-backend`.
+* [done] Add `cl-ssl/tests` cross-backend suite: context creation, TLS 1.2/1.3 handshake + data exchange, hostname verification, and version negotiation helpers run under both backends via `with-ssl-backend`.

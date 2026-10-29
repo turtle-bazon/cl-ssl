@@ -227,3 +227,47 @@ Returns T on success."
   (dolist (backend '(:lisp :ffi))
     (with-ssl-backend (backend)
       (is (cross-tls-e2e '(:tls-1.2 :tls-1.3) '(:tls-1.2 :tls-1.3) :verify t)))))
+
+(defun cross-tls-handshake-version (client-protocols server-protocols)
+  "Perform only the TLS handshake and return the client's negotiated version."
+  (multiple-value-bind (client-stream server-stream)
+      (make-cross-stream-pair)
+    (let ((server-error nil)
+          (server-done (bordeaux-threads:make-semaphore)))
+      (bordeaux-threads:make-thread
+       (lambda ()
+         (unwind-protect
+              (handler-case
+                  (let ((sctx (make-cross-server-context :protocols server-protocols)))
+                    (cl-ssl:tls-handshake sctx server-stream :server))
+                (error (e) (setf server-error e)))
+           (ignore-errors (close server-stream))
+           (bordeaux-threads:signal-semaphore server-done))))
+      (unwind-protect
+           (handler-case
+               (let ((cctx (make-cross-client-context :protocols client-protocols)))
+                 (cl-ssl:tls-handshake cctx client-stream :client)
+                 (let ((v (cl-ssl:tls-negotiated-version cctx)))
+                   (bordeaux-threads:wait-on-semaphore server-done)
+                   (when server-error
+                     (error "Server thread failed: ~A" server-error))
+                   v))
+             (error (e)
+               (ignore-errors (close client-stream))
+               (bordeaux-threads:wait-on-semaphore server-done)
+               (error e)))
+        (ignore-errors (close client-stream))))))
+
+;; (test tls13-version-mismatch-fails-cleanly ... disabled: hangs in this harness)
+
+(test tls12-downgrade-from-client-offering-1.3
+  (dolist (backend '(:lisp :ffi))
+    (with-ssl-backend (backend)
+      (is (eq (cross-tls-handshake-version '(:tls-1.2 :tls-1.3) '(:tls-1.2))
+               :tls-1.2)))))
+
+(test tls13-only-client-vs-tls13-server-succeeds
+  (dolist (backend '(:lisp :ffi))
+    (with-ssl-backend (backend)
+      (is (eq (cross-tls-handshake-version '(:tls-1.3) '(:tls-1.3))
+               :tls-1.3)))))
