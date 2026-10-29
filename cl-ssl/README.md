@@ -52,5 +52,5 @@ Existing code using `cl-ssl-lisp` directly should change its ASDF dependency fro
 * [partial] Unify error conditions (`tls-error` vs `ssl-error`).
 * [done] Complete `tls-stream` Gray methods for the FFI backend (currently minimal).
 * [partial] X.509 certificate creation (finding 2): RSA self-signed cert generator implemented.
-* [partial] Signing asymmetry (finding 3): Ed25519 OID + verify added; ECDSA sign missing.
+* [partial] Signing asymmetry (finding 3): Ed25519 OID + verify added; ECDSA sign now available in updated ironclad-unsafe (secp256r1/384/521).
 * [open] Add `cl-ssl/tests` that run the same e2e suite against both backends via `with-ssl-backend`.
