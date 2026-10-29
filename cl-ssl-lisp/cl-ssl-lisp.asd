@@ -35,6 +35,6 @@
                              (:file "record")
                              (:file "handshake")
                              (:file "context" :if-feature (:not :ssl-backend-ffi))
-                             (:file "main" :if-feature (:not :ssl-backend-ffi))
+                             (:file "main")
                              (:file "stream" :if-feature (:not :cl-ssl))
                              (:file "certificate")))))

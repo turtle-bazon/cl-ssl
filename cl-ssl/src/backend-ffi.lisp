@@ -126,6 +126,19 @@
     (setf (tls-context-certificate ctx) path)
     (when (tls-context-ffi-ctx ctx)
       (cl-ssl-ffi:context-set-certificate-file (tls-context-ffi-ctx ctx) path))
+    ;; Store DER bytes for consumers (e.g. QUIC) that need the certificate
+    ;; in memory, mirroring the pure-CL backend.
+    (ignore-errors
+      (let* ((pkg (find-package :cl-ssl.x509))
+             (pem-decode (and pkg (find-symbol "PEM-DECODE" pkg))))
+        (when pem-decode
+          (with-open-file (stream cert-path :element-type '(unsigned-byte 8))
+            (let* ((bytes (make-array (file-length stream) :element-type '(unsigned-byte 8)))
+                   (_ (read-sequence bytes stream))
+                   (der (funcall (symbol-function pem-decode) bytes)))
+              (declare (ignore _))
+              (when der
+                (setf (tls-context-certificate ctx) der)))))))
     ctx))
 
 (defun tls-context-load-private-key (ctx key-path)
@@ -133,6 +146,26 @@
     (setf (tls-context-private-key ctx) path)
     (when (tls-context-ffi-ctx ctx)
       (cl-ssl-ffi:context-set-private-key-file (tls-context-ffi-ctx ctx) path))
+    ;; Populate the parsed key plist used by cl-quic's RSA-PSS / TLS 1.3
+    ;; certificate-verify helpers, mirroring the pure-CL backend.
+    (ignore-errors
+      (let* ((pkg (find-package :cl-ssl.x509))
+             (parse (and pkg (find-symbol "PARSE-PRIVATE-KEY" pkg)))
+             (crypto (find-package :cl-ssl.crypto))
+             (make-rsa (and crypto (find-symbol "MAKE-RSA-PRIVATE-KEY" crypto))))
+        (when (and parse make-rsa)
+          (with-open-file (stream key-path :element-type '(unsigned-byte 8))
+            (let* ((bytes (make-array (file-length stream) :element-type '(unsigned-byte 8)))
+                   (_ (read-sequence bytes stream))
+                   (parsed (funcall (symbol-function parse) bytes)))
+              (declare (ignore _))
+              (when parsed
+                (setf (tls-context-private-key-plist ctx) parsed)
+                (when (eq (getf parsed :type) :rsa)
+                  (setf (tls-context-private-key ctx)
+                        (apply (symbol-function make-rsa)
+                               (mapcar (lambda (k) (getf parsed k))
+                                       '(:n :e :d :p :q :d-p :d-q :q-inv)))))))))))
     ctx))
 
 (defun tls-context-load-ca-certificates (ctx path)

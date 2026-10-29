@@ -263,3 +263,21 @@
                       collect (subseq b64 i (min (+ i 64) (length b64))))))
     (format nil "-----BEGIN ~A-----~%~{~A~%~}-----END ~A-----~%"
             label lines label)))
+;;; Transcript recompute helper (moved from main.lisp so it is available in
+;;; FFI builds where main.lisp is skipped).
+(defun tls13-recompute-transcript (hs-state)
+  "Recompute transcript hash over all accumulated handshake messages."
+  (when (and (boundp '+tls13-debug-transcript-path+)
+             +tls13-debug-transcript-path+)
+    (with-open-file (f +tls13-debug-transcript-path+
+                       :element-type '(unsigned-byte 8)
+                       :direction :output :if-exists :supersede)
+      (write-sequence (cl-ssl.handshake::handshake-state-handshake-messages hs-state) f)))
+  (let ((hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)))
+    (setf (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state)
+          (ecase hash-type
+            (:sha256 (cl-ssl.crypto:sha256
+                      (cl-ssl.handshake::handshake-state-handshake-messages hs-state)))
+            (:sha384 (cl-ssl.crypto:sha384
+                      (cl-ssl.handshake::handshake-state-handshake-messages hs-state))))))
+  hs-state)

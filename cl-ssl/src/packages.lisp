@@ -101,6 +101,9 @@
            ;; x509 helpers (re-exported for convenience)
            #:ca-store
            #:make-ca-store
+           ;; certificate creation (from cl-ssl-lisp)
+           #:make-self-signed-certificate
+           #:der-to-pem
            ;; cipher/protocol helpers
            #:cipher-suite-name
            #:cipher-suite-id

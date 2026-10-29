@@ -4,8 +4,8 @@
   :author "pesekey"
   :license "GPL-3.0"
   :depends-on ("cl-ssl-conditions"
-               (:feature :ssl-backend-ffi "cl-ssl-ffi")
-               (:feature (:not :ssl-backend-ffi) "cl-ssl-lisp"))
+               "cl-ssl-lisp"
+               (:feature :ssl-backend-ffi "cl-ssl-ffi"))
   :serial t
   :components ((:module "src"
                 :serial t
