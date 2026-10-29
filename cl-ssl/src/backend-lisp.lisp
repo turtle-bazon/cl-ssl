@@ -88,3 +88,5 @@ range; when given, they override PROTOCOLS."
 (defun tls-context-certificate-bytes (ctx)
   "Return the certificate as DER bytes (pure-CL backend stores DER)."
   (tls-context-certificate ctx))
+
+(export 'tls-context-certificate-bytes :cl-ssl)

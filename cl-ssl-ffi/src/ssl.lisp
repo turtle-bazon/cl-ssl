@@ -393,3 +393,6 @@ OpenSSL drives this as server side ALPN; the client-side API has no callback."
 (defun ssl-do-handshake (conn)
   "Drive/flush handshake and queued post-handshake messages."
   (ssl-do-handshake-raw (ssl-connection-pointer conn)))
+
+(defun ssl-set-quiet-shutdown (conn mode)
+  (ssl-set-quiet-shutdown-raw (ssl-connection-pointer conn) mode))

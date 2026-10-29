@@ -824,13 +824,19 @@ the buffered stream around each step, which keeps the SSL cursor in OpenSSL."
   (format nil "~{~2,'0X~}" (coerce bytes 'list)))
 
 (defun tls13-send-new-session-ticket (ctx &key (lifetime 7200))
+  (format *error-output* "SEND-TICKET: enter~%") (force-output *error-output*)
   (let ((conn (tls-context-ffi-conn ctx)))
     (unless conn (error 'tls-io-error :message "TLS not handshaked"))
     (unless (cl-ssl-ffi:ssl-new-session-ticket conn)
       (error 'tls-io-error :message "Failed to queue session ticket"))
+    (format *error-output* "SEND-TICKET: queued~%") (force-output *error-output*)
     ;; Force OpenSSL to emit the queued post-handshake ticket. A one-byte
     ;; application write is the smallest I/O operation that does so; the
     ;; client consumes and discards it in tls13-recv-new-session-ticket.
+    ;; OpenSSL only emits the queued NewSessionTicket on an I/O operation.
+    ;; A zero-byte write does not flush it; a one-byte application write is
+    ;; the smallest operation that does.  The client consumes and discards
+    ;; this byte in tls13-recv-new-session-ticket.
     (cffi:with-foreign-object (buf :unsigned-char 1)
       (setf (cffi:mem-ref buf :unsigned-char 0) 0)
       (ignore-errors (cl-ssl-ffi:ssl-write conn buf 1)))

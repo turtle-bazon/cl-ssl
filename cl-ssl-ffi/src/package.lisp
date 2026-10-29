@@ -88,6 +88,7 @@
            #:ssl-set-alpn-select-cb
            #:ssl-get-alpn-selected
            #:ssl-session-up-ref-raw
+           #:ssl-set-quiet-shutdown
            #:ssl-set-fd
            #:ssl-get-session
            #:ssl-set-session

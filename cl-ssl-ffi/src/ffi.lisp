@@ -465,6 +465,9 @@ BIO_meth_set-write-ex."
 
 (defcfun ("SSL_shutdown" ssl-shutdown-raw) :int
   (ssl ssl-pointer))
+(defcfun ("SSL_set_quiet_shutdown" ssl-set-quiet-shutdown-raw) :void
+  (ssl ssl-pointer)
+  (mode :int))
 (defcfun ("SSL_do_handshake" ssl-do-handshake-raw) :int
   (ssl ssl-pointer))
 

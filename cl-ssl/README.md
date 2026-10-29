@@ -51,6 +51,6 @@ Existing code using `cl-ssl-lisp` directly should change its ASDF dependency fro
 * [done] Expose `ca-file`/`ca-path` via unified `ca-certificates` (pathname, list, or `ca-store`).
 * [done] Unify error conditions (`tls-error` vs `ssl-error`): FFI `ssl-error` and its I/O/certificate/connection subtypes are now subtypes of the unified `tls-error` / `tls-io-error` / `tls-certificate-error` / `tls-handshake-error`.
 * [done] Complete `tls-stream` Gray methods for the FFI backend (currently minimal).
-* [done] X.509 certificate creation (finding 2): RSA, ECDSA (P-256/P-384), Ed25519 self-signed cert generator implemented.
-* [done] Signing asymmetry (finding 3): Ed25519 OID + verify added; ECDSA sign available (secp256r1/384).
+* [done] X.509 certificate creation (finding 2): RSA, ECDSA (P-256/P-384/P-521), Ed25519 self-signed cert generator implemented.
+* [done] Signing asymmetry (finding 3): Ed25519 OID + verify added; ECDSA sign available (secp256r1/384/521).
 * [done] Add `cl-ssl/tests` cross-backend suite: context creation, TLS 1.2/1.3 handshake + data exchange, hostname verification, and version negotiation helpers run under both backends via `with-ssl-backend`.
