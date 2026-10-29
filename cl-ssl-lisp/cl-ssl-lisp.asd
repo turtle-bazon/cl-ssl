@@ -1,3 +1,5 @@
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (when (find-package "CL-SSL") (pushnew :cl-ssl *features*)))
 ;;; Enable ironclad's SBCL x86-64 assembly (AES-NI / PCLMULQDQ) when
 ;;; ironclad gets (re)compiled after this file is read. Safe on every CPU:
 ;;; ironclad checks hardware support at runtime and falls back to portable
@@ -32,7 +34,7 @@
                              (:file "buffered-stream")
                              (:file "record")
                              (:file "handshake")
-                             (:file "context")
-                             (:file "main")
-                             (:file "stream")
+                             (:file "context" :if-feature (:not :ssl-backend-ffi))
+                             (:file "main" :if-feature (:not :ssl-backend-ffi))
+                             (:file "stream" :if-feature (:not :cl-ssl))
                              (:file "certificate")))))

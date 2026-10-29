@@ -1,3 +1,4 @@
+(pushnew :cl-ssl *features*)
 (in-package #:cl-ssl)
 
 ;;; api.lisp -- Unified CL-SSL API documentation and shared definitions

@@ -223,17 +223,14 @@
             (sig (ironclad-unsafe:sign-message rsa-key padded)))
        (der-encode-certificate tbs-bytes '(1 2 840 113549 1 1 11) sig)))
     ((or (typep private-key 'ironclad-unsafe:secp256r1-private-key)
-         (typep private-key 'ironclad-unsafe:secp384r1-private-key)
-         (typep private-key 'ironclad-unsafe:secp521r1-private-key))
+         (typep private-key 'ironclad-unsafe:secp384r1-private-key))
      (let* ((curve (cond ((typep private-key 'ironclad-unsafe:secp256r1-private-key) :secp256r1)
-                         ((typep private-key 'ironclad-unsafe:secp384r1-private-key) :secp384r1)
-                         ((typep private-key 'ironclad-unsafe:secp521r1-private-key) :secp521r1)))
-            (curve-oid (case curve (:secp256r1 '(1 2 840 10045 3 1 7)) (:secp384r1 '(1 3 132 0 34)) (:secp521r1 '(1 3 132 0 35))))
-            (sig-oid (case curve (:secp256r1 '(1 2 840 10045 4 3 2)) (:secp384r1 '(1 2 840 10045 4 3 3)) (:secp521r1 '(1 2 840 10045 4 3 4))))
-            (hash (case curve (:secp256r1 :sha256) (:secp384r1 :sha384) (:secp521r1 :sha512)))
+                         ((typep private-key 'ironclad-unsafe:secp384r1-private-key) :secp384r1)))
+            (curve-oid (case curve (:secp256r1 '(1 2 840 10045 3 1 7)) (:secp384r1 '(1 3 132 0 34))))
+            (sig-oid (case curve (:secp256r1 '(1 2 840 10045 4 3 2)) (:secp384r1 '(1 2 840 10045 4 3 3))))
+            (hash (case curve (:secp256r1 :sha256) (:secp384r1 :sha384)))
             (pub-bytes (cond ((typep private-key 'ironclad-unsafe:secp256r1-private-key) (ironclad-unsafe:secp256r1-key-y private-key))
-                             ((typep private-key 'ironclad-unsafe:secp384r1-private-key) (ironclad-unsafe:secp384r1-key-y private-key))
-                             ((typep private-key 'ironclad-unsafe:secp521r1-private-key) (ironclad-unsafe:secp521r1-key-y private-key))))
+                             ((typep private-key 'ironclad-unsafe:secp384r1-private-key) (ironclad-unsafe:secp384r1-key-y private-key))))
             (spki (der-encode-spki-ec curve-oid pub-bytes))
             (not-after (+ not-before (* validity-days 86400)))
             (subject-dn (normalize-dn subject))
@@ -260,7 +257,8 @@
 
 (defun der-to-pem (der-bytes &optional (label "CERTIFICATE"))
   "Encode DER bytes as PEM."
-  (let* ((b64 (cl-base64:usb8-array-to-base64-string der-bytes))
+  (let* ((der-bytes (coerce der-bytes '(vector (unsigned-byte 8))))
+       (b64 (cl-base64:usb8-array-to-base64-string der-bytes))
          (lines (loop for i from 0 below (length b64) by 64
                       collect (subseq b64 i (min (+ i 64) (length b64))))))
     (format nil "-----BEGIN ~A-----~%~{~A~%~}-----END ~A-----~%"
