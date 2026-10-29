@@ -169,10 +169,29 @@
                                      (validity-days 365)
                                      (serial 1)
                                      (hash :sha256))
-  "Create a self-signed X.509 certificate for PRIVATE-KEY (ironclad rsa-private-key).
-SUBJECT is a list of (OID . value) pairs, e.g. '((\"CN\" . \"localhost\")).
+  "Create a self-signed X.509 certificate for PRIVATE-KEY.
+Supports RSA and ECDSA (secp256r1/secp384r1/secp521r1) keys.
+SUBJECT is a list of (OID . value) pairs, e.g. '(("CN" . "localhost")).
 Returns DER bytes."
-  (declare (ignore hash))
+  (cond
+    ((typep private-key 'ironclad-unsafe:rsa-private-key)
+     (make-self-signed-certificate-rsa private-key subject
+                                      :not-before not-before
+                                      :validity-days validity-days
+                                      :serial serial))
+    ((or (typep private-key 'ironclad-unsafe:secp256r1-private-key)
+         (typep private-key 'ironclad-unsafe:secp384r1-private-key)
+         (typep private-key 'ironclad-unsafe:secp521r1-private-key))
+     (make-self-signed-certificate-ec private-key subject
+                                     :not-before not-before
+                                     :validity-days validity-days
+                                     :serial serial))
+    (t (error "Unsupported key type: ~A" (type-of private-key)))))
+
+(defun make-self-signed-certificate-rsa (private-key subject &key
+                                           (not-before (get-universal-time))
+                                           (validity-days 365)
+                                           (serial 1))
   (let* ((rsa-key private-key)
          (n (ironclad-unsafe:rsa-key-modulus rsa-key))
          (e (ironclad-unsafe:rsa-key-exponent rsa-key))
@@ -197,3 +216,92 @@ Returns DER bytes."
                       collect (subseq b64 i (min (+ i 64) (length b64))))))
     (format nil "-----BEGIN ~A-----~%~{~A~%~}-----END ~A-----~%"
             label lines label))))
+
+;;; ---- ECDSA support ----
+
+(defun der-encode-ec-public-key (point-bytes)
+  "Encode an EC public key point as a BIT STRING (already encoded point)."
+  (der-encode-bit-string point-bytes))
+
+(defun der-encode-spki-ec (curve-oid point-bytes)
+  "Encode SubjectPublicKeyInfo for an EC key."
+  (let ((algo (der-encode-sequence
+               (list (der-encode-oid '(1 2 840 10045 2 1))  ; ecPublicKey
+                     (der-encode-oid curve-oid))))
+        (pub-key (der-encode-bit-string point-bytes)))
+    (der-encode-sequence (list algo pub-key))))
+
+(defun der-encode-ecdsa-signature (raw-sig)
+  "Encode a raw ECDSA signature (r||s) as DER SEQUENCE { INTEGER r, INTEGER s }."
+  (let* ((half (/ (length raw-sig) 2))
+         (r (subseq raw-sig 0 half))
+         (s (subseq raw-sig half)))
+    (der-encode-sequence
+     (list (der-encode-integer (octets-to-integer r))
+           (der-encode-integer (octets-to-integer s))))))
+
+(defun octets-to-integer (bytes)
+  "Convert octet vector to integer."
+  (let ((result 0))
+    (loop for b across bytes do
+      (setf result (logior (ash result 8) b)))
+    result))
+
+;;; ---- Extended make-self-signed-certificate with ECDSA ----
+
+(defun make-self-signed-certificate-ec (private-key subject &key
+                                         (not-before (get-universal-time))
+                                         (validity-days 365)
+                                         (serial 1)
+                                         (curve :secp256r1))
+  "Create a self-signed X.509 certificate for an ECDSA PRIVATE-KEY.
+CURVE is :secp256r1, :secp384r1, or :secp521r1.
+Returns DER bytes."
+  (let* ((curve-oid (case curve
+                      (:secp256r1 '(1 2 840 10045 3 1 7))
+                      (:secp384r1 '(1 3 132 0 34))
+                      (:secp521r1 '(1 3 132 0 35))))
+         (hash (case curve
+                 (:secp256r1 :sha256)
+                 (:secp384r1 :sha384)
+                 (:secp521r1 :sha512)))
+         (sig-oid (case curve
+                    (:secp256r1 '(1 2 840 10045 4 3 2))
+                    (:secp384r1 '(1 2 840 10045 4 3 3))
+                    (:secp521r1 '(1 2 840 10045 4 3 4))))
+         (pub-bytes (ecdsa-public-key-bytes private-key))
+         (spki (der-encode-spki-ec curve-oid pub-bytes))
+         (not-after (+ not-before (* validity-days 86400)))
+         (subject-dn (normalize-dn subject))
+         (issuer-dn subject-dn)
+         (tbs (der-encode-tbs-certificate-ec serial issuer-dn subject-dn
+                                            not-before not-after spki sig-oid))
+         (tbs-bytes (coerce tbs '(vector (unsigned-byte 8))))
+         (raw-sig (ironclad-unsafe:sign-message private-key tbs-bytes :digest hash))
+         (sig (der-encode-ecdsa-signature raw-sig))
+         (digest (case hash
+                   (:sha256 (cl-ssl.crypto:sha256 tbs-bytes))
+                   (:sha384 (cl-ssl.crypto:sha384 tbs-bytes))
+                   (:sha512 (cl-ssl.crypto:sha512 tbs-bytes)))))
+    (declare (ignore digest))
+    (der-encode-certificate tbs-bytes sig-oid sig)))
+
+(defun ecdsa-public-key-bytes (private-key)
+  "Get the encoded public key bytes from an ECDSA private key."
+  (cond ((typep private-key 'ironclad-unsafe:secp256r1-private-key)
+         (ironclad-unsafe:secp256r1-key-y private-key))
+        ((typep private-key 'ironclad-unsafe:secp384r1-private-key)
+         (ironclad-unsafe:secp384r1-key-y private-key))
+        ((typep private-key 'ironclad-unsafe:secp521r1-private-key)
+         (ironclad-unsafe:secp521r1-key-y private-key))))
+
+(defun der-encode-tbs-certificate-ec (serial issuer subject not-before not-after spki sig-oid)
+  (let ((version (der-encode-context-tag 0 (der-encode-integer 2)))
+        (serial-enc (der-encode-integer serial))
+        (sig-alg (der-encode-algorithm-identifier sig-oid (der-encode-null)))
+        (issuer-enc (der-encode-name issuer))
+        (validity (der-encode-sequence (list (der-encode-utc-time not-before)
+                                            (der-encode-utc-time not-after))))
+        (subject-enc (der-encode-name subject)))
+    (der-encode-sequence
+     (remove nil (list version serial-enc sig-alg issuer-enc validity subject-enc spki)))))
