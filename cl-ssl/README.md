@@ -48,7 +48,7 @@ Existing code using `cl-ssl-lisp` directly should change its ASDF dependency fro
 ## TODO (API unification)
 
 * [done] Normalize `protocols` <-> `min-version`/`max-version` and `cipher-suites` <-> OpenSSL cipher strings.
-* [partial] Expose `ca-file`/`ca-path` via unified `ca-certificates` (pathname, list, or `ca-store`).
+* [done] Expose `ca-file`/`ca-path` via unified `ca-certificates` (pathname, list, or `ca-store`).
 * [partial] Unify error conditions (`tls-error` vs `ssl-error`).
 * [done] Complete `tls-stream` Gray methods for the FFI backend (currently minimal).
 * [partial] X.509 certificate creation (finding 2): RSA self-signed cert generator implemented.
