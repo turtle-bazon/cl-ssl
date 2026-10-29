@@ -271,3 +271,48 @@ Returns T on success."
     (with-ssl-backend (backend)
       (is (eq (cross-tls-handshake-version '(:tls-1.3) '(:tls-1.3))
                :tls-1.3)))))
+
+(defun cross-bytes->hex-string (bytes)
+  (format nil "~{~2,'0X~}" (coerce bytes 'list)))
+
+(defun cross-tls-session-ticket-exchange ()
+  (multiple-value-bind (client-stream server-stream)
+      (make-cross-stream-pair)
+    (let ((server-error nil)
+          (server-done (bordeaux-threads:make-semaphore)))
+      (bordeaux-threads:make-thread
+       (lambda ()
+         (unwind-protect
+              (handler-case
+                  (let ((sctx (make-cross-server-context)))
+                    (cl-ssl:tls-handshake sctx server-stream :server)
+                    (let ((data (cl-ssl:tls-receive-application-data sctx)))
+                      (unless (equalp data (cross-utf8 "ping"))
+                        (error "server got ~S" data)))
+                    (cl-ssl:tls13-send-new-session-ticket sctx :lifetime 3600))
+                (error (e) (setf server-error e)))
+           (ignore-errors (close server-stream))
+           (bordeaux-threads:signal-semaphore server-done))))
+      (unwind-protect
+           (handler-case
+               (let ((cctx (make-cross-client-context)))
+                 (cl-ssl:tls-handshake cctx client-stream :client)
+                 (cl-ssl:tls-send-application-data cctx (cross-utf8 "ping"))
+                 (let ((ticket (cl-ssl:tls13-recv-new-session-ticket cctx)))
+                   (bordeaux-threads:wait-on-semaphore server-done)
+                   (when server-error
+                     (error "Server thread failed: ~A" server-error))
+                   (and ticket
+                        (> (length ticket) 0)
+                        (not (null (gethash (cross-bytes->hex-string ticket)
+                                            (cl-ssl:tls-context-session-cache cctx)))))))
+             (error (e)
+               (ignore-errors (close client-stream))
+               (bordeaux-threads:wait-on-semaphore server-done)
+               (error e)))
+        (ignore-errors (close client-stream))))))
+
+(test tls13-session-ticket-exchange
+  (dolist (backend '(:lisp :ffi))
+    (with-ssl-backend (backend)
+      (is (cross-tls-session-ticket-exchange)))))

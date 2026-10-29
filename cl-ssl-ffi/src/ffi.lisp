@@ -87,6 +87,7 @@ Return type goes LAST (CFFI convention: arg-type arg-val ... return-type)."
 (defctype ssl-method :pointer)
 (defctype ssl-ctx :pointer)
 (defctype ssl-pointer :pointer)
+(defctype ssl-session :pointer)
 (defctype x509 :pointer)
 (defctype x509-store-ctx :pointer)
 (defctype bio :pointer)
@@ -464,6 +465,8 @@ BIO_meth_set-write-ex."
 
 (defcfun ("SSL_shutdown" ssl-shutdown-raw) :int
   (ssl ssl-pointer))
+(defcfun ("SSL_do_handshake" ssl-do-handshake-raw) :int
+  (ssl ssl-pointer))
 
 (defcfun ("SSL_get_error" ssl-get-error-raw) :int
   (ssl ssl-pointer)
@@ -471,6 +474,24 @@ BIO_meth_set-write-ex."
 
 (defcfun ("SSL_get_version" ssl-get-version-raw) :string
   (ssl ssl-pointer))
+
+(defcfun ("SSL_get_session" ssl-get-session-raw) ssl-session
+  (ssl ssl-pointer))
+
+(defcfun ("SSL_set_session" ssl-set-session-raw) :int
+  (ssl ssl-pointer)
+  (session ssl-session))
+
+(defcfun ("SSL_new_session_ticket" ssl-new-session-ticket-raw) :int
+  (ssl ssl-pointer))
+
+(defcfun ("SSL_SESSION_get0_ticket" ssl-session-get0-ticket-raw) :void
+  (session ssl-session)
+  (tick :pointer)
+  (len :pointer))
+
+(defcfun ("SSL_SESSION_up_ref" ssl-session-up-ref-raw) :int
+  (session ssl-session))
 
 (defcfun-late-bound ("SSL_CIPHER_get_name" %call-ssl-cipher-get-name)
     :string

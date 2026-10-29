@@ -87,7 +87,13 @@
            #:ssl-set-alpn-protocols
            #:ssl-set-alpn-select-cb
            #:ssl-get-alpn-selected
+           #:ssl-session-up-ref-raw
            #:ssl-set-fd
+           #:ssl-get-session
+           #:ssl-set-session
+           #:ssl-new-session-ticket
+           #:ssl-session-ticket
+           #:ssl-do-handshake
            #:with-ssl-connection)
 
   ;; BIO (for custom I/O)

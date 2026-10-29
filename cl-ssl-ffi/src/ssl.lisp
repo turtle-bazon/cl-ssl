@@ -364,3 +364,32 @@ OpenSSL drives this as server side ALPN; the client-side API has no callback."
 (defun ssl-get-error-string (code)
   "Get a human-readable string for an SSL error code."
   (ssl-error-string-from-code code))
+
+(defun ssl-get-session (conn)
+  "Return the SSL_SESSION* for CONN (may be NIL)."
+  (ssl-get-session-raw (ssl-connection-pointer conn)))
+
+(defun ssl-set-session (conn session)
+  "Set SESSION as the resumption session for CONN before handshake."
+  (ssl-set-session-raw (ssl-connection-pointer conn) session))
+
+(defun ssl-new-session-ticket (conn)
+  "Queue a new session ticket on CONN. Returns T on success."
+  (= 1 (ssl-new-session-ticket-raw (ssl-connection-pointer conn))))
+
+(defun ssl-session-ticket (session)
+  "Return the ticket bytes for SESSION as a (vector (unsigned-byte 8)), or NIL."
+  (when session
+    (cffi:with-foreign-objects ((tick-ptr :pointer) (len-ptr :size))
+      (ssl-session-get0-ticket-raw session tick-ptr len-ptr)
+      (let ((ptr (cffi:mem-ref tick-ptr :pointer))
+            (len (cffi:mem-ref len-ptr :size)))
+        (when (and ptr (> len 0))
+          (let ((out (make-array len :element-type '(unsigned-byte 8))))
+            (dotimes (i len)
+              (setf (aref out i) (cffi:mem-ref ptr :unsigned-char i)))
+            out))))))
+
+(defun ssl-do-handshake (conn)
+  "Drive/flush handshake and queued post-handshake messages."
+  (ssl-do-handshake-raw (ssl-connection-pointer conn)))

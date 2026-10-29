@@ -23,7 +23,8 @@
   ffi-wbio
   stream
   negotiated-version
-  negotiated-cipher)
+  negotiated-cipher
+  resumption-session)
 
 (defun make-default-context ()
   (%make-tls-context-ffi
@@ -217,6 +218,8 @@
          (ffi-ctx (%ensure-ffi-ctx ctx :method method))
          (conn (cl-ssl-ffi:make-ssl-connection ffi-ctx)))
     (setf (tls-context-ffi-conn ctx) conn)
+    (when (tls-context-resumption-session ctx)
+      (cl-ssl-ffi:ssl-set-session conn (tls-context-resumption-session ctx)))
     (let ((fd (%fd-from-stream stream)))
       (if (and fd (integerp fd) (>= fd 0))
           (cl-ssl-ffi:ssl-set-fd conn fd)
@@ -816,3 +819,63 @@ the buffered stream around each step, which keeps the SSL cursor in OpenSSL."
                 (when der
                   (setf (gethash path *ffi-cert-der-cache*) der)
                   der))))))))
+
+(defun %bytes->hex-string (bytes)
+  (format nil "~{~2,'0X~}" (coerce bytes 'list)))
+
+(defun tls13-send-new-session-ticket (ctx &key (lifetime 7200))
+  (let ((conn (tls-context-ffi-conn ctx)))
+    (unless conn (error 'tls-io-error :message "TLS not handshaked"))
+    (unless (cl-ssl-ffi:ssl-new-session-ticket conn)
+      (error 'tls-io-error :message "Failed to queue session ticket"))
+    ;; Force OpenSSL to emit the queued post-handshake ticket. A one-byte
+    ;; application write is the smallest I/O operation that does so; the
+    ;; client consumes and discards it in tls13-recv-new-session-ticket.
+    (cffi:with-foreign-object (buf :unsigned-char 1)
+      (setf (cffi:mem-ref buf :unsigned-char 0) 0)
+      (ignore-errors (cl-ssl-ffi:ssl-write conn buf 1)))
+    (let* ((session (cl-ssl-ffi:ssl-get-session conn))
+           (ticket (cl-ssl-ffi:ssl-session-ticket session)))
+      (when session (cl-ssl-ffi:ssl-session-up-ref-raw session))
+      (let ((cache (tls-context-session-cache ctx)))
+        (when (and cache ticket)
+          (setf (gethash (%bytes->hex-string ticket) cache)
+                (list :ticket ticket
+                      :ssl-session session
+                      :issue-time (get-universal-time)
+                      :lifetime lifetime
+                      :cipher-suite (tls-context-negotiated-cipher ctx)))))
+      ticket)))
+
+(defun tls13-recv-new-session-ticket (ctx)
+  (let ((conn (tls-context-ffi-conn ctx)))
+    (unless conn (return-from tls13-recv-new-session-ticket nil))
+    ;; Process any queued post-handshake messages and the flush byte.
+    (ignore-errors (cl-ssl:tls-receive-application-data ctx))
+    (let* ((session (cl-ssl-ffi:ssl-get-session conn))
+           (ticket (cl-ssl-ffi:ssl-session-ticket session)))
+      (when (and session ticket)
+        (when (cl-ssl-ffi:ssl-session-up-ref-raw session)
+          (let ((cache (tls-context-session-cache ctx)))
+            (when cache
+              (setf (gethash (%bytes->hex-string ticket) cache)
+                    (list :ticket ticket
+                          :ssl-session session
+                          :issue-time (get-universal-time)
+                          :lifetime 0
+                          :cipher-suite (tls-context-negotiated-cipher ctx)))))
+          ticket)))))
+
+(defun tls13-set-resumption-ticket (ctx ticket-hex)
+  (let* ((cache (tls-context-session-cache ctx))
+         (entry (and cache (gethash ticket-hex cache)))
+         (session (and entry (getf entry :ssl-session))))
+    (if session
+        (progn
+          (setf (tls-context-resumption-session ctx) session)
+          ctx)
+        (error "No valid cached session for ticket ~A" ticket-hex))))
+
+(defun tls-context-session-cache-lock (ctx)
+  (declare (ignore ctx))
+  (bordeaux-threads:make-lock "ffi-session-cache"))
