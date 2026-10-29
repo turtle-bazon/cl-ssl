@@ -95,7 +95,15 @@ SINGLE-USE-TICKETS makes a session ticket resumable once only."
     (when private-key
       (tls-context-load-private-key ctx private-key))
     (when ca-certificates
-      (tls-context-load-ca-certificates ctx ca-certificates))
+      (cond
+        ((listp ca-certificates)
+         (dolist (p ca-certificates)
+           (tls-context-load-ca-certificates ctx p)))
+        ((or (pathnamep ca-certificates) (stringp ca-certificates))
+         (tls-context-load-ca-certificates ctx ca-certificates))
+        (t
+         ;; Assume it is a CA store object: use it directly.
+         (setf (tls-context-ca-certificates ctx) ca-certificates))))
     (when verify-mode
       (tls-context-set-verify-mode ctx verify-mode))
     (when session-cache
@@ -186,16 +194,23 @@ Parsed plist is memoized by path."
 ;;; CA certificate management
 
 (defun tls-context-load-ca-certificates (ctx path)
-  "Load CA certificates from PEM file or directory into context."
-  (let ((store (or (tls-context-ca-certificates ctx)
-                   (cl-ssl.x509:make-ca-store))))
-    (if (or (pathname-name path) (pathname-type path))
-        ;; It's a file, load as single PEM bundle
-        (cl-ssl.x509:ca-store-load-pem store path)
-        ;; It's a directory, load all .pem files
-        (dolist (file (directory (merge-pathnames "*.pem" path)))
-          (cl-ssl.x509:ca-store-load-pem store file)))
-    (setf (tls-context-ca-certificates ctx) store))
+  "Load CA certificates from PEM file, directory, or list into context.
+If PATH is already a CA store object, use it directly."
+  (cond
+    ((or (pathnamep path) (stringp path))
+     (let ((store (or (tls-context-ca-certificates ctx)
+                      (cl-ssl.x509:make-ca-store))))
+       (if (or (pathname-name path) (pathname-type path))
+           (cl-ssl.x509:ca-store-load-pem store path)
+           (dolist (file (directory (merge-pathnames "*.pem" path)))
+             (cl-ssl.x509:ca-store-load-pem store file)))
+       (setf (tls-context-ca-certificates ctx) store)))
+    ((listp path)
+     (dolist (p path)
+       (tls-context-load-ca-certificates ctx p)))
+    (t
+     ;; Assume it is a CA store object.
+     (setf (tls-context-ca-certificates ctx) path)))
   ctx)
 
 (defun tls-context-set-verify-mode (ctx mode)

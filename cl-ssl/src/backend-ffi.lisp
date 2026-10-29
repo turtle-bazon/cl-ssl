@@ -65,7 +65,15 @@
               :session-cache (or session-cache (make-hash-table :test (quote equal))))))
     (when certificate (tls-context-load-certificate ctx certificate))
     (when private-key (tls-context-load-private-key ctx private-key))
-    (when ca-certificates (tls-context-load-ca-certificates ctx ca-certificates))
+    (when ca-certificates
+      (cond
+        ((listp ca-certificates)
+         (dolist (p ca-certificates)
+           (tls-context-load-ca-certificates ctx p)))
+        ((or (pathnamep ca-certificates) (stringp ca-certificates))
+         (tls-context-load-ca-certificates ctx ca-certificates))
+        (t
+         (setf (tls-context-ca-certificates ctx) ca-certificates))))
     ctx))
 
 (defun %ffi-verify-mode (mode)
@@ -128,12 +136,19 @@
     ctx))
 
 (defun tls-context-load-ca-certificates (ctx path)
-  (let ((namestr (namestring path)))
-    (setf (tls-context-ca-certificates ctx) namestr)
-    (setf (tls-context-ca-file ctx) namestr)
-    (when (tls-context-ffi-ctx ctx)
-      (cl-ssl-ffi:context-load-verify-locations (tls-context-ffi-ctx ctx) namestr nil))
-    ctx))
+  (cond
+    ((listp path)
+     (dolist (p path) (tls-context-load-ca-certificates ctx p)))
+    ((or (pathnamep path) (stringp path))
+     (let ((namestr (namestring path)))
+       (setf (tls-context-ca-certificates ctx) namestr)
+       (setf (tls-context-ca-file ctx) namestr)
+       (when (tls-context-ffi-ctx ctx)
+         (cl-ssl-ffi:context-load-verify-locations (tls-context-ffi-ctx ctx) namestr nil))))
+    (t
+     ;; Assume it is a CA store or already loaded; store as-is.
+     (setf (tls-context-ca-certificates ctx) path)))
+  ctx)
 
 (defun tls-context-set-verify-mode (ctx mode)
   (setf (tls-context-verify-mode ctx) mode)
