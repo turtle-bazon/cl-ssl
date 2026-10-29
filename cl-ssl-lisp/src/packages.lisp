@@ -111,7 +111,10 @@
                 #:+tls13-chacha20-poly1305-sha256+
                 #:+tls13-aes-128-ccm-sha256+
                 #:+tls13-aes-128-ccm-8-sha256+)
-  (:export #:make-tls-context
+  (:export #:tls-error #:tls-error-message #:tls-handshake-error #:tls-io-error
+           #:tls-certificate-error #:tls-need-more-input #:tls-need-more-input-stream
+           #:tls-peer-closed #:tls-peer-closed-what
+           #:make-tls-context
            #:make-default-context
            #:tls13-send-new-session-ticket
            #:tls13-recv-new-session-ticket
@@ -165,9 +168,6 @@
            #:tls-buffered-output
            #:tls-buffered-pending-p
            #:tls-buffered-drain-buffer
-           #:tls-need-more-input
-           #:tls-peer-closed
-           #:tls-peer-closed-what
            ;; X.509 certificate creation (certificate.lisp)
            #:make-self-signed-certificate
            #:der-to-pem
