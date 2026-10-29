@@ -81,7 +81,6 @@
 
 ;;; When this package is loaded only as the crypto dependency of the FFI
 ;;; unified backend, the high-level CL-SSL package belongs to backend-ffi.
-#-ssl-backend-ffi
 (defpackage #:cl-ssl
   (:use #:cl)
   (:import-from #:cl-ssl.handshake
