@@ -50,7 +50,7 @@ Existing code using `cl-ssl-lisp` directly should change its ASDF dependency fro
 * [done] Normalize `protocols` <-> `min-version`/`max-version` and `cipher-suites` <-> OpenSSL cipher strings.
 * [partial] Expose `ca-file`/`ca-path` via unified `ca-certificates` (pathname, list, or `ca-store`).
 * [partial] Unify error conditions (`tls-error` vs `ssl-error`).
-* [open] Complete `tls-stream` Gray methods for the FFI backend (currently minimal).
+* [done] Complete `tls-stream` Gray methods for the FFI backend (currently minimal).
 * [partial] X.509 certificate creation (finding 2): RSA self-signed cert generator implemented.
 * [partial] Signing asymmetry (finding 3): Ed25519 OID + verify added; ECDSA sign missing.
 * [open] Add `cl-ssl/tests` that run the same e2e suite against both backends via `with-ssl-backend`.
