@@ -83,3 +83,8 @@ range; when given, they override PROTOCOLS."
   (export 'with-ssl-backend :cl-ssl)
   (export 'tls-error :cl-ssl)
   (export 'tls-handshake-error :cl-ssl))
+
+
+(defun tls-context-certificate-bytes (ctx)
+  "Return the certificate as DER bytes (pure-CL backend stores DER)."
+  (tls-context-certificate ctx))

@@ -44,7 +44,7 @@
                          "failed to create or configure SSL context"))))
   (:documentation "Signaled when SSL context operations fail."))
 
-(define-condition ssl-connection-error (ssl-error)
+(define-condition ssl-connection-error (ssl-error cl-ssl:tls-handshake-error)
   ()
   (:report (lambda (condition stream)
              (format stream "SSL connection error: ~A"
@@ -52,7 +52,7 @@
                          "handshake or connection failed"))))
   (:documentation "Signaled when SSL connection operations fail."))
 
-(define-condition ssl-io-error (ssl-error)
+(define-condition ssl-io-error (ssl-error cl-ssl:tls-io-error)
   ()
   (:report (lambda (condition stream)
              (format stream "SSL I/O error: ~A"
@@ -60,7 +60,7 @@
                          "read or write operation failed"))))
   (:documentation "Signaled when SSL I/O operations fail."))
 
-(define-condition ssl-certificate-error (ssl-error)
+(define-condition ssl-certificate-error (ssl-error cl-ssl:tls-certificate-error)
   ()
   (:report (lambda (condition stream)
              (format stream "SSL certificate error: ~A"
@@ -68,7 +68,7 @@
                          "certificate verification failed"))))
   (:documentation "Signaled when certificate operations fail."))
 
-(define-condition ssl-verification-error (ssl-error)
+(define-condition ssl-verification-error (ssl-error cl-ssl:tls-certificate-error)
   ()
   (:report (lambda (condition stream)
              (format stream "SSL verification error: ~A"

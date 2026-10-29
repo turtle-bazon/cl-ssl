@@ -49,7 +49,7 @@ Existing code using `cl-ssl-lisp` directly should change its ASDF dependency fro
 
 * [done] Normalize `protocols` <-> `min-version`/`max-version` and `cipher-suites` <-> OpenSSL cipher strings.
 * [done] Expose `ca-file`/`ca-path` via unified `ca-certificates` (pathname, list, or `ca-store`).
-* [partial] Unify error conditions (`tls-error` vs `ssl-error`).
+* [done] Unify error conditions (`tls-error` vs `ssl-error`): FFI `ssl-error` and its I/O/certificate/connection subtypes are now subtypes of the unified `tls-error` / `tls-io-error` / `tls-certificate-error` / `tls-handshake-error`.
 * [done] Complete `tls-stream` Gray methods for the FFI backend (currently minimal).
 * [done] X.509 certificate creation (finding 2): RSA, ECDSA (P-256/P-384), Ed25519 self-signed cert generator implemented.
 * [done] Signing asymmetry (finding 3): Ed25519 OID + verify added; ECDSA sign available (secp256r1/384).

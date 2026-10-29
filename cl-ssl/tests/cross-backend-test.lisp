@@ -30,3 +30,200 @@
             (ctx2 (cl-ssl:make-tls-context :min-version :tls-1.2 :max-version :tls-1.3)))
         (is (equal (sort (copy-list (cl-ssl:tls-context-protocols ctx1)) #'string<)
                    (sort (copy-list (cl-ssl:tls-context-protocols ctx2)) #'string<)))))))
+;;; ---- End-to-end handshake + data exchange over in-memory streams ----
+
+(defparameter *cross-cert-dir*
+  (merge-pathnames "tests/certs/"
+                   (asdf:system-source-directory :cl-ssl-lisp)))
+
+(defun cross-cert-file (name)
+  (merge-pathnames name *cross-cert-dir*))
+
+(defun cross-utf8 (string)
+  (flexi-streams:string-to-octets string :external-format :utf-8))
+
+(defun make-cross-server-context (&key (protocols nil))
+  (let ((ctx (cl-ssl:make-tls-context :protocols (or protocols '(:tls-1.2 :tls-1.3)))))
+    (cl-ssl:tls-context-load-certificate ctx (cross-cert-file "server-cert.pem"))
+    (cl-ssl:tls-context-load-private-key ctx (cross-cert-file "server-key.pem"))
+    ctx))
+
+(defun make-cross-client-context (&key (protocols nil) verify)
+  (let ((ctx (cl-ssl:make-tls-context :protocols (or protocols '(:tls-1.2 :tls-1.3))
+                                      :verify-mode (if verify :peer :none))))
+    (when verify
+      (cl-ssl:tls-context-set-hostname ctx "localhost")
+      (cl-ssl:tls-context-load-ca-certificates ctx (cross-cert-file "server-cert.pem")))
+    ctx))
+
+;;; In-memory blocking duplex stream pair (SBCL gray streams)
+
+(defclass cross-mem-input (sb-gray:fundamental-binary-input-stream)
+  ((buffer :initform (make-array 256 :element-type '(unsigned-byte 8)
+                                 :adjustable t :fill-pointer 0))
+   (lock :initform (bordeaux-threads:make-lock "cross-mem-in"))
+   (condvar :initform (bordeaux-threads:make-condition-variable))
+   (eofp :initform nil)))
+
+(defmethod sb-gray:stream-read-sequence ((s cross-mem-input) seq
+                                         &optional (start 0) end)
+  (let ((end-pos (or end (length seq))))
+    (with-slots (buffer lock condvar eofp) s
+      (bordeaux-threads:with-lock-held (lock)
+        (loop while (and (< (fill-pointer buffer) (- end-pos start))
+                         (not eofp))
+              do (bordeaux-threads:condition-wait condvar lock))
+        (let ((n (min (- end-pos start) (fill-pointer buffer))))
+          (replace seq buffer :start1 start :end1 (+ start n))
+          (replace buffer buffer :start1 0 :start2 n)
+          (decf (fill-pointer buffer) n)
+          (+ start n))))))
+
+(defmethod sb-gray:stream-read-byte ((s cross-mem-input))
+  (with-slots (buffer lock condvar eofp) s
+    (bordeaux-threads:with-lock-held (lock)
+      (loop while (and (zerop (fill-pointer buffer)) (not eofp))
+            do (bordeaux-threads:condition-wait condvar lock))
+      (if (plusp (fill-pointer buffer))
+          (prog1 (aref buffer 0)
+            (replace buffer buffer :start1 0 :start2 1)
+            (decf (fill-pointer buffer)))
+          :eof))))
+
+(defmethod sb-gray:stream-listen ((s cross-mem-input))
+  (with-slots (buffer eofp) s
+    (or (plusp (fill-pointer buffer)) eofp)))
+
+(defclass cross-mem-output (sb-gray:fundamental-binary-output-stream)
+  ((peer :initarg :peer :accessor cross-peer-of)))
+
+(defmethod stream-element-type ((s cross-mem-input)) '(unsigned-byte 8))
+(defmethod stream-element-type ((s cross-mem-output)) '(unsigned-byte 8))
+
+(defmethod sb-gray:stream-write-sequence ((s cross-mem-output) seq
+                                          &optional (start 0) end)
+  (let ((end-pos (or end (length seq)))
+        (peer (cross-peer-of s)))
+    (with-slots (buffer lock condvar) peer
+      (bordeaux-threads:with-lock-held (lock)
+        (let ((n (- end-pos start)))
+          (when (plusp n)
+            (let* ((old-len (fill-pointer buffer))
+                   (new-len (+ old-len n)))
+              (when (> new-len (array-total-size buffer))
+                (adjust-array buffer (* 2 new-len)))
+              (setf (fill-pointer buffer) new-len)
+              (replace buffer seq :start1 old-len :start2 start :end2 end-pos)))
+          (bordeaux-threads:condition-notify condvar))))
+    end-pos))
+
+(defmethod sb-gray:stream-write-byte ((s cross-mem-output) byte)
+  (let ((peer (cross-peer-of s)))
+    (with-slots (buffer lock condvar) peer
+      (bordeaux-threads:with-lock-held (lock)
+        (vector-push-extend byte buffer)
+        (bordeaux-threads:condition-notify condvar))))
+  byte)
+
+(defmethod sb-gray:stream-force-output ((s cross-mem-output))
+  (let ((peer (cross-peer-of s)))
+    (with-slots (lock condvar) peer
+      (bordeaux-threads:with-lock-held (lock)
+        (bordeaux-threads:condition-notify condvar))))
+  nil)
+
+(defclass cross-mem-duplex (sb-gray:fundamental-binary-input-stream
+                            sb-gray:fundamental-binary-output-stream)
+  ((in :initarg :in :reader cross-duplex-in)
+   (out :initarg :out :reader cross-duplex-out)))
+
+(defmethod stream-element-type ((s cross-mem-duplex)) '(unsigned-byte 8))
+
+(defmethod sb-gray:stream-read-sequence ((s cross-mem-duplex) seq
+                                         &optional (start 0) end)
+  (sb-gray:stream-read-sequence (cross-duplex-in s) seq start end))
+
+(defmethod sb-gray:stream-read-byte ((s cross-mem-duplex))
+  (sb-gray:stream-read-byte (cross-duplex-in s)))
+
+(defmethod sb-gray:stream-write-sequence ((s cross-mem-duplex) seq
+                                          &optional (start 0) end)
+  (sb-gray:stream-write-sequence (cross-duplex-out s) seq start end))
+
+(defmethod sb-gray:stream-write-byte ((s cross-mem-duplex) byte)
+  (sb-gray:stream-write-byte (cross-duplex-out s) byte))
+
+(defmethod sb-gray:stream-force-output ((s cross-mem-duplex))
+  (sb-gray:stream-force-output (cross-duplex-out s)))
+
+(defmethod sb-gray:stream-listen ((s cross-mem-duplex))
+  (sb-gray:stream-listen (cross-duplex-in s)))
+
+(defmethod open-stream-p ((s cross-mem-duplex))
+  (and (open-stream-p (cross-duplex-in s))
+       (open-stream-p (cross-duplex-out s))))
+
+(defmethod close :before ((s cross-mem-duplex) &key &allow-other-keys)
+  (ignore-errors (close (cross-duplex-out s)))
+  (ignore-errors (close (cross-duplex-in s))))
+
+(defun make-cross-stream-pair ()
+  (let* ((in-a (make-instance 'cross-mem-input))
+         (in-b (make-instance 'cross-mem-input))
+         (out-a (make-instance 'cross-mem-output :peer in-b))
+         (out-b (make-instance 'cross-mem-output :peer in-a)))
+    (values (make-instance 'cross-mem-duplex :in in-a :out out-a)
+            (make-instance 'cross-mem-duplex :in in-b :out out-b))))
+
+(defun cross-tls-e2e (client-protocols server-protocols &key verify)
+  "Perform TLS handshake + one request/response over an in-memory stream pair.
+Returns T on success."
+  (multiple-value-bind (client-stream server-stream)
+      (make-cross-stream-pair)
+    (let ((server-error nil)
+          (server-done (bordeaux-threads:make-semaphore)))
+      (bordeaux-threads:make-thread
+       (lambda ()
+         (unwind-protect
+              (handler-case
+                  (let ((sctx (make-cross-server-context :protocols server-protocols)))
+                    (cl-ssl:tls-handshake sctx server-stream :server)
+                    (let ((data (cl-ssl:tls-receive-application-data sctx)))
+                      (unless (equalp data (cross-utf8 "ping"))
+                        (error "server got ~S" data))
+                      (cl-ssl:tls-send-application-data sctx (cross-utf8 "pong"))))
+                (error (e)
+                  (setf server-error e)))
+           (ignore-errors (close server-stream))
+           (bordeaux-threads:signal-semaphore server-done))))
+      (unwind-protect
+           (handler-case
+               (let ((cctx (make-cross-client-context :protocols client-protocols
+                                                     :verify verify)))
+                 (cl-ssl:tls-handshake cctx client-stream :client)
+                 (cl-ssl:tls-send-application-data cctx (cross-utf8 "ping"))
+                 (let ((resp (cl-ssl:tls-receive-application-data cctx)))
+                   (bordeaux-threads:wait-on-semaphore server-done)
+                   (when server-error
+                     (error "Server thread failed: ~A" server-error))
+                   (equalp resp (cross-utf8 "pong"))))
+             (error (e)
+               (ignore-errors (close client-stream))
+               (bordeaux-threads:wait-on-semaphore server-done)
+               (error e)))
+        (ignore-errors (close client-stream))))))
+
+(test tls13-handshake-and-data-exchange
+  (dolist (backend '(:lisp :ffi))
+    (with-ssl-backend (backend)
+      (is (cross-tls-e2e '(:tls-1.2 :tls-1.3) '(:tls-1.2 :tls-1.3))))))
+
+(test tls12-handshake-and-data-exchange
+  (dolist (backend '(:lisp :ffi))
+    (with-ssl-backend (backend)
+      (is (cross-tls-e2e '(:tls-1.2) '(:tls-1.2))))))
+
+(test tls13-handshake-with-hostname-verification
+  (dolist (backend '(:lisp :ffi))
+    (with-ssl-backend (backend)
+      (is (cross-tls-e2e '(:tls-1.2 :tls-1.3) '(:tls-1.2 :tls-1.3) :verify t)))))

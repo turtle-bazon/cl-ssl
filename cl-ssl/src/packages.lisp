@@ -25,6 +25,7 @@
            #:tls-context
            #:tls-context-p
            #:tls-context-certificate
+           #:tls-context-certificate-bytes
            #:tls-context-private-key
            #:tls-context-private-key-plist
            #:tls-context-protocols

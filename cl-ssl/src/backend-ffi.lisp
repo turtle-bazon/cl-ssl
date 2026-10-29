@@ -121,13 +121,16 @@
       ffi-ctx))
   (tls-context-ffi-ctx ctx))
 
+(defparameter *ffi-cert-der-cache* (make-hash-table :test #'equal))
+
 (defun tls-context-load-certificate (ctx cert-path)
   (let ((path (namestring cert-path)))
     (setf (tls-context-certificate ctx) path)
     (when (tls-context-ffi-ctx ctx)
       (cl-ssl-ffi:context-set-certificate-file (tls-context-ffi-ctx ctx) path))
-    ;; Store DER bytes for consumers (e.g. QUIC) that need the certificate
-    ;; in memory, mirroring the pure-CL backend.
+    ;; Cache DER bytes for consumers (e.g. QUIC) that need the certificate
+    ;; in memory, mirroring the pure-CL backend, without clobbering the path
+    ;; used by %ensure-ffi-ctx to load the certificate into OpenSSL.
     (ignore-errors
       (let* ((pkg (find-package :cl-ssl.x509))
              (pem-decode (and pkg (find-symbol "PEM-DECODE" pkg))))
@@ -138,7 +141,7 @@
                    (der (funcall (symbol-function pem-decode) bytes)))
               (declare (ignore _))
               (when der
-                (setf (tls-context-certificate ctx) der)))))))
+                (setf (gethash path *ffi-cert-der-cache*) der)))))))
     ctx))
 
 (defun tls-context-load-private-key (ctx key-path)
@@ -153,6 +156,7 @@
              (parse (and pkg (find-symbol "PARSE-PRIVATE-KEY" pkg)))
              (crypto (find-package :cl-ssl.crypto))
              (make-rsa (and crypto (find-symbol "MAKE-RSA-PRIVATE-KEY" crypto))))
+        (declare (ignore make-rsa))
         (when (and parse make-rsa)
           (with-open-file (stream key-path :element-type '(unsigned-byte 8))
             (let* ((bytes (make-array (file-length stream) :element-type '(unsigned-byte 8)))
@@ -160,12 +164,7 @@
                    (parsed (funcall (symbol-function parse) bytes)))
               (declare (ignore _))
               (when parsed
-                (setf (tls-context-private-key-plist ctx) parsed)
-                (when (eq (getf parsed :type) :rsa)
-                  (setf (tls-context-private-key ctx)
-                        (apply (symbol-function make-rsa)
-                               (mapcar (lambda (k) (getf parsed k))
-                                       '(:n :e :d :p :q :d-p :d-q :q-inv)))))))))))
+                (setf (tls-context-private-key-plist ctx) parsed)))))))
     ctx))
 
 (defun tls-context-load-ca-certificates (ctx path)
@@ -799,3 +798,21 @@ the buffered stream around each step, which keeps the SSL cursor in OpenSSL."
                        :message (format nil "TLS read error ~A: ~A" code
                                         (ignore-errors
                                          (cl-ssl-ffi::collect-error-info)))))))))))))
+
+
+(defun tls-context-certificate-bytes (ctx)
+  "Return the certificate as DER bytes, reading/parsing the PEM file if needed."
+  (or (gethash (tls-context-certificate ctx) *ffi-cert-der-cache*)
+      (ignore-errors
+        (let* ((path (tls-context-certificate ctx))
+               (pkg (find-package :cl-ssl.x509))
+               (pem-decode (and pkg (find-symbol "PEM-DECODE" pkg))))
+          (when (and path pem-decode)
+            (with-open-file (stream path :element-type '(unsigned-byte 8))
+              (let* ((bytes (make-array (file-length stream) :element-type '(unsigned-byte 8)))
+                     (_ (read-sequence bytes stream))
+                     (der (funcall (symbol-function pem-decode) bytes)))
+                (declare (ignore _))
+                (when der
+                  (setf (gethash path *ffi-cert-der-cache*) der)
+                  der))))))))
