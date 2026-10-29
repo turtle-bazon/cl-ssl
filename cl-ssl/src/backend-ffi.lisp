@@ -285,9 +285,16 @@ it reports for the handshake state."
   (declare (ignore record))
   (tls-receive-application-data ctx))
 
+(defparameter *tls-stream-max-record* 16384)
+
 (defclass tls-stream (trivial-gray-streams:fundamental-binary-input-stream
                       trivial-gray-streams:fundamental-binary-output-stream)
   ((context :initarg :context :reader tls-stream-context)
+   (in-buffer :initform nil)
+   (in-pos :initform 0)
+   (eof-p :initform nil)
+   (out-buffer :initform (make-array 16 :element-type (quote (unsigned-byte 8))
+                                     :adjustable t :fill-pointer 0))
    (closed-p :initform nil)))
 
 (defun make-tls-stream (ctx)
@@ -299,20 +306,88 @@ it reports for the handshake state."
           (list* (quote unwind-protect) (cons (quote progn) body)
                  (list (list (quote when) (list (quote open-stream-p) v) (list (quote close) v)))))))
 
+(defun %ffi-tls-stream-flush-out (stream)
+  (with-slots (context out-buffer) stream
+    (when (plusp (length out-buffer))
+      (tls-send-application-data context out-buffer)
+      (setf (fill-pointer out-buffer) 0))))
+
+(defmethod trivial-gray-streams:stream-write-byte ((stream tls-stream) byte)
+  (with-slots (out-buffer closed-p) stream
+    (when closed-p (error (quote stream-error) :stream stream))
+    (vector-push-extend byte out-buffer)
+    (when (>= (length out-buffer) *tls-stream-max-record*)
+      (%ffi-tls-stream-flush-out stream)))
+  byte)
+
 (defmethod trivial-gray-streams:stream-write-sequence ((stream tls-stream) seq start end &key)
-  (tls-send-application-data (tls-stream-context stream) seq :start (or start 0) :end (or end (length seq)))
+  (%ffi-tls-stream-flush-out stream)
+  (let ((end (or end (length seq))))
+    (if (and (vectorp seq) (typep seq (quote (vector (unsigned-byte 8)))))
+        (when (> end start)
+          (tls-send-application-data (tls-stream-context stream) seq
+                                     :start start :end end))
+        (loop for i from start below end
+              do (stream-write-byte stream (elt seq i)))))
   seq)
 
+(defmethod trivial-gray-streams:stream-force-output ((stream tls-stream))
+  (%ffi-tls-stream-flush-out stream)
+  nil)
+
+(defmethod trivial-gray-streams:stream-finish-output ((stream tls-stream))
+  (%ffi-tls-stream-flush-out stream)
+  nil)
+
+(defun %ffi-tls-stream-refill (stream)
+  (with-slots (context in-buffer in-pos eof-p) stream
+    (loop
+      (let ((plain (tls-receive-application-data context)))
+        (cond
+          ((null plain)
+           (setf eof-p t)
+           (return nil))
+          ((plusp (length plain))
+           (setf in-buffer plain in-pos 0)
+           (return t)))))))
+
+(defmethod trivial-gray-streams:stream-read-byte ((stream tls-stream))
+  (with-slots (in-buffer in-pos eof-p) stream
+    (loop
+      (cond (eof-p (return :eof))
+            ((null in-buffer)
+             (unless (%ffi-tls-stream-refill stream) (return :eof)))
+            ((< in-pos (length in-buffer))
+             (return (prog1 (aref in-buffer in-pos) (incf in-pos))))
+            (t (setf in-buffer nil))))))
+
 (defmethod trivial-gray-streams:stream-read-sequence ((stream tls-stream) seq start end &key)
-  (let ((data (tls-receive-application-data (tls-stream-context stream) (- (or end (length seq)) (or start 0)))))
-    (if data
-        (progn (replace seq data :start1 (or start 0)) (length data))
-        0)))
+  (loop with index = start
+        do (cond
+             ((>= index end) (return index))
+             ((slot-value stream (quote eof-p)) (return index))
+             ((slot-value stream (quote in-buffer))
+              (with-slots (in-buffer in-pos) stream
+                (let* ((avail (- (length in-buffer) in-pos))
+                       (want (- end index))
+                       (n (min avail want)))
+                  (replace seq in-buffer :start1 index :start2 in-pos
+                                         :end2 (+ in-pos n))
+                  (incf index n)
+                  (incf in-pos n)
+                  (when (>= in-pos (length in-buffer))
+                    (setf (slot-value stream (quote in-buffer)) nil)))))
+             (t
+              (unless (%ffi-tls-stream-refill stream) (return index))))))
+
+(defmethod trivial-gray-streams:stream-listen ((stream tls-stream))
+  (not (null (slot-value stream (quote in-buffer)))))
 
 (defmethod close ((stream tls-stream) &key abort)
   (declare (ignore abort))
   (unless (slot-value stream (quote closed-p))
     (setf (slot-value stream (quote closed-p)) t)
+    (%ffi-tls-stream-flush-out stream)
     (tls-close (tls-stream-context stream)))
   t)
 
