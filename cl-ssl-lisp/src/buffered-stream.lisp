@@ -21,13 +21,17 @@
 
 (in-package #:cl-ssl)
 
-(define-condition tls-need-more-input (error)
+(define-condition tls-error (error)
+  ((message :initarg :message :reader tls-error-message :initform nil))
+  (:report (lambda (c s) (format s "TLS error: ~A" (tls-error-message c)))))
+
+(define-condition tls-need-more-input (tls-error)
   ((stream :initarg :stream :reader tls-need-more-input-stream))
   (:report (lambda (c s)
              (declare (ignore c))
              (format s "TLS: the peer has not sent the next record yet"))))
 
-(define-condition tls-peer-closed (error)
+(define-condition tls-peer-closed (tls-error)
   ((what :initarg :what :reader tls-peer-closed-what))
   (:report (lambda (c s)
              (format s "Connection closed while reading ~A"
