@@ -14,7 +14,7 @@
 ;;; Unified API surface:
 ;;;
 ;;;  Context:
-;;;    (make-tls-context &key certificate private-key protocols cipher-suites
+;;;    (make-tls-context &key certificate private-key protocols min-version max-version cipher-suites
 ;;;                          alpn-protocols hostname verify-mode
 ;;;                          ca-certificates ca-file ca-path session-cache method)
 ;;;      certificate/private-key may be pathnames or NIL. ca-certificates is a

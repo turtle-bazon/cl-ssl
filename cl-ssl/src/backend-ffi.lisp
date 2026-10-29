@@ -33,12 +33,27 @@
    :session-cache (make-hash-table :test (quote equal))))
 
 (defun make-tls-context (&key certificate private-key
-                              (protocols (quote (:tls-1.2 :tls-1.3)))
+                              protocols
+                              min-version max-version
                               cipher-suites alpn-protocols hostname
                               verify-mode ca-certificates ca-file ca-path
                               session-cache method)
   (declare (ignore method))
-  (let ((ctx (%make-tls-context-ffi
+  (let* ((protocols (or (when (or min-version max-version)
+                          (let ((mn (cond ((keywordp min-version)
+                                           (case min-version (:tls-1.0 #x0301) (:tls-1.1 #x0302)
+                                                             (:tls-1.2 #x0303) (:tls-1.3 #x0304) (t #x0303)))
+                                         ((integerp min-version) min-version)
+                                         (t #x0303)))
+                                (mx (cond ((keywordp max-version)
+                                           (case max-version (:tls-1.0 #x0301) (:tls-1.1 #x0302)
+                                                             (:tls-1.2 #x0303) (:tls-1.3 #x0304) (t #x0304)))
+                                         ((integerp max-version) max-version)
+                                         (t #x0304))))
+                            (cl-ssl:versions->protocols mn mx)))
+                      protocols
+                      '(:tls-1.2 :tls-1.3)))
+         (ctx (%make-tls-context-ffi
               :protocols (copy-list protocols)
               :cipher-suites (when cipher-suites (copy-list cipher-suites))
               :alpn-protocols (when alpn-protocols (copy-list alpn-protocols))
