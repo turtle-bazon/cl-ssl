@@ -163,6 +163,14 @@
   (and (open-stream-p (cross-duplex-in s))
        (open-stream-p (cross-duplex-out s))))
 
+(defmethod close :before ((s cross-mem-output) &key &allow-other-keys)
+  (let ((peer (cross-peer-of s)))
+    (with-slots (buffer lock condvar eofp) peer
+      (declare (ignore buffer))
+      (bordeaux-threads:with-lock-held (lock)
+        (setf eofp t)
+        (bordeaux-threads:condition-notify condvar)))))
+
 (defmethod close :before ((s cross-mem-duplex) &key &allow-other-keys)
   (ignore-errors (close (cross-duplex-out s)))
   (ignore-errors (close (cross-duplex-in s))))
@@ -316,3 +324,58 @@ Returns T on success."
   (dolist (backend '(:lisp :ffi))
     (with-ssl-backend (backend)
       (is (cross-tls-session-ticket-exchange)))))
+
+(defun cross-tls-multi-record-exchange (&key (protocols nil))
+  "Send several records and verify the server echoes each one."
+  (multiple-value-bind (client-stream server-stream)
+      (make-cross-stream-pair)
+    (let ((server-error nil)
+          (server-done (bordeaux-threads:make-semaphore)))
+      (bordeaux-threads:make-thread
+       (lambda ()
+         (unwind-protect
+              (handler-case
+                  (let ((sctx (make-cross-server-context :protocols protocols)))
+                    (cl-ssl:tls-handshake sctx server-stream :server)
+                    (loop for data = (cl-ssl:tls-receive-application-data sctx)
+                          while data do
+                            (cl-ssl:tls-send-application-data sctx data)
+                            (when (equalp data (cross-utf8 "END"))
+                              (return))))
+                (error (e) (setf server-error e)))
+           (ignore-errors (close server-stream))
+           (bordeaux-threads:signal-semaphore server-done))))
+      (unwind-protect
+           (handler-case
+               (let ((cctx (make-cross-client-context :protocols protocols)))
+                 (cl-ssl:tls-handshake cctx client-stream :client)
+                 (cl-ssl:tls-send-application-data cctx (cross-utf8 "one"))
+                 (cl-ssl:tls-send-application-data cctx (cross-utf8 "two"))
+                 (cl-ssl:tls-send-application-data cctx (cross-utf8 "END"))
+                 (let ((acc (make-array 0 :element-type '(unsigned-byte 8)
+                                         :adjustable t :fill-pointer 0))
+                       (expected 9))
+                   (loop while (< (fill-pointer acc) expected) do
+                     (let ((data (cl-ssl:tls-receive-application-data cctx)))
+                       (when data
+                         (loop for b across data do (vector-push-extend b acc)))))
+                   (bordeaux-threads:wait-on-semaphore server-done)
+                   (when server-error
+                     (error "Server thread failed: ~A" server-error))
+                   (equalp acc (cross-utf8 "onetwoEND"))))
+             (error (e)
+               (ignore-errors (close client-stream))
+               (bordeaux-threads:wait-on-semaphore server-done)
+               (error e)))
+        (ignore-errors (close client-stream))))))
+
+(test tls13-multi-record-exchange
+  (dolist (backend '(:lisp :ffi))
+    (with-ssl-backend (backend)
+      (is (cross-tls-multi-record-exchange :protocols '(:tls-1.3))))))
+
+(test tls12-multi-record-exchange
+  (dolist (backend '(:lisp :ffi))
+    (with-ssl-backend (backend)
+      (is (cross-tls-multi-record-exchange :protocols '(:tls-1.2))))))
+
