@@ -828,28 +828,10 @@ the buffered stream around each step, which keeps the SSL cursor in OpenSSL."
     (unless conn (error 'tls-io-error :message "TLS not handshaked"))
     (unless (cl-ssl-ffi:ssl-new-session-ticket conn)
       (error 'tls-io-error :message "Failed to queue session ticket"))
-    ;; Force OpenSSL to emit the queued post-handshake ticket. A one-byte
-    ;; application write is the smallest I/O operation that does so; the
-    ;; client consumes and discards it in tls13-recv-new-session-ticket.
-    ;; OpenSSL only emits the queued NewSessionTicket on an I/O operation.
-    ;; A zero-byte write does not flush it; a one-byte application write is
-    ;; the smallest operation that does.  The client consumes and discards
-    ;; this byte in tls13-recv-new-session-ticket.
-    ;; Prefer a clean shutdown flush.  OpenSSL queues the ticket and emits
-    ;; it with the close_notify; quiet shutdown keeps us from waiting for
-    ;; the peer's reply.  If that does not finish promptly, fall back to the
-    ;; one-byte write, which is known to flush it.
-    (let ((flushed nil))
-      (handler-case
-          (sb-ext:with-timeout 1
-            (ignore-errors (cl-ssl-ffi:ssl-set-quiet-shutdown conn 1))
-            (ignore-errors (cl-ssl-ffi:ssl-shutdown conn))
-            (setf flushed t))
-        (sb-ext:timeout () nil))
-      (unless flushed
-        (cffi:with-foreign-object (buf :unsigned-char 1)
-          (setf (cffi:mem-ref buf :unsigned-char 0) 0)
-          (ignore-errors (cl-ssl-ffi:ssl-write conn buf 1)))))
+    ;; Drive the already-complete handshake so OpenSSL emits the queued
+    ;; post-handshake NewSessionTicket, without an application-data write or a
+    ;; connection shutdown.
+    (ignore-errors (cl-ssl-ffi:ssl-do-handshake conn))
     (let* ((session (cl-ssl-ffi:ssl-get-session conn))
            (ticket (cl-ssl-ffi:ssl-session-ticket session)))
       (when session (cl-ssl-ffi:ssl-session-up-ref-raw session))
