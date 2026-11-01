@@ -882,3 +882,46 @@ the buffered stream around each step, which keeps the SSL cursor in OpenSSL."
 (defun tls-context-session-cache-lock (ctx)
   (declare (ignore ctx))
   (bordeaux-threads:make-lock "ffi-session-cache"))
+
+
+(defun tls13-early-data-available-p (ctx)
+  "T when the peer's early data can be read on CTX."
+  (let ((conn (tls-context-ffi-conn ctx)))
+    (and conn (not (zerop (cl-ssl-ffi:ssl-in-early-data-p conn))))))
+
+(defun tls13-early-data-status (ctx)
+  "OpenSSL early data status for CTX."
+  (let ((conn (tls-context-ffi-conn ctx)))
+    (when conn (cl-ssl-ffi:ssl-get-early-data-status conn))))
+
+(defun tls13-read-early-data (ctx buffer)
+  "Read early data into BUFFER (a (unsigned-byte 8) vector).  Returns
+(values bytes-read status) where STATUS is :SUCCESS, :WANT-READ,
+:WANT-WRITE, :REJECTED or :ERROR."
+  (let ((conn (tls-context-ffi-conn ctx)))
+    (unless conn (return-from tls13-read-early-data (values 0 :error)))
+    (cffi:with-foreign-object (buf :unsigned-char (length buffer))
+      (multiple-value-bind (rc nread)
+          (cl-ssl-ffi:ssl-read-early-data conn buf (length buffer))
+        (dotimes (i nread)
+          (setf (aref buffer i) (cffi:mem-ref buf :unsigned-char i)))
+        (values nread
+                (cond ((= rc 1) :success)
+                      ((= rc 0) :rejected)
+                      ((= rc -1) :want-read)
+                      (t :error)))))))
+
+(defun tls13-write-early-data (ctx buffer)
+  "Write BUFFER as TLS 1.3 early data.  Returns (values bytes-written status)."
+  (let ((conn (tls-context-ffi-conn ctx)))
+    (unless conn (return-from tls13-write-early-data (values 0 :error)))
+    (cffi:with-foreign-object (buf :unsigned-char (length buffer))
+      (dotimes (i (length buffer))
+        (setf (cffi:mem-ref buf :unsigned-char i) (aref buffer i)))
+      (multiple-value-bind (rc nwritten)
+          (cl-ssl-ffi:ssl-write-early-data conn buf (length buffer))
+        (values nwritten
+                (cond ((= rc 1) :success)
+                      ((= rc 0) :rejected)
+                      ((= rc -1) :want-write)
+                      (t :error)))))))
