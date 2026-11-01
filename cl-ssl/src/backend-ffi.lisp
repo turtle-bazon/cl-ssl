@@ -84,6 +84,9 @@
     (:fail-if-no-peer-cert (logior cl-ssl-ffi:+verify-peer+ cl-ssl-ffi:+verify-fail-if-no-peer-cert+))
     (otherwise cl-ssl-ffi:+verify-none+)))
 
+(defvar *max-early-data* 0
+  "Maximum TLS 1.3 early data (0-RTT) bytes allowed.  0 disables 0-RTT.")
+
 (defun %ensure-ffi-ctx (ctx &key (method :client))
   (unless (tls-context-ffi-ctx ctx)
     (let* ((verify (%ffi-verify-mode (tls-context-verify-mode ctx)))
@@ -110,6 +113,8 @@
       (when (tls-context-protocols ctx)
         (multiple-value-bind (min max) (protocols->min-max-version (tls-context-protocols ctx))
           (ignore-errors (cl-ssl-ffi:context-set-min-version ffi-ctx min))
+          (when (and *max-early-data* (plusp *max-early-data*))
+            (ignore-errors (cl-ssl-ffi:ssl-ctx-set-max-early-data ffi-ctx *max-early-data*)))
           (ignore-errors (cl-ssl-ffi:context-set-max-version ffi-ctx max))))
       ;; Apply cipher suites (best effort; ffi may not expose setter for TLS1.3 ciphersuites)
       (when (tls-context-cipher-suites ctx)

@@ -396,3 +396,25 @@ OpenSSL drives this as server side ALPN; the client-side API has no callback."
 
 (defun ssl-set-quiet-shutdown (conn mode)
   (ssl-set-quiet-shutdown-raw (ssl-connection-pointer conn) mode))
+
+(defun ssl-in-early-data-p (conn)
+  (= 1 (ssl-in-early-data-raw (ssl-connection-pointer conn))))
+
+(defun ssl-get-early-data-status (conn)
+  (ssl-get-early-data-status-raw (ssl-connection-pointer conn)))
+
+(defun ssl-set-max-early-data (conn max-bytes)
+  (ssl-set-max-early-data-raw (ssl-connection-pointer conn) max-bytes))
+
+(defun ssl-ctx-set-max-early-data (ctx max-bytes)
+  (ssl-ctx-set-max-early-data-raw ctx max-bytes))
+
+(defun ssl-read-early-data (conn buf size)
+  (cffi:with-foreign-object (readbytes :size-t)
+    (let ((rc (ssl-read-early-data-raw (ssl-connection-pointer conn) buf size readbytes)))
+      (values rc (cffi:mem-ref readbytes :size-t)))))
+
+(defun ssl-write-early-data (conn buf size)
+  (cffi:with-foreign-object (written :size-t)
+    (let ((rc (ssl-write-early-data-raw (ssl-connection-pointer conn) buf size written)))
+      (values rc (cffi:mem-ref written :size-t)))))

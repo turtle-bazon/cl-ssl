@@ -471,6 +471,32 @@ BIO_meth_set-write-ex."
 (defcfun ("SSL_do_handshake" ssl-do-handshake-raw) :int
   (ssl ssl-pointer))
 
+(defcfun ("SSL_read_early_data" ssl-read-early-data-raw) :int
+  (ssl ssl-pointer)
+  (buf :pointer)
+  (num :int)
+  (readbytes :pointer))
+
+(defcfun ("SSL_write_early_data" ssl-write-early-data-raw) :int
+  (ssl ssl-pointer)
+  (buf :pointer)
+  (num :int)
+  (written :pointer))
+
+(defcfun ("SSL_in_early_data" ssl-in-early-data-raw) :int
+  (ssl ssl-pointer))
+
+(defcfun ("SSL_get_early_data_status" ssl-get-early-data-status-raw) :int
+  (ssl ssl-pointer))
+
+(defcfun ("SSL_CTX_set_max_early_data" ssl-ctx-set-max-early-data-raw) :int
+  (ctx ssl-ctx)
+  (max_early_data :unsigned-int))
+
+(defcfun ("SSL_set_max_early_data" ssl-set-max-early-data-raw) :int
+  (ssl ssl-pointer)
+  (max_early_data :unsigned-int))
+
 (defcfun ("SSL_get_error" ssl-get-error-raw) :int
   (ssl ssl-pointer)
   (ret :int))
