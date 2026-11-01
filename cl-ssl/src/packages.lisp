@@ -116,6 +116,10 @@
            #:tls12-store-session
            #:tls-context-write-state
            #:tls13-send-new-session-ticket
+           #:tls13-read-early-data
+           #:tls13-write-early-data
+           #:tls13-early-data-available-p
+           #:tls13-early-data-status
            #:tls-context-preferred-group
            #:tls12-lookup-session
            #:tls-client-progress-of
