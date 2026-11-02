@@ -116,6 +116,7 @@
            #:tls12-store-session
            #:tls-context-write-state
            #:tls13-send-new-session-ticket
+           #:*max-early-data*
            #:tls13-read-early-data
            #:tls13-write-early-data
            #:tls13-early-data-available-p

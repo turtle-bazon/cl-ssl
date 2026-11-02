@@ -96,6 +96,14 @@
            #:ssl-session-ticket
            #:ssl-do-handshake
            #:with-ssl-connection)
+  
+  ;; Early data (0-RTT)
+  (:export #:ssl-in-early-data-p
+           #:ssl-get-early-data-status
+           #:ssl-set-max-early-data
+           #:ssl-ctx-set-max-early-data
+           #:ssl-read-early-data
+           #:ssl-write-early-data)
 
   ;; BIO (for custom I/O)
   (:export #:bio-new
