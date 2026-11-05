@@ -196,6 +196,14 @@ and holds the four words of (B * H * x^(8*(15-J))) in GF(2^128)."
 ;; connection; keying on the full 128-bit H avoids per-record rebuilds.
 (defvar *ghash-table-cache* (%make-sync-cache :test 'equal))
 
+(defparameter +ghash-table-cache-cap+ 1024
+  "Entries before the GHASH table cache is flushed wholesale.
+
+Each entry is a 16*256*4-word table (64 KiB), and every connection derives
+its own H, so the cache is bounded rather than growing with the connection
+count. Flushing costs one rebuild per active key on its next record; leaving
+it unbounded leaked ~130 MB per 500 TLS connections and exhausted the heap.")
+
 ;;; Per-key GCM session data: H = AES-ECB(KEY, 0^128) and its GHASH table.
 ;;; Memoized by EQ on the key array (weak: entries vanish when a connection
 ;;; drops its key), so each connection pays the one-time cost on its first
@@ -210,11 +218,12 @@ and holds the four words of (B * H * x^(8*(15-J))) in GF(2^128)."
     (if hit
         (values (the (simple-array (unsigned-byte 8) (*)) (car hit))
                 (the (simple-array (unsigned-byte 32) (*)) (cdr hit)))
-        (let* ((h (compute-aes-ecb-block
-                   key (make-array 16 :element-type '(unsigned-byte 8))))
-               (tab (ghash-init h)))
-          (setf (gethash key *gcm-session-cache*) (cons h tab))
-          (values h tab)))))
+        (let ((h (compute-aes-ecb-block
+                  key (make-array 16 :element-type '(unsigned-byte 8)))))
+          ;; TAB stays NIL: the PCLMULQDQ path used on x86-64 does not need
+          ;; the 16x256 table, and building it eagerly cost 64 KiB per key.
+          (setf (gethash key *gcm-session-cache*) (cons h nil))
+          (values h nil)))))
 
 ;;; Per-thread scratch for the TLS 1.3 fast record path: [0..16)=J0,
 ;;; [16..21)=AAD, [21..37)=CTR counter block, plus a 16-byte ECB block.
@@ -260,8 +269,12 @@ use for this H and caching it thereafter. Returns the flat table array."
   (let ((k (list (read-u32be h 0) (read-u32be h 4)
                  (read-u32be h 8) (read-u32be h 12))))
     (or (gethash k *ghash-table-cache*)
-        (setf (gethash k *ghash-table-cache*)
-              (build-ghash-tables (first k) (second k) (third k) (fourth k))))))
+        (progn
+          (when (>= (hash-table-count *ghash-table-cache*)
+                    +ghash-table-cache-cap+)
+            (clrhash *ghash-table-cache*))
+          (setf (gethash k *ghash-table-cache*)
+                (build-ghash-tables (first k) (second k) (third k) (fourth k)))))))
 
 (declaim (inline ghash-multiply-table))
 (defun ghash-multiply-table (x tab &optional (x-off 0))
@@ -434,14 +447,13 @@ as (values z0 z1 z2 z3)."
                  aad (if aad (coerce aad '(simple-array (unsigned-byte 8) (*))) #())))
         (ct (if (typep ciphertext '(simple-array (unsigned-byte 8) (*)))
                 ciphertext (coerce ciphertext '(simple-array (unsigned-byte 8) (*))))))
-    (let* ((tab (ghash-init h))
-           (ct-len (min (- end ct-start) (- (length ct) ct-start))))
+    (let ((ct-len (min (- end ct-start) (- (length ct) ct-start))))
       (multiple-value-bind (z0 z1 z2 z3)
           (if (and *pclmul-gcm-enabled*
                    (%pclmul-available-p)
                    (>= ct-len 16))
               (%ghash-words-pclmul h aad ct ct-start ct-len)
-              (%ghash-words tab aad ct ct-start ct-len))
+              (%ghash-words (ghash-init h) aad ct ct-start ct-len))
         (let ((out (make-array 16 :element-type '(unsigned-byte 8))))
           (declare (type (simple-array (unsigned-byte 8) (*)) out))
           (ghash-write-y out z0 z1 z2 z3)
@@ -453,6 +465,12 @@ as (values z0 z1 z2 z3)."
 ;;; REINITIALIZE-INSTANCE, eliminating the per-record key-expansion cost of
 ;;; IRONCLAD:MAKE-CIPHER.
 (defvar *aes-ecb-cipher-cache* nil)
+(defparameter +aes-ecb-cipher-cache-cap+ 512
+  "Entries before a thread's ECB cipher cache is flushed wholesale.
+
+The cache holds each connection's derived key (the cipher keeps the key
+schedule, and the entry is a strong reference), so unbounded growth kept
+every GCM session key alive and leaked memory with the connection count.")
 
 (defun get-ecb-cipher (key)
   "Return an ECB-mode AES cipher for KEY, caching the key schedule per thread."
@@ -461,8 +479,12 @@ as (values z0 z1 z2 z3)."
   (unless *aes-ecb-cipher-cache*
     (setf *aes-ecb-cipher-cache* (%make-sync-cache :test 'equalp)))
   (or (gethash key *aes-ecb-cipher-cache*)
-      (setf (gethash key *aes-ecb-cipher-cache*)
-            (ironclad-unsafe:make-cipher :aes :mode :ecb :key key))))
+      (progn
+        (when (>= (hash-table-count *aes-ecb-cipher-cache*)
+                  +aes-ecb-cipher-cache-cap+)
+          (clrhash *aes-ecb-cipher-cache*))
+        (setf (gethash key *aes-ecb-cipher-cache*)
+              (ironclad-unsafe:make-cipher :aes :mode :ecb :key key)))))
 
 (defun compute-aes-ecb-block (key block)
   "Encrypt a single 16-byte block with AES-ECB (cached key schedule)."
@@ -916,6 +938,9 @@ RIGHTMOST 8 bytes of the 12-byte block)."
 (defparameter *pclmul-cal* :unknown)
 
 (defvar *ghash-hw-key-cache* (%make-sync-cache :test #'equal))
+(defparameter +ghash-hw-key-cache-cap+ 4096
+  "Entries before the hardware GHASH prep cache is flushed. Small entries,
+but still keyed by per-connection material.")
 
 ;;; Pre-allocated scratch buffers for the PCLMULQDQ GHASH path used by
 ;;; ghash() and gcm-compute-tag. Mirrors the *tls13-scratch* pattern from
@@ -954,10 +979,14 @@ RIGHTMOST 8 bytes of the 12-byte block)."
                  (aref h 8) (aref h 9) (aref h 10) (aref h 11)
                  (aref h 12) (aref h 13) (aref h 14) (aref h 15))))
     (or (gethash k *ghash-hw-key-cache*)
-        (setf (gethash k *ghash-hw-key-cache*)
-              (let ((hp (make-array 16 :element-type '(unsigned-byte 8))))
-                (dotimes (i 16 hp)
-                  (setf (aref hp i) (%ghash-revb (aref h i)))))))))
+        (progn
+          (when (>= (hash-table-count *ghash-hw-key-cache*)
+                    +ghash-hw-key-cache-cap+)
+            (clrhash *ghash-hw-key-cache*))
+          (setf (gethash k *ghash-hw-key-cache*)
+                (let ((hp (make-array 16 :element-type '(unsigned-byte 8))))
+                  (dotimes (i 16 hp)
+                    (setf (aref hp i) (%ghash-revb (aref h i))))))))))
 
 (declaim (inline %ghash-xor-block!))
 (defun %ghash-xor-block! (acc src base)
@@ -1366,7 +1395,8 @@ value is WORK-OFFSET + ilen + 16."
                 (if (and *pclmul-gcm-enabled*
                          (%pclmul-available-p))
                     (%ghash-words-pclmul h sc buf o ilen 5 16)
-                    (%ghash-words tab sc buf o ilen 5 16 sc 37 sc 53))
+                    (%ghash-words (or tab (ghash-init h))
+                                  sc buf o ilen 5 16 sc 37 sc 53))
               (declare (type (unsigned-byte 32) g0 g1 g2 g3))
               (let ((ecb (get-ecb-cipher key)))
                 (declare (type (simple-array (unsigned-byte 8) (*)) blk))
