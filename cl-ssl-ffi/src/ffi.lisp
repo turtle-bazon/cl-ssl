@@ -37,6 +37,8 @@
 ;;; type resolution, and we quote the type keywords to keep them as literals.
 ;;; ---------------------------------------------------------------------------
 
+(defvar *late-bound-funcall-cache-lock*
+  (bordeaux-threads:make-lock "cl-ssl-ffi late-bound cache"))
 (defvar *late-bound-funcall-cache* (make-hash-table :test 'equal)
   "Cache of foreign function pointers for late-bound calls.")
 
@@ -53,9 +55,10 @@ ARG-SPECS is a list of (name type) pairs."
          (arg-vars (loop for i from 0 below (length arg-names)
                          collect (gensym (format nil "ARG~D" i)))))
     `(defun ,lisp-name ,arg-names
-       (let ((,ptr-var (or (gethash ,foreign-name *late-bound-funcall-cache*)
-                           (setf (gethash ,foreign-name *late-bound-funcall-cache*)
-                                 (cffi:foreign-symbol-pointer ,foreign-name)))))
+       (let ((,ptr-var (bordeaux-threads:with-lock-held (*late-bound-funcall-cache-lock*)
+                         (or (gethash ,foreign-name *late-bound-funcall-cache*)
+                             (setf (gethash ,foreign-name *late-bound-funcall-cache*)
+                                 (cffi:foreign-symbol-pointer ,foreign-name))))))
          (unless ,ptr-var
            (error "Foreign function ~A not found" ,foreign-name))
          ;; We bind args to gensyms so CFFI's macro never sees our parameter names

@@ -9,7 +9,8 @@
   :license "GPL-3.0"
   :author "cl-ssl-ffi contributors"
   :depends-on (:cl-ssl-conditions :cffi
-               :trivial-gray-streams)
+               :trivial-gray-streams
+               :bordeaux-threads)
   :serial t
   :components ((:module "src"
                 :serial t

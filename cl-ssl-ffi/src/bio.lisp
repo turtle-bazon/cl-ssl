@@ -17,6 +17,12 @@
   "Mapping from BIO pointer addresses to Lisp stream objects.
 Each entry is (stream read-fn write-fn).")
 
+(defvar *bio-streams-lock* (bordeaux-threads:make-lock "cl-ssl-ffi bio streams")
+  "The table above is shared by every TLS connection in every thread.")
+
+(defmacro with-bio-streams-lock (&body body)
+  `(bordeaux-threads:with-lock-held (*bio-streams-lock*) ,@body))
+
 (defstruct bio-state
   "State for a custom BIO bridging to a Lisp stream."
   (stream nil)
@@ -33,7 +39,7 @@ Each entry is (stream read-fn write-fn).")
 (defun %bio-write (b buf num)
   "The Lisp work behind both the int and the OpenSSL 3 write callbacks."
   (let* ((addr (pointer-address b))
-         (state (gethash addr *bio-streams*)))
+         (state (with-bio-streams-lock (gethash addr *bio-streams*))))
     (unless state
       (return-from %bio-write -1))
     (handler-case
@@ -49,7 +55,7 @@ Each entry is (stream read-fn write-fn).")
 (defun %bio-read (b buf num)
   "The Lisp work behind both the int and the OpenSSL 3 read callbacks."
   (let* ((addr (pointer-address b))
-         (state (gethash addr *bio-streams*)))
+         (state (with-bio-streams-lock (gethash addr *bio-streams*))))
     (unless state
       (return-from %bio-read -1))
     (handler-case
@@ -127,7 +133,7 @@ BIO_WRITE-EX-CALLBACK."
      (parg :pointer))
   "Callback for BIO control operations."
   (let* ((addr (pointer-address b))
-         (state (gethash addr *bio-streams*)))
+         (state (with-bio-streams-lock (gethash addr *bio-streams*))))
     (unless state
       (return-from bio-ctrl-callback 0))
     (case cmd
@@ -179,9 +185,9 @@ BIO_WRITE-EX-CALLBACK."
     ((b bio))
   "Callback for BIO destruction."
   (let* ((addr (pointer-address b))
-         (state (gethash addr *bio-streams*)))
+         (state (with-bio-streams-lock (gethash addr *bio-streams*))))
     (when state
-      (remhash addr *bio-streams*)))
+      (with-bio-streams-lock (remhash addr *bio-streams*))))
   1)
 
 ;;; ---------------------------------------------------------------------------
@@ -221,12 +227,21 @@ trampoline fails as a syscall instead of calling Lisp.")
 (defun %bio-callback (name)
   (cdr (assoc name (%bio-method-callbacks))))
 
+(defvar *bio-method-lock* (bordeaux-threads:make-lock "cl-ssl-ffi bio method")
+  "Concurrent first handshakes must not each build and overwrite the method.")
+
 (defun ensure-custom-bio-method ()
   "Ensure the custom BIO_METHOD is created."
   (unless *custom-bio-method*
-    (setf *custom-bio-method* (bio-meth-new #x001 "cl-ssl-ffi-bio"))
-    (%bio-method-callbacks)
-    (bio-meth-set-write *custom-bio-method* (%bio-callback :write))
+    (bordeaux-threads:with-lock-held (*bio-method-lock*)
+      (unless *custom-bio-method*
+        (%ensure-custom-bio-method))))
+  *custom-bio-method*)
+
+(defun %ensure-custom-bio-method ()
+  (setf *custom-bio-method* (bio-meth-new #x001 "cl-ssl-ffi-bio"))
+  (%bio-method-callbacks)
+  (bio-meth-set-write *custom-bio-method* (%bio-callback :write))
     (bio-meth-set-write-ex *custom-bio-method*
                            (%bio-callback :write-ex))
     (bio-meth-set-read *custom-bio-method* (%bio-callback :read))
@@ -234,7 +249,7 @@ trampoline fails as a syscall instead of calling Lisp.")
                           (%bio-callback :read-ex))
     (bio-meth-set-ctrl *custom-bio-method* (%bio-callback :ctrl))
     (bio-meth-set-create *custom-bio-method* (%bio-callback :create))
-    (bio-meth-set-destroy *custom-bio-method* (%bio-callback :destroy)))
+    (bio-meth-set-destroy *custom-bio-method* (%bio-callback :destroy))
   *custom-bio-method*)
 
 #+sbcl
@@ -251,7 +266,7 @@ its keys are BIO addresses from the dying process, and malloc reuse after
 restart could map a live BIO onto a stale entry."
     (setf *custom-bio-method* nil)
     (setf *bio-method-callbacks* nil)
-    (clrhash *bio-streams*)
+    (with-bio-streams-lock (clrhash *bio-streams*))
     (values))
   (pushnew 'reset-bio-foreign-state-for-save sb-ext:*save-hooks*))
 
@@ -262,11 +277,12 @@ When STREAM is provided, stores the stream mapping for callbacks."
   (ensure-custom-bio-method)
   (let ((b (bio-new-raw *custom-bio-method*)))
     (when stream
-      (setf (gethash (pointer-address b) *bio-streams*)
-            (make-bio-state :stream stream
-                            :read-fn (or read-fn #'default-bio-read)
-                            :write-fn (or write-fn #'default-bio-write)
-                            :ctrl-fn ctrl-fn)))
+      (with-bio-streams-lock
+        (setf (gethash (pointer-address b) *bio-streams*)
+              (make-bio-state :stream stream
+                              :read-fn (or read-fn #'default-bio-read)
+                              :write-fn (or write-fn #'default-bio-write)
+                              :ctrl-fn ctrl-fn))))
     b))
 
 (defun bio-free (b)

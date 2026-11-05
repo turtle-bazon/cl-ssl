@@ -22,6 +22,7 @@
            ;; context
            #:make-tls-context
            #:make-default-context
+           #:tls-context-share
            #:tls-context
            #:tls-context-p
            #:tls-context-certificate

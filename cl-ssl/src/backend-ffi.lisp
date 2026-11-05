@@ -77,6 +77,33 @@
          (setf (tls-context-ca-certificates ctx) ca-certificates))))
     ctx))
 
+(defun tls-context-share (template)
+  "A new per-connection context that reuses TEMPLATE's OpenSSL SSL_CTX.
+
+OpenSSL's SSL_CTX holds the certificate, key, protocol and ALPN
+configuration and is designed to be shared by every connection; only the
+SSL object, its BIOs and its handshake state are per-connection. Building a
+fresh SSL_CTX and re-reading the certificate and key for every accepted
+socket put file I/O and PEM parsing on the event-loop thread and serialised
+TLS handshakes. The clone below keeps the per-connection slots separate and
+points at the shared SSL_CTX."
+  (let ((ctx (%make-tls-context-ffi
+              :protocols (copy-list (tls-context-protocols template))
+              :cipher-suites (copy-list (tls-context-cipher-suites template))
+              :alpn-protocols (copy-list (tls-context-alpn-protocols template))
+              :verify-mode (tls-context-verify-mode template)
+              :ca-certificates (tls-context-ca-certificates template)
+              :ca-file (tls-context-ca-file template)
+              :ca-path (tls-context-ca-path template)
+              :hostname (tls-context-hostname template)
+              :session-cache (tls-context-session-cache template)
+              :certificate (tls-context-certificate template)
+              :private-key (tls-context-private-key template))))
+    ;; Initialise the shared SSL_CTX once, then let every clone use it.
+    (%ensure-ffi-ctx template :method :server)
+    (setf (tls-context-ffi-ctx ctx) (tls-context-ffi-ctx template))
+    ctx))
+
 (defun %ffi-verify-mode (mode)
   (case mode
     (:none cl-ssl-ffi:+verify-none+)
@@ -128,6 +155,10 @@
   (tls-context-ffi-ctx ctx))
 
 (defparameter *ffi-cert-der-cache* (make-hash-table :test #'equal))
+(defvar *ffi-cert-der-cache-lock* (bordeaux-threads:make-lock "cl-ssl cert der cache")
+  "Every worker may build its first TLS context at the same time.")
+(defmacro with-cert-der-cache-lock (&body body)
+  `(bordeaux-threads:with-lock-held (*ffi-cert-der-cache-lock*) ,@body))
 
 (defun tls-context-load-certificate (ctx cert-path)
   (let ((path (namestring cert-path)))
@@ -147,7 +178,7 @@
                    (der (funcall (symbol-function pem-decode) bytes)))
               (declare (ignore _))
               (when der
-                (setf (gethash path *ffi-cert-der-cache*) der)))))))
+                (with-cert-der-cache-lock (setf (gethash path *ffi-cert-der-cache*) der))))))))
     ctx))
 
 (defun tls-context-load-private-key (ctx key-path)
@@ -262,9 +293,7 @@
                (typep (tls-context-stream ctx) 'tls-buffered-stream))
       (ignore-errors (%drain-step-output ctx (tls-context-stream ctx))))
     (ignore-errors
-      (remhash (cffi:pointer-address (cl-ssl-ffi:ssl-connection-pointer
-                                      (tls-context-ffi-conn ctx)))
-               cl-ssl-ffi::*server-alpn-protocols*))
+      (cl-ssl-ffi:ssl-clear-server-alpn-protocols (tls-context-ffi-conn ctx)))
     (ignore-errors (cl-ssl-ffi:free-ssl-connection (tls-context-ffi-conn ctx)))
     (setf (tls-context-ffi-conn ctx) nil))
   (when (and ctx (tls-context-stream ctx))
@@ -810,7 +839,7 @@ the buffered stream around each step, which keeps the SSL cursor in OpenSSL."
 
 (defun tls-context-certificate-bytes (ctx)
   "Return the certificate as DER bytes, reading/parsing the PEM file if needed."
-  (or (gethash (tls-context-certificate ctx) *ffi-cert-der-cache*)
+  (or (with-cert-der-cache-lock (gethash (tls-context-certificate ctx) *ffi-cert-der-cache*))
       (ignore-errors
         (let* ((path (tls-context-certificate ctx))
                (pkg (find-package :cl-ssl.x509))
@@ -822,7 +851,7 @@ the buffered stream around each step, which keeps the SSL cursor in OpenSSL."
                      (der (funcall (symbol-function pem-decode) bytes)))
                 (declare (ignore _))
                 (when der
-                  (setf (gethash path *ffi-cert-der-cache*) der)
+                  (with-cert-der-cache-lock (setf (gethash path *ffi-cert-der-cache*) der))
                   der))))))))
 
 (defun %bytes->hex-string (bytes)
@@ -903,13 +932,18 @@ the buffered stream around each step, which keeps the SSL cursor in OpenSSL."
     (cffi:with-foreign-object (buf :unsigned-char (length buffer))
       (multiple-value-bind (rc nread)
           (cl-ssl-ffi:ssl-read-early-data conn buf (length buffer))
-        (dotimes (i nread)
-          (setf (aref buffer i) (cffi:mem-ref buf :unsigned-char i)))
-        (values nread
-                (cond ((= rc 1) :success)
-                      ((= rc 0) :rejected)
-                      ((= rc -1) :want-read)
-                      (t :error)))))))
+        ;; NREAD is only meaningful when OpenSSL actually produced data.
+        ;; WANT_READ and other outcomes may leave it unset (or larger than
+        ;; the buffer), and copying it blindly walked past the end of the
+        ;; vector - the crash that made every TLS 1.3 handshake drop.
+        (let ((n (if (= rc 1) (max 0 (min nread (length buffer))) 0)))
+          (dotimes (i n)
+            (setf (aref buffer i) (cffi:mem-ref buf :unsigned-char i)))
+          (values n
+                  (cond ((= rc 1) :success)
+                        ((= rc 0) :rejected)
+                        ((= rc -1) :want-read)
+                        (t :error))))))))
 
 (defun tls13-write-early-data (ctx buffer)
   "Write BUFFER as TLS 1.3 early data.  Returns (values bytes-written status)."
@@ -920,7 +954,7 @@ the buffered stream around each step, which keeps the SSL cursor in OpenSSL."
         (setf (cffi:mem-ref buf :unsigned-char i) (aref buffer i)))
       (multiple-value-bind (rc nwritten)
           (cl-ssl-ffi:ssl-write-early-data conn buf (length buffer))
-        (values nwritten
+        (values (if (= rc 1) (max 0 (min nwritten (length buffer))) 0)
                 (cond ((= rc 1) :success)
                       ((= rc 0) :rejected)
                       ((= rc -1) :want-write)

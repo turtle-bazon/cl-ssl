@@ -61,10 +61,15 @@ Result is cached in *openssl-version-num* after first call."
   (setq *ssl-initialized-p* t)
   (values))
 
+(defvar *ssl-init-lock* (bordeaux-threads:make-lock "cl-ssl-ffi openssl init")
+  "Several workers can reach their first TLS context at the same time.")
+
 (defun ensure-initialized ()
   "Ensure OpenSSL is initialized. Initialize if not already done."
   (unless *ssl-initialized-p*
-    (initialize-ssl))
+    (bordeaux-threads:with-lock-held (*ssl-init-lock*)
+      (unless *ssl-initialized-p*
+        (initialize-ssl))))
   (values))
 
 ;;; ---------------------------------------------------------------------------
