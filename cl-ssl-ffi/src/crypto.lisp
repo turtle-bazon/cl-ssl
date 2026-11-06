@@ -10,9 +10,8 @@
 
 ;; Ensure the cl-ssl.crypto package exists (created by cl-ssl-lisp, loaded
 ;; first).  We redefine its crypto primitives here with EVP implementations.
-(eval-when (:compile-toplevel :load-toplevel :execute)
-  (unless (find-package "CL-SSL.CRYPTO")
-    (make-package "CL-SSL.CRYPTO" :use '(:cl))))
+;; cl-ssl.crypto package is created by cl-ssl-lisp-core (a dependency).
+;; We only override the AES-GCM primitives here with EVP implementations.
 
 (cffi:define-foreign-library libcrypto
   (:unix (:or "libcrypto.so.3" "libcrypto.so.1.1" "libcrypto.so"))
