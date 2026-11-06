@@ -21,7 +21,8 @@
                              (:file "bio")
                              (:file "context")
                              (:file "ssl")
-                             (:file "streams")))))
+                             (:file "streams")
+                             (:file "crypto")))))
 
 (asdf:defsystem :cl-ssl-ffi/test
   :description "Tests for cl-ssl-ffi."
