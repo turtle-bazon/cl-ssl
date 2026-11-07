@@ -129,6 +129,16 @@ points at the shared SSL_CTX."
                      :ca-file ca-file
                      :ca-path ca-path)))
       (setf (tls-context-ffi-ctx ctx) ffi-ctx)
+      ;; A peer-verifying context with no explicit CA material trusts the
+      ;; system store, exactly as the pure-Lisp client does through
+      ;; CL-SSL.X509:MAKE-DEFAULT-CA-STORE. OpenSSL does not load its default
+      ;; verify paths on its own, so without this every :PEER handshake would
+      ;; fail unless the caller named a bundle.
+      (when (and (member (tls-context-verify-mode ctx)
+                         '(:peer :fail-if-no-peer-cert))
+                 (null ca-file)
+                 (null ca-path))
+        (ignore-errors (cl-ssl-ffi:context-set-default-verify-paths ffi-ctx)))
       ;; Apply stored cert/key if they were set before ffi-ctx creation
       (when (tls-context-certificate ctx)
         (ignore-errors
