@@ -236,7 +236,9 @@ If verify-mode is :peer, verifies certificate chain against CA store."
               (when (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state)
                 (setf (tls-context-peer-ocsp-response ctx)
                       (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state)))
-              (when hostname
+              (when (and hostname
+                         (member (tls-context-verify-mode ctx)
+                                 '(:peer :fail-if-no-peer-cert)))
                 (unless (cl-ssl.x509:verify-hostname leaf hostname)
                   (error "Certificate hostname verification failed for ~A"
                          hostname)))
@@ -2554,7 +2556,9 @@ extract the public key that CertificateVerify has to verify against."
   (when (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state)
     (setf (tls-context-peer-ocsp-response ctx)
           (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state)))
-  (when (cl-ssl.handshake::handshake-state-hostname hs-state)
+  (when (and (cl-ssl.handshake::handshake-state-hostname hs-state)
+             (member (tls-context-verify-mode ctx)
+                     '(:peer :fail-if-no-peer-cert)))
     (unless (cl-ssl.x509:verify-hostname
              leaf
              (cl-ssl.handshake::handshake-state-hostname hs-state))
