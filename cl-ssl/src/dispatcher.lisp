@@ -17,7 +17,8 @@ otherwise returns a hash-table wrapper for ffi."
 ;; Ensure unified errors are exported (api.lisp defines them, but for lisp
 ;; the package already existed before api.lisp added them).
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (dolist (sym '(tls-error tls-handshake-error tls-io-error tls-certificate-error
+  (dolist (sym '(ssl-backend *ssl-backend* with-ssl-backend
+                 tls-error tls-handshake-error tls-io-error tls-certificate-error
                  cipher-suite-name cipher-suite-id))
     (when (find-symbol (symbol-name sym) :cl-ssl)
       (export sym :cl-ssl))))

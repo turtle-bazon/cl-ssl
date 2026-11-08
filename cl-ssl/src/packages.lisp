@@ -148,29 +148,44 @@
 ;;; reused under the other - can leave a symbol internal or absent, which shows
 ;;; up much later as "MAKE-TLS-CONTEXT is not external" while compiling
 ;;; CL-PNET-TLS. Enforce the contract here, where the backend is chosen.
+(in-package #:cl-ssl)
+
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (dolist (name '("MAKE-TLS-CONTEXT"
-                  "MAKE-TLS-BUFFERED-STREAM"
-                  "TLS-BUFFERED-FEED"
-                  "TLS-BUFFERED-OUTPUT"
-                  "TLS-BUFFERED-PENDING-P"
-                  "TLS-BUFFERED-DRAIN-BUFFER"
-                  "TLS-SEND-APPLICATION-DATA"
-                  "TLS-RECEIVE-APPLICATION-DATA-STEP"
-                  "TLS-CLIENT-HANDSHAKE-STEP"
-                  "TLS-SERVER-HANDSHAKE-STEP"
-                  "TLS-CLOSE"
-                  "TLS-GET-ALPN"
-                  "TLS-CONTEXT-STREAM"
-                  "TLS-CONTEXT-ALPN-PROTOCOLS"
-                  "TLS-CONTEXT-LOAD-CERTIFICATE"
-                  "TLS-CONTEXT-LOAD-PRIVATE-KEY"
-                  "TLS-CONTEXT-LOAD-CA-CERTIFICATES"
-                  "TLS-CONTEXT-OCSP-RESPONSE"
-                  "TLS-NEED-MORE-INPUT"))
-    (multiple-value-bind (symbol status) (find-symbol name :cl-ssl)
-      (cond ((eq status :external) nil)
-            (symbol (export symbol :cl-ssl))
-            (t (error "CL-SSL: ~A is missing from the active backend package (~A). ~
+  (defparameter *consumer-exports*
+    '("MAKE-TLS-CONTEXT"
+      "MAKE-TLS-BUFFERED-STREAM"
+      "TLS-BUFFERED-FEED"
+      "TLS-BUFFERED-OUTPUT"
+      "TLS-BUFFERED-PENDING-P"
+      "TLS-BUFFERED-DRAIN-BUFFER"
+      "TLS-SEND-APPLICATION-DATA"
+      "TLS-RECEIVE-APPLICATION-DATA-STEP"
+      "TLS-CLIENT-HANDSHAKE-STEP"
+      "TLS-SERVER-HANDSHAKE-STEP"
+      "TLS-CLOSE"
+      "TLS-GET-ALPN"
+      "TLS-CONTEXT-STREAM"
+      "TLS-CONTEXT-ALPN-PROTOCOLS"
+      "TLS-CONTEXT-LOAD-CERTIFICATE"
+      "TLS-CONTEXT-LOAD-PRIVATE-KEY"
+      "TLS-CONTEXT-LOAD-CA-CERTIFICATES"
+      "TLS-CONTEXT-OCSP-RESPONSE"
+      "TLS-NEED-MORE-INPUT")
+    "Symbols CL-PNET-TLS references through the unified CL-SSL package.")
+
+  (defun ensure-consumer-exports ()
+    "Make every symbol in *CONSUMER-EXPORTS* external in CL-SSL.
+
+Export an internal symbol; signal a clear error for an absent one. Returns
+true. Called when the backend package is built and again after the system
+loads, so a cache built under the other :SSL-BACKEND-FFI setting cannot
+leave CL-PNET-TLS compiling against a package that lacks them."
+    (dolist (name *consumer-exports* t)
+      (multiple-value-bind (symbol status) (find-symbol name :cl-ssl)
+        (cond ((eq status :external) nil)
+              (symbol (export symbol :cl-ssl))
+              (t (error "CL-SSL: ~A is missing from the active backend package. ~
 A cache built with the other :SSL-BACKEND-FFI setting is the usual cause; ~
-clear the CL-SSL fasls and rebuild." name :cl-ssl))))))
+clear the CL-SSL fasls and rebuild." name))))))
+
+  (ensure-consumer-exports))

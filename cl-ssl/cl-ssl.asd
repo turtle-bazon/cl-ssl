@@ -14,4 +14,9 @@
                              (:file "api")
                              (:file "backend-lisp" :if-feature (:not :ssl-backend-ffi))
                              (:file "backend-ffi" :if-feature :ssl-backend-ffi)
-                             (:file "dispatcher")))))
+                             (:file "dispatcher"))))
+  :perform (load-op :after (op c)
+             ;; A load can reuse a fasl built under the other backend feature.
+             ;; Re-assert the contract once the whole system is in place.
+             (declare (ignore op c))
+             (uiop:symbol-call :cl-ssl :ensure-consumer-exports)))

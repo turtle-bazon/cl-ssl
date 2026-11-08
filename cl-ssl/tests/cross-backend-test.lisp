@@ -403,4 +403,8 @@ Returns T on success."
                   "TLS-NEED-MORE-INPUT"))
     (multiple-value-bind (symbol status) (find-symbol name :cl-ssl)
       (declare (ignore symbol))
+      (is (eq status :external) name)))
+  (dolist (name '("SSL-BACKEND" "*SSL-BACKEND*" "WITH-SSL-BACKEND"))
+    (multiple-value-bind (symbol status) (find-symbol name :cl-ssl)
+      (declare (ignore symbol))
       (is (eq status :external) name))))
