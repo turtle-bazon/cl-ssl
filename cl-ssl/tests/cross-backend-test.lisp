@@ -379,3 +379,28 @@ Returns T on success."
     (with-ssl-backend (backend)
       (is (cross-tls-multi-record-exchange :protocols '(:tls-1.2))))))
 
+
+(test unified-export-contract
+  "Every symbol CL-PNET-TLS references with CL-SSL: is external."
+  (dolist (name '("MAKE-TLS-CONTEXT"
+                  "MAKE-TLS-BUFFERED-STREAM"
+                  "TLS-BUFFERED-FEED"
+                  "TLS-BUFFERED-OUTPUT"
+                  "TLS-BUFFERED-PENDING-P"
+                  "TLS-BUFFERED-DRAIN-BUFFER"
+                  "TLS-SEND-APPLICATION-DATA"
+                  "TLS-RECEIVE-APPLICATION-DATA-STEP"
+                  "TLS-CLIENT-HANDSHAKE-STEP"
+                  "TLS-SERVER-HANDSHAKE-STEP"
+                  "TLS-CLOSE"
+                  "TLS-GET-ALPN"
+                  "TLS-CONTEXT-STREAM"
+                  "TLS-CONTEXT-ALPN-PROTOCOLS"
+                  "TLS-CONTEXT-LOAD-CERTIFICATE"
+                  "TLS-CONTEXT-LOAD-PRIVATE-KEY"
+                  "TLS-CONTEXT-LOAD-CA-CERTIFICATES"
+                  "TLS-CONTEXT-OCSP-RESPONSE"
+                  "TLS-NEED-MORE-INPUT"))
+    (multiple-value-bind (symbol status) (find-symbol name :cl-ssl)
+      (declare (ignore symbol))
+      (is (eq status :external) name))))

@@ -138,3 +138,39 @@
   ;; Ensure dispatcher symbols are interned so later files can (in-package #:cl-ssl).
   (unless (find-package :cl-ssl)
     (error "cl-ssl-lisp must be loaded before cl-ssl dispatcher when :ssl-backend-ffi not set")))
+
+;;; ------------------------------------------------------------------
+;;; Export contract for the dispatcher's consumers.
+;;;
+;;; CL-PNET-TLS (and through it balkort) compiles against CL-SSL with single-
+;;; colon references. Both backend branches above define these, but a partial
+;;; or stale package - the classic case is a cache built under one backend and
+;;; reused under the other - can leave a symbol internal or absent, which shows
+;;; up much later as "MAKE-TLS-CONTEXT is not external" while compiling
+;;; CL-PNET-TLS. Enforce the contract here, where the backend is chosen.
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (dolist (name '("MAKE-TLS-CONTEXT"
+                  "MAKE-TLS-BUFFERED-STREAM"
+                  "TLS-BUFFERED-FEED"
+                  "TLS-BUFFERED-OUTPUT"
+                  "TLS-BUFFERED-PENDING-P"
+                  "TLS-BUFFERED-DRAIN-BUFFER"
+                  "TLS-SEND-APPLICATION-DATA"
+                  "TLS-RECEIVE-APPLICATION-DATA-STEP"
+                  "TLS-CLIENT-HANDSHAKE-STEP"
+                  "TLS-SERVER-HANDSHAKE-STEP"
+                  "TLS-CLOSE"
+                  "TLS-GET-ALPN"
+                  "TLS-CONTEXT-STREAM"
+                  "TLS-CONTEXT-ALPN-PROTOCOLS"
+                  "TLS-CONTEXT-LOAD-CERTIFICATE"
+                  "TLS-CONTEXT-LOAD-PRIVATE-KEY"
+                  "TLS-CONTEXT-LOAD-CA-CERTIFICATES"
+                  "TLS-CONTEXT-OCSP-RESPONSE"
+                  "TLS-NEED-MORE-INPUT"))
+    (multiple-value-bind (symbol status) (find-symbol name :cl-ssl)
+      (cond ((eq status :external) nil)
+            (symbol (export symbol :cl-ssl))
+            (t (error "CL-SSL: ~A is missing from the active backend package (~A). ~
+A cache built with the other :SSL-BACKEND-FFI setting is the usual cause; ~
+clear the CL-SSL fasls and rebuild." name :cl-ssl))))))
