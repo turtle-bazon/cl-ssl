@@ -408,3 +408,13 @@ Returns T on success."
     (multiple-value-bind (symbol status) (find-symbol name :cl-ssl)
       (declare (ignore symbol))
       (is (eq status :external) name))))
+
+(test backend-mismatch-is-detected
+  "The load-time guard rejects a fasl set built for the other backend."
+  (let* ((ffi (and (member :ssl-backend-ffi *features*) t))
+         (wanted (if ffi :ffi :lisp))
+         (other (if ffi :lisp :ffi)))
+    (is (eq (cl-ssl:ssl-backend) wanted))
+    (signals error
+      (let ((cl-ssl::*ssl-backend* other))
+        (cl-ssl::ensure-consumer-exports)))))

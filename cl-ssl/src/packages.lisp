@@ -176,16 +176,24 @@
   (defun ensure-consumer-exports ()
     "Make every symbol in *CONSUMER-EXPORTS* external in CL-SSL.
 
-Export an internal symbol; signal a clear error for an absent one. Returns
-true. Called when the backend package is built and again after the system
-loads, so a cache built under the other :SSL-BACKEND-FFI setting cannot
-leave CL-PNET-TLS compiling against a package that lacks them."
+Export an internal symbol; signal a clear error for an absent one. Also check
+that the loaded backend matches *FEATURES*, which catches a whole fasl set
+built under the other :SSL-BACKEND-FFI setting. Returns true. Called when the
+backend package is built and again after the system loads."
     (dolist (name *consumer-exports* t)
       (multiple-value-bind (symbol status) (find-symbol name :cl-ssl)
         (cond ((eq status :external) nil)
               (symbol (export symbol :cl-ssl))
               (t (error "CL-SSL: ~A is missing from the active backend package. ~
 A cache built with the other :SSL-BACKEND-FFI setting is the usual cause; ~
-clear the CL-SSL fasls and rebuild." name))))))
+clear the CL-SSL fasls and rebuild." name)))))
+    (when (boundp '*ssl-backend*)
+      (let ((wanted (if (member :ssl-backend-ffi *features*) :ffi :lisp)))
+        (unless (eq *ssl-backend* wanted)
+          (error "CL-SSL loaded the ~A backend, but this image asked for ~A ~
+(:SSL-BACKEND-FFI is ~:[absent~;present~]). The fasl cache was built under ~
+the other setting; clear the CL-SSL fasls and rebuild."
+                 *ssl-backend* wanted (member :ssl-backend-ffi *features*)))))
+    t)
 
   (ensure-consumer-exports))

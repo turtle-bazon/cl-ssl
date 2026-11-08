@@ -19,4 +19,7 @@
              ;; A load can reuse a fasl built under the other backend feature.
              ;; Re-assert the contract once the whole system is in place.
              (declare (ignore op c))
-             (uiop:symbol-call :cl-ssl :ensure-consumer-exports)))
+             (let ((check (find-symbol "ENSURE-CONSUMER-EXPORTS" :cl-ssl)))
+               ;; An older cached fasl predates the check; nothing to call then.
+               (when (and check (fboundp check))
+                 (funcall check)))))
