@@ -196,7 +196,7 @@ points at the shared SSL_CTX."
     (setf (tls-context-private-key ctx) path)
     (when (tls-context-ffi-ctx ctx)
       (cl-ssl-ffi:context-set-private-key-file (tls-context-ffi-ctx ctx) path))
-    ;; Populate the parsed key plist used by cl-quic's RSA-PSS / TLS 1.3
+    ;; Populate the parsed key plist used by cl-pnet-quic's RSA-PSS / TLS 1.3
     ;; certificate-verify helpers, mirroring the pure-CL backend.
     (ignore-errors
       (let* ((pkg (find-package :cl-ssl.x509))
