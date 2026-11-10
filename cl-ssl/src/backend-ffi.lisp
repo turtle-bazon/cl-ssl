@@ -339,20 +339,29 @@ it reports for the handshake state."
 (defun tls-send-application-data (ctx data &key (start 0) (end (length data)))
   (let ((conn (tls-context-ffi-conn ctx)))
     (unless conn (error 'tls-io-error :message "TLS not handshaked"))
-    (let ((len (- end start)))
+    (let* ((len (- end start))
+           (written 0))
       (cffi:with-foreign-object (buf :unsigned-char len)
         (dotimes (i len)
           (setf (cffi:mem-aref buf :unsigned-char i) (aref data (+ start i))))
-        (handler-case (cl-ssl-ffi:ssl-write conn buf len)
-          (cl-ssl-ffi:ssl-error (e) (error 'tls-io-error :message (format nil "~A" e)))
-          (error (e) (error 'tls-io-error :message (format nil "~A" e)))))
-      ;; The write goes to a memory BIO in the stepped path; the records are
-      ;; only useful once they leave it, and the caller's flush takes them from
-      ;; the stream. A blocking handshake over a plain stream has no memory BIO
-      ;; here: its custom BIO already wrote to the stream.
-      (when (and (tls-context-ffi-wbio ctx)
-                 (typep (tls-context-stream ctx) 'tls-buffered-stream))
-        (%drain-step-output ctx (tls-context-stream ctx))))))
+        (loop while (< written len) do
+          (let ((n (handler-case
+                       (cl-ssl-ffi:ssl-write conn (cffi:inc-pointer buf written)
+                                             (- len written))
+                     (cl-ssl-ffi:ssl-error (e)
+                       (error 'tls-io-error :message (format nil "~A" e)))
+                     (error (e)
+                       (error 'tls-io-error :message (format nil "~A" e))))))
+            (when (<= n 0)
+              (error 'tls-io-error :message "SSL_write made no progress"))
+            (incf written n)
+            ;; The write goes to a memory BIO in the stepped path; the records
+            ;; are only useful once they leave it, and the caller's flush takes
+            ;; them from the stream. A blocking handshake over a plain stream
+            ;; has no memory BIO here: its custom BIO already wrote to the stream.
+            (when (and (tls-context-ffi-wbio ctx)
+                       (typep (tls-context-stream ctx) 'tls-buffered-stream))
+              (%drain-step-output ctx (tls-context-stream ctx)))))))))
 
 (defun tls-receive-application-data (ctx &optional (max-size 16384))
   (let ((conn (tls-context-ffi-conn ctx)))
