@@ -19,8 +19,15 @@
 
 (in-package #:cl-ssl)
 
-;;; TLS context management
-
+;;; TLS context management for the pure-Lisp backend.
+;;;
+;;; The FFI dispatcher (cl-ssl/src/backend-ffi.lisp) defines its own
+;;; TLS-CONTEXT carrying the OpenSSL handles.  Defining both in one image
+;;; makes SBCL treat the second DEFSTRUCT as an incompatible redefinition and
+;;; abort the build, so this layout exists only when :SSL-BACKEND-FFI is off.
+;;; CIPHER-STATE above stays unconditional: the record and handshake code in
+;;; cl-ssl-lisp-core uses it under either backend.
+#-ssl-backend-ffi
 (defstruct (tls-context (:constructor %make-tls-context))
   certificate       ; X.509 certificate (DER bytes)
   private-key       ; ironclad RSA/ECC private key object
