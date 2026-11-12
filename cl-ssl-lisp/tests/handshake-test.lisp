@@ -20,8 +20,7 @@
 
 (test encode-server-hello
   "Test ServerHello encoding"
-  (let ((state (cl-ssl.handshake::init-handshake-state))
-        (cl-ssl.handshake::*tls-version-1-2+* cl-ssl.record::+tls-version-1-2+))
+  (let ((state (cl-ssl.handshake::init-handshake-state)))
     (setf (cl-ssl.handshake::handshake-state-cipher-suite state)
           cl-ssl.handshake::+tls-ecdhe-rsa-with-aes-128-gcm-sha256+)
     (setf (cl-ssl.handshake::handshake-state-server-random state)

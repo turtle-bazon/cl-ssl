@@ -7,12 +7,12 @@
 
 (test encode-decode-record
   "Test TLS record encoding/decoding"
-  (let ((payload (cl-ssl.crypto:generate-random-bytes 100))
-        (record (cl-ssl.record::make-tls-record
-                 :content-type cl-ssl.record::+content-application-data+
-                 :version cl-ssl.record::+tls-version-1-2+
-                 :length 100
-                 :payload (cl-ssl.crypto:generate-random-bytes 100))))
+  (let* ((payload (cl-ssl.crypto:generate-random-bytes 100))
+         (record (cl-ssl.record::make-tls-record
+                  :content-type cl-ssl.record::+content-application-data+
+                  :version cl-ssl.record::+tls-version-1-2+
+                  :length 100
+                  :payload payload)))
     ;; Encode
     (let ((encoded (cl-ssl.record::encode-record record)))
       (is (= (length encoded) 105))  ;; 5 header + 100 payload
