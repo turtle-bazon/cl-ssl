@@ -2,7 +2,7 @@
   :description "Tests for cl-ssl-lisp"
   :author "Azamat S. Kalimoulline"
   :version "0.0.1.0"
-  :license "GPL-3.0"
+  :license "GPL-3.0-or-later"
   :depends-on (#:cl-ssl #:fiveam)
   :serial t
   :components ((:module "tests"

@@ -622,12 +622,11 @@ certificate signature ever verified and no CA-signed chain was accepted."
          (let ((hash-type (signature-algorithm-hash sig-alg)))
            (verify-rsa-certificate-signature issuer-pub hash-type tbs-bytes sig-bytes)))
         (:ecdsa
-         (let ((hash-type (signature-algorithm-hash sig-alg)))
-           (multiple-value-bind (r s-val)
+         (multiple-value-bind (r s-val)
                (cl-ssl.crypto:decode-ecdsa-signature sig-bytes)
              (cl-ssl.crypto:verify-ecdsa
               (if (listp issuer-pub) (getf issuer-pub :key-bytes) issuer-pub)
-              tbs-bytes r s-val))))
+              tbs-bytes r s-val)))
         (:ed25519
          (let ((pub-bytes (if (listp issuer-pub) (getf issuer-pub :key-bytes) issuer-pub)))
            (when (and pub-bytes (= (length pub-bytes) 32))

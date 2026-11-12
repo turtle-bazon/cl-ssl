@@ -1,7 +1,7 @@
 ;;;; conditions.lisp -- Error conditions for cl-ssl-ffi
 ;;;;
 ;;;; Copyright 2026 cl-ssl-ffi contributors
-;;;; License: GPL-3.0 (see LICENSE)
+;;;; License: GPL-3.0-or-later (see LICENSE)
 
 (in-package :cl-ssl-ffi)
 

@@ -143,15 +143,6 @@
   tls13-server-finished-verify  ; expected server Finished verify data
   tls13-client-finished-verify) ; expected client Finished verify data
 
-(defstruct cipher-state
-  key
-  iv
-  mac-key
-  encryption-key
-  sequence-number
-  pending-p
-  hash-key)
-
 (defun increment-sequence-number (state)
   "Increment sequence number for cipher state."
   (setf (cipher-state-sequence-number state)
@@ -870,11 +861,15 @@ Returns plist (:identities ((ticket . obfuscated-age)) :binders (bytes))."
                        (push (cons ticket age) identities)))))
         (setf identities (nreverse identities))
         ;; binders
-        (let ((binders-len (logior (ash (aref payload pos) 8)
-                                   (aref payload (1+ pos)))))
-          (incf pos 2)
+        (let* ((binders-len (logior (ash (aref payload pos) 8)
+                                    (aref payload (1+ pos))))
+               (binders-start (+ pos 2))
+               ;; The length field says exactly how many bytes the binders
+               ;; occupy; never read past either it or the extension.
+               (binders-end (+ binders-start binders-len)))
+          (setf pos binders-start)
           (let ((binders nil))
-            (loop while (< pos end)
+            (loop while (< pos (min end binders-end))
                   do (let ((b-len (aref payload pos)))
                        (incf pos)
                        (push (subseq payload pos (+ pos b-len)) binders)

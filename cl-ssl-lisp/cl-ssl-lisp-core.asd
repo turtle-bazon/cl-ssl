@@ -2,7 +2,7 @@
   :description "Pure Common Lisp TLS crypto, x509, handshake, record (no context/stream). Backend building block."
   :author "Azamat S. Kalimoulline"
   :version "0.0.1.0"
-  :license "GPL-3.0"
+  :license "GPL-3.0-or-later"
   :depends-on (#:cl-ssl-conditions #:flexi-streams #:bordeaux-threads #:cl-base64
                #:trivial-gray-streams
                "ironclad-unsafe/cipher/aes"
@@ -16,6 +16,7 @@
   :components ((:module "src"
                 :serial t
                 :components ((:file "packages")
+                             (:file "structs")
                              (:file "asn1")
                              (:file "x509")
                              (:file "pclmul")

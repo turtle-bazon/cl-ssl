@@ -24,8 +24,7 @@
   "Compute master secret and derive cipher states.
 CTX may be NIL for transcript-only derivation. States are assigned per role:
 the client writes with client_write keys; the server with server_write keys."
-  (let* ((mac-hash (cl-ssl.crypto:cipher-suite-mac-hash-type cipher-suite))
-         (master-secret (cl-ssl.crypto:compute-master-secret
+  (let* ((master-secret (cl-ssl.crypto:compute-master-secret
                          pre-master-secret
                          (cl-ssl.handshake::handshake-state-client-random hs-state)
                          (cl-ssl.handshake::handshake-state-server-random hs-state)
@@ -309,9 +308,7 @@ Returns (values server-ecdh-public-key named-curve-id)."
   "Send client ChangeCipherSpec then encrypted Finished (RFC 5246 Section 7.4.9)."
   (send-record stream (cl-ssl.handshake::encode-change-cipher-spec)
                :content-type 20 :version version)
-  (let* ((mac-hash (cl-ssl.crypto:cipher-suite-mac-hash-type
-                    (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
-         (verify-data (cl-ssl.crypto:compute-verify-data
+  (let* ((verify-data (cl-ssl.crypto:compute-verify-data
                        master-secret "client finished"
                        (cl-ssl.handshake::handshake-state-handshake-messages hs-state)
                        version
@@ -441,7 +438,7 @@ key-share group we have in common, preferring x25519 over secp256r1."
           (setf (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
                 (car ks)))))))
 
-(defun tls13-psk-binder-matches-p (hs-state psk hash-type prefix binder)
+(defun tls13-psk-binder-matches-p (psk hash-type prefix binder)
   "Check a client's PSK binder over the partial ClientHello PREFIX.
 The PSK is the only secret available before the handshake keys exist, so the
 binder comes from the early secret's finished key (RFC 8446 4.2.11.2)."
@@ -529,7 +526,7 @@ does not check out - and a NIL is a full handshake, not a failure."
                  (psk (getf entry :psk))
                  (prefix (tls13-binder-transcript-prefix
                           payload (length (first binders)))))
-            (when (tls13-psk-binder-matches-p hs-state psk hash-type prefix
+            (when (tls13-psk-binder-matches-p psk hash-type prefix
                                              (first binders))
               (setf (cl-ssl.handshake::handshake-state-tls13-psk hs-state) psk)
               (%tls13-burn-ticket ctx ticket)
@@ -981,7 +978,7 @@ time, after our own Finished had already moved the transcript."
           (tls-context-read-state ctx) :tls13)
     :done))
 
-(defun %client-step-tls13 (phase ctx stream progress)
+(defun %client-step-tls13 (phase ctx stream)
   "The TLS 1.3 client messages, in the order RFC 8446 has them.
 
 One phase each, at message boundaries, so a resume cannot append anything to the
@@ -1098,7 +1095,7 @@ the Finished after it needs, and on an event loop those are two turns apart."
   "Do one message of the client handshake. Non-blocking: nothing here waits."
   (cond
     ((%client-phase-in-version-p phase "TLS13")
-     (%client-step-tls13 phase ctx stream progress))
+     (%client-step-tls13 phase ctx stream))
     ((%client-phase-in-version-p phase "TLS12")
      (%client-step-tls12 phase ctx stream progress))
     (t (%client-step-pre-server-hello phase ctx stream))))
@@ -1518,7 +1515,7 @@ Sections 4.1.2/4.1.4). Appends to transcript."
       (tls13-recompute-transcript hs-state)
       sh-msg)))
 
-(defun tls13-read-second-client-hello (stream hs-state ctx)
+(defun tls13-read-second-client-hello (stream hs-state)
   "After HRR, read the client's updated ClientHello (plaintext), update
 the transcript and the key-share state from it."
   (loop
@@ -1574,14 +1571,13 @@ Must run before any key work, and leaves the second ClientHello in HS-STATE."
     (send-record stream #(#x01)
                  :content-type cl-ssl.record::+content-change-cipher-spec+
                  :version #x0303)
-    (tls13-read-second-client-hello stream hs-state ctx))
+    (tls13-read-second-client-hello stream hs-state))
 )
 
 (defun tls13-server-key-exchange (hs-state)
   "Generate the server key pair for the selected group and agree on the
 shared secret with the client share already in HS-STATE."
-  (let ((group (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state))
-        (curve (tls13-group-keyword
+  (let ((curve (tls13-group-keyword
                 (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state))))
     (multiple-value-bind (priv pub)
         (cl-ssl.crypto:ecdh-generate-key curve)
@@ -1972,7 +1968,7 @@ started after it would only help a caller who could already wait for it."
   (= #x0304 (cl-ssl.handshake::handshake-state-version
              (tls-context-handshake-state ctx))))
 
-(defun tls13-one-client-message (step stream hs-state ctx progress)
+(defun tls13-one-client-message (step stream hs-state ctx)
   "Read the STEPth message of the client flight, or say why we cannot yet.
 Returns :read, :need-more when the peer has not sent it all, or :peer-gone.
 Nothing is recorded for a message that did not arrive, so the same step can be
@@ -2017,7 +2013,7 @@ that can simply keeps calling it."
                (tls-server-progress-client-step progress) 0))
         (:client-flight
          (ecase (tls13-one-client-message (tls-server-progress-client-step progress)
-                                          stream hs-state ctx progress)
+                                          stream hs-state ctx)
            ;; A peer that has gone is not a peer that is slow: a caller on an
            ;; event loop closes the connection instead of waiting on it.
            (:peer-gone (return :peer-gone))
@@ -2080,7 +2076,7 @@ Finished would read it a second time on the next turn."
         "client finished"
         (cl-ssl.handshake::handshake-state-version hs-state)))))
 
-(defun tls12-client-flight-complete-p (progress hs-state)
+(defun tls12-client-flight-complete-p (progress)
   "True once the peer\'s Finished has been read, at which point we owe it our
 own ChangeCipherSpec and Finished."
   (>= (tls-server-progress-client-step progress) 4))
@@ -2126,7 +2122,7 @@ must not be repeated when the Finished does not arrive."
            (:need-more (return :starved))
            (:read
             (incf (tls-server-progress-client-step progress))
-            (when (tls12-client-flight-complete-p progress hs-state)
+            (when (tls12-client-flight-complete-p progress)
               ;; Our own flight: ChangeCipherSpec then an encrypted Finished.
               ;; Both are writes, so both go out in this turn.
               (send-server-finished stream hs-state ctx

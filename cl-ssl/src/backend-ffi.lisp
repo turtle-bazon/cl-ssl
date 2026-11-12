@@ -164,11 +164,10 @@ points at the shared SSL_CTX."
       ffi-ctx))
   (tls-context-ffi-ctx ctx))
 
-(defparameter *ffi-cert-der-cache* (make-hash-table :test #'equal))
-(defvar *ffi-cert-der-cache-lock* (bordeaux-threads:make-lock "cl-ssl cert der cache")
-  "Every worker may build its first TLS context at the same time.")
-(defmacro with-cert-der-cache-lock (&body body)
-  `(bordeaux-threads:with-lock-held (*ffi-cert-der-cache-lock*) ,@body))
+(defparameter *ffi-cert-der-cache* (cl-cht:make-cht :test 'equal :size 128 :mode :auto)
+  "DER bytes per certificate path. Every worker may build its first TLS
+context at the same time; the entries are immutable vectors and the keys
+are paths, so a concurrent table covers the sharing without a global lock.")
 
 (defun tls-context-load-certificate (ctx cert-path)
   (let ((path (namestring cert-path)))
@@ -188,7 +187,7 @@ points at the shared SSL_CTX."
                    (der (funcall (symbol-function pem-decode) bytes)))
               (declare (ignore _))
               (when der
-                (with-cert-der-cache-lock (setf (gethash path *ffi-cert-der-cache*) der))))))))
+                (setf (cl-cht:cht-gethash path *ffi-cert-der-cache*) der)))))))
     ctx))
 
 (defun tls-context-load-private-key (ctx key-path)
@@ -858,7 +857,7 @@ the buffered stream around each step, which keeps the SSL cursor in OpenSSL."
 
 (defun tls-context-certificate-bytes (ctx)
   "Return the certificate as DER bytes, reading/parsing the PEM file if needed."
-  (or (with-cert-der-cache-lock (gethash (tls-context-certificate ctx) *ffi-cert-der-cache*))
+  (or (cl-cht:cht-gethash (tls-context-certificate ctx) *ffi-cert-der-cache*)
       (ignore-errors
         (let* ((path (tls-context-certificate ctx))
                (pkg (find-package :cl-ssl.x509))
@@ -870,7 +869,7 @@ the buffered stream around each step, which keeps the SSL cursor in OpenSSL."
                      (der (funcall (symbol-function pem-decode) bytes)))
                 (declare (ignore _))
                 (when der
-                  (with-cert-der-cache-lock (setf (gethash path *ffi-cert-der-cache*) der))
+                  (setf (cl-cht:cht-gethash path *ffi-cert-der-cache*) der)
                   der))))))))
 
 (defun %bytes->hex-string (bytes)

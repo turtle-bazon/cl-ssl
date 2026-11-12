@@ -5,7 +5,7 @@
 ;;;; symbols at runtime, avoiding macroexpansion-time type resolution.
 ;;;;
 ;;;; Copyright 2026 cl-ssl-ffi contributors
-;;;; License: GPL-3.0 (see LICENSE)
+;;;; License: GPL-3.0-or-later (see LICENSE)
 
 (in-package :cl-ssl-ffi)
 
@@ -37,10 +37,12 @@
 ;;; type resolution, and we quote the type keywords to keep them as literals.
 ;;; ---------------------------------------------------------------------------
 
-(defvar *late-bound-funcall-cache-lock*
-  (bordeaux-threads:make-lock "cl-ssl-ffi late-bound cache"))
-(defvar *late-bound-funcall-cache* (make-hash-table :test 'equal)
-  "Cache of foreign function pointers for late-bound calls.")
+(defvar *late-bound-funcall-cache* (cl-cht:make-cht :test 'equal :size 128 :mode :auto)
+  "Cache of foreign function pointers for late-bound calls.
+
+The cache is only ever a lookup or a store of a foreign symbol pointer, and
+computing it twice yields the same pointer, so concurrent first calls need no
+compound critical section.")
 
 (defmacro defcfun-late-bound (name-and-options return-type &body arg-specs)
   "Define a function that calls a foreign function via late binding.
@@ -55,10 +57,9 @@ ARG-SPECS is a list of (name type) pairs."
          (arg-vars (loop for i from 0 below (length arg-names)
                          collect (gensym (format nil "ARG~D" i)))))
     `(defun ,lisp-name ,arg-names
-       (let ((,ptr-var (bordeaux-threads:with-lock-held (*late-bound-funcall-cache-lock*)
-                         (or (gethash ,foreign-name *late-bound-funcall-cache*)
-                             (setf (gethash ,foreign-name *late-bound-funcall-cache*)
-                                 (cffi:foreign-symbol-pointer ,foreign-name))))))
+       (let ((,ptr-var (or (cl-cht:cht-gethash ,foreign-name *late-bound-funcall-cache*)
+                           (setf (cl-cht:cht-gethash ,foreign-name *late-bound-funcall-cache*)
+                                 (cffi:foreign-symbol-pointer ,foreign-name)))))
          (unless ,ptr-var
            (error "Foreign function ~A not found" ,foreign-name))
          ;; We bind args to gensyms so CFFI's macro never sees our parameter names

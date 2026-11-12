@@ -5,7 +5,7 @@
 ;;;; any Common Lisp stream, not just raw file descriptors.
 ;;;;
 ;;;; Copyright 2026 cl-ssl-ffi contributors
-;;;; License: GPL-3.0 (see LICENSE)
+;;;; License: GPL-3.0-or-later (see LICENSE)
 
 (in-package :cl-ssl-ffi)
 
@@ -13,15 +13,13 @@
 ;;; BIO state management
 ;;; ---------------------------------------------------------------------------
 
-(defparameter *bio-streams* (make-hash-table :test 'eql)
+(defparameter *bio-streams* (cl-cht:make-cht :test 'eql :size 256 :mode :auto)
   "Mapping from BIO pointer addresses to Lisp stream objects.
-Each entry is (stream read-fn write-fn).")
+Each entry is (stream read-fn write-fn).
 
-(defvar *bio-streams-lock* (bordeaux-threads:make-lock "cl-ssl-ffi bio streams")
-  "The table above is shared by every TLS connection in every thread.")
-
-(defmacro with-bio-streams-lock (&body body)
-  `(bordeaux-threads:with-lock-held (*bio-streams-lock*) ,@body))
+A concurrent table because it is shared by every TLS connection on every
+thread, and the callbacks only need a lookup or a store, never a compound
+read-modify-write over the whole table.")
 
 (defstruct bio-state
   "State for a custom BIO bridging to a Lisp stream."
@@ -39,7 +37,7 @@ Each entry is (stream read-fn write-fn).")
 (defun %bio-write (b buf num)
   "The Lisp work behind both the int and the OpenSSL 3 write callbacks."
   (let* ((addr (pointer-address b))
-         (state (with-bio-streams-lock (gethash addr *bio-streams*))))
+         (state (cl-cht:cht-gethash addr *bio-streams*)))
     (unless state
       (return-from %bio-write -1))
     (handler-case
@@ -55,7 +53,7 @@ Each entry is (stream read-fn write-fn).")
 (defun %bio-read (b buf num)
   "The Lisp work behind both the int and the OpenSSL 3 read callbacks."
   (let* ((addr (pointer-address b))
-         (state (with-bio-streams-lock (gethash addr *bio-streams*))))
+         (state (cl-cht:cht-gethash addr *bio-streams*)))
     (unless state
       (return-from %bio-read -1))
     (handler-case
@@ -133,7 +131,7 @@ BIO_WRITE-EX-CALLBACK."
      (parg :pointer))
   "Callback for BIO control operations."
   (let* ((addr (pointer-address b))
-         (state (with-bio-streams-lock (gethash addr *bio-streams*))))
+         (state (cl-cht:cht-gethash addr *bio-streams*)))
     (unless state
       (return-from bio-ctrl-callback 0))
     (case cmd
@@ -185,9 +183,9 @@ BIO_WRITE-EX-CALLBACK."
     ((b bio))
   "Callback for BIO destruction."
   (let* ((addr (pointer-address b))
-         (state (with-bio-streams-lock (gethash addr *bio-streams*))))
+         (state (cl-cht:cht-gethash addr *bio-streams*)))
     (when state
-      (with-bio-streams-lock (remhash addr *bio-streams*))))
+      (cl-cht:cht-remhash addr *bio-streams*)))
   1)
 
 ;;; ---------------------------------------------------------------------------
@@ -266,7 +264,7 @@ its keys are BIO addresses from the dying process, and malloc reuse after
 restart could map a live BIO onto a stale entry."
     (setf *custom-bio-method* nil)
     (setf *bio-method-callbacks* nil)
-    (with-bio-streams-lock (clrhash *bio-streams*))
+    (cl-cht:cht-clrhash *bio-streams*)
     (values))
   (pushnew 'reset-bio-foreign-state-for-save sb-ext:*save-hooks*))
 
@@ -277,12 +275,11 @@ When STREAM is provided, stores the stream mapping for callbacks."
   (ensure-custom-bio-method)
   (let ((b (bio-new-raw *custom-bio-method*)))
     (when stream
-      (with-bio-streams-lock
-        (setf (gethash (pointer-address b) *bio-streams*)
-              (make-bio-state :stream stream
-                              :read-fn (or read-fn #'default-bio-read)
-                              :write-fn (or write-fn #'default-bio-write)
-                              :ctrl-fn ctrl-fn))))
+      (setf (cl-cht:cht-gethash (pointer-address b) *bio-streams*)
+            (make-bio-state :stream stream
+                            :read-fn (or read-fn #'default-bio-read)
+                            :write-fn (or write-fn #'default-bio-write)
+                            :ctrl-fn ctrl-fn)))
     b))
 
 (defun bio-free (b)

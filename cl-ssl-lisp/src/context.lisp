@@ -1,55 +1,5 @@
 (in-package #:cl-ssl)
 
-;;; TLS context management
-
-(defstruct (tls-context (:constructor %make-tls-context))
-  certificate       ; X.509 certificate (DER bytes)
-  private-key       ; ironclad RSA/ECC private key object
-  private-key-plist ; parsed key plist (:type :n :e :d :p :q ...)
-  protocols         ; list of supported protocols
-  cipher-suites     ; list of supported cipher suites
-  alpn-protocols    ; ALPN protocols to negotiate
-  negotiated-alpn   ; negotiated ALPN protocol
-  verify-mode       ; :none, :peer, :fail-if-no-peer-cert
-  ca-certificates   ; trusted CA certificates (hash table)
-  ca-cert-paths     ; list of PEM file paths to load
-  hostname          ; server hostname for verification
-  session-cache     ; session cache for resumption
-  (session-cache-lock (bordeaux-threads:make-lock "session-cache"))
-  ;; When true, a session ticket may be resumed only once: the server burns the
-  ;; entry when it accepts an offer with it, and a replay of that same offer
-  ;; is declined like an expired ticket. Off by default, because RFC 8446
-  ;; leaves multi-use tickets legal and clients do resume more than once.
-  single-use-tickets
-  pending-psk       ; plist for next client handshake resumption offer
-  ocsp-response     ; DER-encoded OCSP response for stapling (or NIL)
-  peer-ocsp-response ; OCSP response stapled by the peer (client side, or NIL)
-  preferred-group   ; force this key exchange group (triggers HRR)
-  handshake-state   ; current handshake state
-  read-state        ; current read cipher state
-  write-state       ; current write cipher state
-  stream            ; underlying stream
-  ;; Where a resumable server handshake has got to, a tls-server-progress, or
-  ;; NIL before one has been started. It cannot be made here: the struct is
-  ;; defined in main.lisp, which this file loads before, so a default value
-  ;; naming its constructor would be a function that does not exist yet.
-  (server-progress nil)
-  ;; The client handshake's place in its own sequence, a tls-client-progress, or
-  ;; NIL before one has been started. The mirror of SERVER-PROGRESS: a client on
-  ;; an event loop needs the same thing a server does - to stop between messages
-  ;; and come back when the peer has sent the next one - and without it the only
-  ;; client this library could build blocked until the handshake finished, which
-  ;; in the same process as the event loop holds the GVL and stops the very loop
-  ;; that owes it a reply.
-  (client-progress nil)
-  ;; The record reader for this connection, a tls-record-reader, or NIL before
-  ;; one has been needed. It belongs to the connection rather than to a
-  ;; handshake phase, because a record that is only half sent when a step
-  ;; returns has to be finished by whoever reads next.
-  (record-reader nil)
-  (record-buffer nil)   ; reusable output buffer for TLS records (per-connection)
-  (crypto-buffer nil))  ; reusable AEAD working buffer for record encryption (per-connection)
-
 (defun make-default-context ()
   "Create TLS context with default settings."
   (%make-tls-context
@@ -171,9 +121,7 @@ Parsed plist is memoized by path."
         (if (eq type :rsa)
             (let ((obj (cl-ssl.crypto:make-rsa-private-key
                         (getf parsed :n) (getf parsed :e) (getf parsed :d)
-                        (getf parsed :p) (getf parsed :q)
-                        (getf parsed :d-p) (getf parsed :d-q)
-                        (getf parsed :q-inv))))
+                        (getf parsed :p) (getf parsed :q))))
               (setf (tls-context-private-key ctx) obj
                     (gethash (list :key-object key-path) *cert-parse-cache*) obj))
             (setf (tls-context-private-key ctx) parsed
@@ -194,10 +142,7 @@ Parsed plist is memoized by path."
                            (getf parsed :e)
                            (getf parsed :d)
                            (getf parsed :p)
-                           (getf parsed :q)
-                           (getf parsed :d-p)
-                           (getf parsed :d-q)
-                           (getf parsed :q-inv))))
+                           (getf parsed :q))))
                  (setf (tls-context-private-key ctx) obj
                        (gethash (list :key-object key-path) *cert-parse-cache*) obj)))
               (otherwise

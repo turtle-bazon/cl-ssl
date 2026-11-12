@@ -1,7 +1,7 @@
 ;;;; package.lisp -- Package definition for cl-ssl-ffi
 ;;;;
 ;;;; Copyright 2026 cl-ssl-ffi contributors
-;;;; License: GPL-3.0 (see LICENSE)
+;;;; License: GPL-3.0-or-later (see LICENSE)
 
 (uiop:define-package :cl-ssl-ffi
   (:use :cl :cffi)

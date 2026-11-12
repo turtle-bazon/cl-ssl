@@ -1,7 +1,7 @@
 ;;;; ssl.lisp -- SSL connection management
 ;;;;
 ;;;; Copyright 2026 cl-ssl-ffi contributors
-;;;; License: GPL-3.0 (see LICENSE)
+;;;; License: GPL-3.0-or-later (see LICENSE)
 
 (in-package :cl-ssl-ffi)
 
@@ -269,18 +269,13 @@ Returns 0 (X509_V_OK) if verification succeeded."
 ;;; Server-side ALPN selection
 ;;; ---------------------------------------------------------------------------
 
-(defvar *server-alpn-protocols* (make-hash-table :test 'eql)
+(defvar *server-alpn-protocols* (cl-cht:make-cht :test 'eql :size 256 :mode :auto)
   "The server's ALPN offer, keyed by the SSL connection pointer. OpenSSL's
 server API is a callback, not a list like the client's, and the callback needs
-this list to choose from.")
+this list to choose from.
 
-(defvar *server-alpn-protocols-lock*
-  (bordeaux-threads:make-lock "cl-ssl-ffi server alpn")
-  "One table serves every connection on every thread; the callback reads it
-while other threads register and drop connections.")
-
-(defmacro with-alpn-protocols-lock (&body body)
-  `(bordeaux-threads:with-lock-held (*server-alpn-protocols-lock*) ,@body))
+Concurrent because one table serves every connection on every thread: the
+callback reads it while other threads register and drop connections.")
 
 (defvar *alpn-select-callback* nil
   "The pinned C callback for the ALPN select function above.")
@@ -289,17 +284,15 @@ while other threads register and drop connections.")
   "Remember the server's ALPN protocols for CONN until the handshake is done."
   (let ((bytes (encode-alpn-protocols protocols)))
     (when bytes
-      (with-alpn-protocols-lock
-        (setf (gethash (pointer-address (ssl-connection-pointer conn))
-                       *server-alpn-protocols*)
-              bytes)))
+      (setf (cl-cht:cht-gethash (pointer-address (ssl-connection-pointer conn))
+                                *server-alpn-protocols*)
+            bytes))
     bytes))
 
 (defun ssl-clear-server-alpn-protocols (conn)
   "Drop CONN's ALPN entry, which is keyed by its SSL pointer address."
-  (with-alpn-protocols-lock
-    (remhash (pointer-address (ssl-connection-pointer conn))
-             *server-alpn-protocols*)))
+  (cl-cht:cht-remhash (pointer-address (ssl-connection-pointer conn))
+                      *server-alpn-protocols*))
 
 (defun %ssl-alpn-select-callback-pointer ()
   (unless *alpn-select-callback*
@@ -328,7 +321,7 @@ while other threads register and drop connections.")
 OpenSSL drives this as server side ALPN; the client-side API has no callback."
   (declare (ignore arg))
   (let* ((addr (pointer-address ssl))
-         (server (with-alpn-protocols-lock (gethash addr *server-alpn-protocols*)))
+         (server (cl-cht:cht-gethash addr *server-alpn-protocols*))
          (chosen nil))
     (when server
       (let ((client (make-array inlen :element-type '(unsigned-byte 8)))

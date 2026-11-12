@@ -11,7 +11,7 @@
   :description "Pure Common Lisp TLS 1.0-1.3 implementation (client and server)"
   :author "Azamat S. Kalimoulline"
   :version "0.0.1.0"
-  :license "GPL-3.0"
+  :license "GPL-3.0-or-later"
   :depends-on (#:cl-ssl-lisp-core)
   :serial t
   :components ((:module "src"

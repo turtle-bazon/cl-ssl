@@ -2,9 +2,10 @@
   :description "Unified TLS dispatcher over cl-ssl-lisp (pure CL) or cl-ssl-ffi (OpenSSL). Select backend via feature :ssl-backend-ffi."
   :version "0.0.1.0"
   :author "pesekey"
-  :license "GPL-3.0"
+  :license "GPL-3.0-or-later"
   :depends-on ("cl-ssl-conditions"
                "cl-ssl-lisp-core"
+               "cl-cht"
                (:feature (:not :ssl-backend-ffi) "cl-ssl-lisp")
                (:feature :ssl-backend-ffi "cl-ssl-ffi"))
   :serial t

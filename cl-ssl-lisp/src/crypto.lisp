@@ -1488,8 +1488,7 @@ Content type is extracted from the last byte of the decrypted inner plaintext."
 
 (defun tls13-compute-finished-key (base-key hash-type)
   "Compute finished_key from BaseKey."
-  (let ((hash-len (ecase hash-type (:sha256 32) (:sha384 48))))
-    (tls13-expand-secret base-key "finished" #() hash-type)))
+  (tls13-expand-secret base-key "finished" #() hash-type))
 
 (defun tls13-compute-finished-verify-data (base-key transcript-hash hash-type)
   "Compute TLS 1.3 Finished verify data.
@@ -2122,25 +2121,24 @@ constant-time MAC comparison is the sole validity gate."
   "Derive cipher states from master secret.
 Returns (values client-state server-state): the client state encrypts with
 the client_write keys, the server state with the server_write keys."
-  (let ((mac-hash (cipher-suite-mac-hash-type suite)))
-    (multiple-value-bind (client-mac server-mac client-key server-key client-iv server-iv)
-        (key-expansion master-secret client-random server-random
-                       (cipher-suite-mac-key-length suite)
-                       (cipher-suite-enc-key-length suite)
-                       (cipher-suite-iv-length suite)
-                       version
-                       (cipher-suite-prf-hash suite))
-      (let ((client-state (cl-ssl.handshake::make-cipher-state
-                           :mac-key client-mac
-                           :encryption-key client-key
-                           :iv client-iv
-                           :sequence-number 0))
-            (server-state (cl-ssl.handshake::make-cipher-state
-                           :mac-key server-mac
-                           :encryption-key server-key
-                           :iv server-iv
-                           :sequence-number 0)))
-        (values client-state server-state)))))
+  (multiple-value-bind (client-mac server-mac client-key server-key client-iv server-iv)
+      (key-expansion master-secret client-random server-random
+                     (cipher-suite-mac-key-length suite)
+                     (cipher-suite-enc-key-length suite)
+                     (cipher-suite-iv-length suite)
+                     version
+                     (cipher-suite-prf-hash suite))
+    (let ((client-state (cl-ssl.handshake::make-cipher-state
+                         :mac-key client-mac
+                         :encryption-key client-key
+                         :iv client-iv
+                         :sequence-number 0))
+          (server-state (cl-ssl.handshake::make-cipher-state
+                         :mac-key server-mac
+                         :encryption-key server-key
+                         :iv server-iv
+                         :sequence-number 0)))
+      (values client-state server-state))))
 
 ;;; Finished message (RFC 5246 Section 7.4.9)
 
@@ -2497,7 +2495,7 @@ Returns decrypted PreMasterSecret octet vector."
       val
       (ironclad-unsafe:octets-to-integer val)))
 
-(defun make-rsa-private-key (n e d p q &optional d-p d-q q-inv)
+(defun make-rsa-private-key (n e d p q)
   "Create ironclad RSA private key from integer components.
 N, E, D, P, Q can be integers or octet vectors.
 Returns ironclad-unsafe:rsa-private-key."
