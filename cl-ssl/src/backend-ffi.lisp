@@ -431,7 +431,7 @@ it reports for the handshake state."
           (tls-send-application-data (tls-stream-context stream) seq
                                      :start start :end end))
         (loop for i from start below end
-              do (stream-write-byte stream (elt seq i)))))
+              do (trivial-gray-streams:stream-write-byte stream (elt seq i)))))
   seq)
 
 (defmethod trivial-gray-streams:stream-force-output ((stream tls-stream))

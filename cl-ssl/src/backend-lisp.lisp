@@ -27,7 +27,7 @@
     (setf (symbol-function 'cl-ssl::%orig-make-tls-context)
           (symbol-function 'cl-ssl:make-tls-context))))
 
-(defun make-tls-context (&key certificate private-key
+(defun %unified-make-tls-context (&key certificate private-key
                               protocols
                               min-version max-version
                               cipher-suites alpn-protocols hostname
@@ -68,6 +68,15 @@ range; when given, they override PROTOCOLS."
       (when (probe-file ca-path)
         (cl-ssl:tls-context-load-ca-certificates ctx ca-path)))
     ctx))
+
+;; Install the wrapper under the public name. The replacement goes through
+;; FDEFINITION instead of a second DEFUN: context.lisp defines
+;; CL-SSL:MAKE-TLS-CONTEXT first, and redefining it with DEFUN is exactly
+;; what SBCL's redefinition warning reports — this wrap is intentional.
+;; The function object keeps the wrapper's docstring and lambda list.
+(eval-when (:load-toplevel :execute)
+  (setf (fdefinition 'cl-ssl:make-tls-context)
+        (fdefinition '%unified-make-tls-context)))
 
 ;; ca-certificates loader already exists; ensure ca-file/ca-path aliases exist
 (defun tls-context-load-ca-certificates-ffi-compat (ctx path)

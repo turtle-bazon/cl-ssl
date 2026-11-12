@@ -788,9 +788,11 @@ Bits per RFC 5280 Section 4.2.1.3 (bit 0 = digitalSignature)."
         (when elem
           (let ((bits (cl-ssl.asn1:asn1-bit-string elem)))
             (when (and bits (> (length bits) 0))
-              (let ((unused (aref bits 0))
-                    (val nil)
-                    (nbits (- (* (1- (length bits)) 8) unused)))
+              ;; LET*, not LET: NBITS's init form reads UNUSED, and parallel
+              ;; LET bindings would evaluate it before UNUSED is bound.
+              (let* ((unused (aref bits 0))
+                     (val nil)
+                     (nbits (- (* (1- (length bits)) 8) unused)))
                 (dotimes (i nbits)
                   (let ((byte-idx (1+ (floor i 8)))
                         (bit-idx (- 7 (mod i 8))))

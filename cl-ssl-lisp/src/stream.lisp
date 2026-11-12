@@ -69,7 +69,7 @@ closing it afterwards."
                                      :start start :end end))
         ;; Non-(unsigned-byte 8) sequence fallback.
         (loop for i from start below end
-              do (stream-write-byte stream (elt seq i)))))
+              do (trivial-gray-streams:stream-write-byte stream (elt seq i)))))
   seq)
 
 (defmethod trivial-gray-streams:stream-force-output ((stream tls-stream))

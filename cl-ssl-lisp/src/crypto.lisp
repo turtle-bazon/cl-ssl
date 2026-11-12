@@ -434,6 +434,10 @@ as (values z0 z1 z2 z3)."
       (ghash-update xor-buf tab z0 z1 z2 z3 lb 16 lb-off xor-off))
     (values z0 z1 z2 z3)))
 
+;; GHASH below gates the PCLMULQDQ path on this; defined here rather than in
+;; the PCLMUL section further down because GHASH comes first in the file.
+(defparameter *pclmul-gcm-enabled* t)
+
 (defun ghash (h aad ciphertext &optional (end (length ciphertext)) (ct-start 0))
   "Compute GHASH(H, AAD || CT || lengths) per NIST SP 800-38D.
  AAD may be NIL. END and CT-START select the ciphertext byte range
@@ -878,7 +882,7 @@ LENGTH defaults to the hash output length when not supplied."
 Expand-Label(secret, Label, Transcript-Hash(Messages), L).
 OpenSSL 3.0.20's tls13_generate_secret (ssl/tls13_enc.c) for handshake/master
 and prov_tls13_hkdf_expand (providers/implementations/kdfs/hkdf.c) for
-traffic both call tls13_hkdf_expand which already bakes the "derived"
+traffic both call tls13_hkdf_expand which already bakes the \"derived\"
 pre-extract step into the EXTRACT_ONLY path — so the caller does NOT add
 an extra Derive(secret). This matches draft-ietf-tls-tls13-vectors-06
 handshake_secret 5b4f… and wire SERVER_HANDSHAKE_TRAFFIC_SECRET e.g.
@@ -934,7 +938,8 @@ RIGHTMOST 8 bytes of the 12-byte block)."
 ;;; Bit-for-bit identical to the table GHASH; gated on a self-test that
 ;;; compares both paths on deterministic vectors before first use.
 
-(defparameter *pclmul-gcm-enabled* t)
+;; *PCLMUL-GCM-ENABLED* lives next to GHASH above: GHASH reads it, and it
+;; comes first in the file.
 (defparameter *pclmul-cal* :unknown)
 
 (defvar *ghash-hw-key-cache* (%make-sync-cache :test #'equal))
@@ -1377,8 +1382,10 @@ value is WORK-OFFSET + ilen + 16."
     (if gcm
         ;; ---- GCM fast path ----
         (multiple-value-bind (h tab) (gcm-session key)
-          (multiple-value-bind (sc blk gh-acc gh-blk plo phi) (tls13-scratch)
-            (declare (type (simple-array (unsigned-byte 8) (*)) sc blk gh-acc gh-blk plo phi))
+          (multiple-value-bind (sc blk) (tls13-scratch)
+            ;; TLS13-SCRATCH returns six buffers; only SC and BLK are used on
+            ;; the GCM path (GH-ACC/GH-BLK/PLO/PHI belong to the older one).
+            (declare (type (simple-array (unsigned-byte 8) (*)) sc blk))
             (let ((o work-offset))
             (declare (type (simple-array (unsigned-byte 8) (*)) sc)
                      (type fixnum o))
@@ -1435,7 +1442,6 @@ value is WORK-OFFSET + ilen + 16."
             (multiple-value-bind (ciphertext tag)
                 (chacha20-poly1305-aead-encrypt key nonce additional-data
                                                  (subseq buf 0 ilen))
-              (declare (ignore ciphertext))
               ;; ChaCha encrypt is out-of-place: copy ciphertext back.
               (replace buf ciphertext)
               (replace buf tag :start1 ilen)

@@ -1208,25 +1208,9 @@ ChaCha20-Poly1305 always uses 32-byte keys regardless of hash."
       32
       (ecase hash-type (:sha256 16) (:sha384 32))))
 
-(defun tls13-recompute-transcript (hs-state)
-  "Recompute transcript hash over all accumulated handshake messages.
-When +tls13-debug-transcript-path+ is non-nil, dumps the raw transcript
-bytes to that path after each recompute (useful for Wireshark-style
-comparison with other implementations)."
-  (when (and (boundp '+tls13-debug-transcript-path+)
-             +tls13-debug-transcript-path+)
-    (with-open-file (f +tls13-debug-transcript-path+
-                       :element-type '(unsigned-byte 8)
-                       :direction :output :if-exists :supersede)
-      (write-sequence (cl-ssl.handshake::handshake-state-handshake-messages hs-state) f)))
-  (let ((hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)))
-    (setf (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state)
-          (ecase hash-type
-            (:sha256 (cl-ssl.crypto:sha256
-                      (cl-ssl.handshake::handshake-state-handshake-messages hs-state)))
-            (:sha384 (cl-ssl.crypto:sha384
-                      (cl-ssl.handshake::handshake-state-handshake-messages hs-state))))))
-  hs-state)
+;; TLS13-RECOMPUTE-TRANSCRIPT is defined in certificate.lisp ("moved from
+;; main.lisp so it is available in FFI builds"): defining it here as well
+;; redefined it on every load of cl-ssl-lisp-core.
 
 (defun tls13-record-handshake-keys (hs-state hash-type key-len c-hs-traffic
                                      s-hs-traffic)

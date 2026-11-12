@@ -21,10 +21,9 @@
 
 (in-package #:cl-ssl)
 
-(defun peer-closed (what)
-  "The connection ended in the middle of WHAT, which is not the same as WHAT
-never having arrived: a caller that waits for more input would wait forever."
-  (error 'tls-peer-closed :what what))
+;; PEER-CLOSED lives in cl-ssl-conditions/src/conditions.lisp, which every
+;; build loads before this file; a second definition here redefined it on
+;; every load.
 
 (defclass tls-buffered-stream
     (trivial-gray-streams:trivial-gray-stream-mixin
@@ -220,8 +219,14 @@ are not."
   byte)
 
 (defmethod trivial-gray-streams:stream-write-string ((stream tls-buffered-stream) string &optional start end)
-  (declare (ignore start end))
-  (stream-write-byte stream (char-code (char string 0))))
+  ;; The generic is qualified: CL-SSL does not import TRIVIAL-GRAY-STREAMS's
+  ;; symbols, so an unqualified call would name a function nothing defines.
+  (let ((start (or start 0))
+        (end (or end (length string))))
+    (loop for i from start below end
+          do (trivial-gray-streams:stream-write-byte
+              stream (char-code (char string i))))
+    string))
 
 (defmethod trivial-gray-streams:stream-finish-output ((stream tls-buffered-stream))
   (declare (ignore stream))
