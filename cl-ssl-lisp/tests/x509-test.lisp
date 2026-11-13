@@ -91,6 +91,22 @@
                :hostname "wrong.example.test")
               nil)
           (error () t)))))
+  (funcall check "PKCS#1 and PKCS#8 RSA keys parse as RSA, not EC"
+    (lambda ()
+      (let ((pkcs1 (cl-ssl.x509:parse-private-key
+                    (read-test-octets
+                     (ip-san-cert-file "server-key-pkcs1.pem"))))
+            (pkcs8 (cl-ssl.x509:parse-private-key
+                    (read-test-octets
+                     (ip-san-cert-file "server-key.pem")))))
+        ;; A PKCS#1 RSAPrivateKey starts like a SEC1 ECPrivateKey (SEQUENCE,
+        ;; INTEGER version), so the EC parser used to claim it and the server
+        ;; signed CertificateVerify with ECDSA against an RSA certificate.
+        (and (eq :rsa (getf pkcs1 :type))
+             (integerp (getf pkcs1 :n))
+             (null (getf pkcs1 :private-key-x))
+             (eq :rsa (getf pkcs8 :type))
+             (integerp (getf pkcs8 :n))))))
   (funcall check "PEM bundles decode leaf first and encode every certificate"
     (lambda ()
       (let* ((leaf-file (ip-san-cert-file "ecdsa-p384-leaf.pem"))

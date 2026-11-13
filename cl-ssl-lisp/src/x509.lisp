@@ -494,9 +494,19 @@ or NIL. Curve detection from the [0] named-curve parameter when present."
       (unless (and children (>= (length children) 2))
         (return-from parse-ec-private-key-sec1 nil))
       (let* ((version (cl-ssl.asn1:asn1-integer (first children)))
-             (priv-octets (cl-ssl.asn1:asn1-octet-string (second children)))
+             (priv-element (second children))
+             (priv-octets (cl-ssl.asn1:asn1-octet-string priv-element))
              (curve :secp256r1))
-        (declare (ignore version))
+        ;; RFC 5915 fixes the version at 1 and puts the scalar in an OCTET
+        ;; STRING.  Without both checks a PKCS#1 RSAPrivateKey, whose second
+        ;; element is the modulus INTEGER, was accepted as an EC key and the
+        ;; server signed CertificateVerify with ECDSA while its certificate
+        ;; held an RSA key.
+        (unless (and (= version 1)
+                     priv-octets
+                     (= 4 (cl-ssl.asn1:asn1-tag-number
+                           (cl-ssl.asn1:asn1-element-tag priv-element))))
+          (return-from parse-ec-private-key-sec1 nil))
         ;; optional context tags after the private key
         (when (>= (length children) 3)
           (let ((elem (third children)))
@@ -526,16 +536,19 @@ ECPrivateKey, and PEM-wrapped formats."
              (let ((inner (parse-rsa-private-key (getf pkcs8 :private-key-bytes))))
                (when inner
                  (cons :type (cons (getf pkcs8 :algorithm) inner)))))))))
+      ;; Try raw PKCS#1 RSAPrivateKey before SEC1.  Both start with a
+      ;; SEQUENCE and an INTEGER version, so the RSA shape is the more
+      ;; specific test; the SEC1 parser now also rejects a second element
+      ;; that is not an OCTET STRING.
+      (let ((pkcs1 (parse-rsa-private-key der-bytes)))
+        (when pkcs1
+          (return-from parse-private-key
+            (cons :type (cons :rsa pkcs1)))))
       ;; Try raw SEC1 ECPrivateKey ("EC PRIVATE KEY" PEM)
       (let ((ec (ignore-errors
                   (parse-ec-private-key-sec1 der-bytes))))
         (when ec
-          (return-from parse-private-key ec)))
-      ;; Try raw PKCS#1 RSAPrivateKey
-      (let ((pkcs1 (parse-rsa-private-key der-bytes)))
-        (when pkcs1
-          (return-from parse-private-key
-            (cons :type (cons :rsa pkcs1)))))))
+          (return-from parse-private-key ec)))))
 
 ;;; RSA public key parsing (for certificate verification)
 
