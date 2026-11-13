@@ -43,3 +43,56 @@
              (string= (cl-ssl.x509:extract-cn
                        (cl-ssl.x509:x509-certificate-subject cert))
                       "example.test"))))))
+
+;;; ECDSA chains whose signature algorithm and curve are not P-256/SHA-256.
+;;; Let's Encrypt signs with ECDSA P-384 and SHA-384, so this is the shape a
+;;; real ACME server presents.
+
+(defun load-test-cert (name)
+  (first (cl-ssl.x509:load-pem-bundle (ip-san-cert-file name))))
+
+(defun p384-chain-and-store ()
+  "VALUES leaf intermediate and a CA store holding the P-384 root."
+  (let ((leaf (load-test-cert "ecdsa-p384-leaf.pem"))
+        (intermediate (load-test-cert "ecdsa-p384-intermediate.pem"))
+        (root (load-test-cert "ecdsa-p384-root.pem"))
+        (store (cl-ssl.x509:make-ca-store)))
+    (cl-ssl.x509:ca-store-add-cert store root)
+    (values leaf intermediate store)))
+
+(defun run-x509-chain-tests (check)
+  (funcall check "ECDSA P-384/SHA-384 chain verifies"
+    (lambda ()
+      (multiple-value-bind (leaf intermediate store) (p384-chain-and-store)
+        (handler-case
+            (and (cl-ssl.x509:verify-certificate-chain
+                  (list leaf intermediate) store
+                  :hostname "ecdsa-p384.example.test")
+                 t)
+          (error () nil)))))
+  (funcall check "ECDSA-SHA384 certificate signature verifies"
+    (lambda ()
+      (multiple-value-bind (leaf intermediate) (p384-chain-and-store)
+        (cl-ssl.x509:verify-certificate-signature leaf intermediate))))
+  (funcall check "ECDSA chain rejects a wrong hostname"
+    (lambda ()
+      (multiple-value-bind (leaf intermediate store) (p384-chain-and-store)
+        (handler-case
+            (progn
+              (cl-ssl.x509:verify-certificate-chain
+               (list leaf intermediate) store
+               :hostname "wrong.example.test")
+              nil)
+          (error () t)))))
+  (funcall check "Critical basicConstraints and keyUsage parse"
+    (lambda ()
+      (multiple-value-bind (leaf intermediate) (p384-chain-and-store)
+        (and (not (cl-ssl.x509:has-basic-constraints-ca-p leaf))
+             (cl-ssl.x509:has-basic-constraints-ca-p intermediate)
+             (member 'cl-ssl.x509::digital-signature
+                     (cl-ssl.x509:key-usage-bits leaf))
+             (member 'cl-ssl.x509::key-cert-sign
+                     (cl-ssl.x509:key-usage-bits intermediate))
+             (member '(1 3 6 1 5 5 7 3 1)
+                     (cl-ssl.x509:extended-key-usages leaf)
+                     :test #'equal))))))

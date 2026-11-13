@@ -371,6 +371,8 @@ hands CAR the record, which is not a list."
     (run-hrr-tests check)
     (format t "~%--- X.509 SAN Tests ---~%")
     (run-x509-san-tests check)
+    (format t "~%--- X.509 Chain Tests ---~%")
+    (run-x509-chain-tests check)
     (format t "~%--- Cross-version Tests ---~%")
     (run-cross-version-tests check)
     (multiple-value-bind (passed failed) (funcall get-results)

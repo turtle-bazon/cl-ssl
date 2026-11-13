@@ -294,6 +294,7 @@
             #:compute-verify-data
             #:sign-ecdsa
            #:verify-ecdsa
+           #:verify-ecdsa-digest
            #:encode-ecdsa-signature
            #:decode-ecdsa-signature
            #:make-signed-server-key-exchange

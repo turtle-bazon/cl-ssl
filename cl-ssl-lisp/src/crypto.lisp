@@ -2304,6 +2304,38 @@ NIST curves, raw DH output for :x25519)."
   (let ((digest (sha256 data)))
     (ecdsa-verify-manual public-key-bytes digest r s)))
 
+(defun %ecdsa-scalar-octets (bytes size)
+  "Left-pad an ECDSA scalar to SIZE octets, or NIL when it is too wide."
+  (when (<= (length bytes) size)
+    (let ((out (make-array size :element-type '(unsigned-byte 8)
+                                :initial-element 0)))
+      (replace out bytes :start1 (- size (length bytes)))
+      out)))
+
+(defun verify-ecdsa-digest (public-key-bytes digest r s &optional (curve :secp256r1))
+  "Verify an ECDSA signature over the already-computed DIGEST.
+R and S are big-endian octet vectors. VERIFY-ECDSA hashes DATA with SHA-256
+and only knows P-256, which is enough for TLS CertificateVerify; an X.509
+chain names its own hash and curve, and Let's Encrypt signs with ECDSA P-384
+and SHA-384, so that path needs the digest and curve passed in. IRONCLAD's
+VERIFY-SIGNATURE expects a fixed-width r||s signature and the digest itself."
+  (handler-case
+      (let* ((size (ecase curve
+                     (:secp256r1 32)
+                     (:secp384r1 48)
+                     (:secp521r1 66)))
+             (r-octets (%ecdsa-scalar-octets r size))
+             (s-octets (%ecdsa-scalar-octets s size))
+             (signature (and r-octets s-octets
+                             (concatenate '(simple-array (unsigned-byte 8) (*))
+                                          r-octets s-octets)))
+             (key (and signature
+                       (ironclad-unsafe:make-public-key curve
+                                                        :y public-key-bytes))))
+        (and key
+             (ironclad-unsafe:verify-signature key digest signature)))
+    (error () nil)))
+
 (defun der-encode-integer (v)
   "DER-encode an unsigned big-endian integer V (byte vector): strip leading
 zeros, prepend 0x00 when the high bit is set, wrap as a DER INTEGER."
