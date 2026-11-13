@@ -5,6 +5,11 @@
 (defstruct (tls-context (:constructor %make-tls-context-ffi)
                         (:conc-name tls-context-))
   certificate
+  ;; The pure-Lisp handshake code in cl-ssl-lisp-core reads this slot even
+  ;; when OpenSSL does the handshake, so the FFI layout carries it too.
+  ;; OpenSSL loads the whole PEM bundle itself; this slot keeps the shared
+  ;; code compiling and tells QUIC consumers what the file held.
+  certificate-chain
   private-key
   private-key-plist
   protocols
@@ -139,10 +144,13 @@ points at the shared SSL_CTX."
                  (null ca-file)
                  (null ca-path))
         (ignore-errors (cl-ssl-ffi:context-set-default-verify-paths ffi-ctx)))
-      ;; Apply stored cert/key if they were set before ffi-ctx creation
+      ;; Apply stored cert/key if they were set before ffi-ctx creation.
+      ;; The chain loader is deliberate: a PEM file from ACME carries the
+      ;; leaf and its intermediates, and the handshake must send all of them.
       (when (tls-context-certificate ctx)
         (ignore-errors
-          (cl-ssl-ffi:context-set-certificate-file ffi-ctx (namestring (tls-context-certificate ctx)))))
+          (cl-ssl-ffi:context-set-certificate-chain-file
+           ffi-ctx (namestring (tls-context-certificate ctx)))))
       (when (tls-context-private-key ctx)
         (ignore-errors
           (cl-ssl-ffi:context-set-private-key-file ffi-ctx (namestring (tls-context-private-key ctx)))))
@@ -173,7 +181,7 @@ are paths, so a concurrent table covers the sharing without a global lock.")
   (let ((path (namestring cert-path)))
     (setf (tls-context-certificate ctx) path)
     (when (tls-context-ffi-ctx ctx)
-      (cl-ssl-ffi:context-set-certificate-file (tls-context-ffi-ctx ctx) path))
+      (cl-ssl-ffi:context-set-certificate-chain-file (tls-context-ffi-ctx ctx) path))
     ;; Cache DER bytes for consumers (e.g. QUIC) that need the certificate
     ;; in memory, mirroring the pure-CL backend, without clobbering the path
     ;; used by %ensure-ffi-ctx to load the certificate into OpenSSL.

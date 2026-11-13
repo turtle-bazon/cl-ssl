@@ -150,6 +150,18 @@ FILE_TYPE is 1 for PEM format. OpenSSL returns 1 on success, 0 on failure."
       (error 'ssl-context-error
              :error-message (format nil "Failed to load certificate from ~A" file)))))
 
+(defun context-set-certificate-chain-file (ctx file)
+  "Load a certificate and its intermediates from FILE into CTX.
+Unlike CONTEXT-SET-CERTIFICATE-FILE, which reads one certificate, this uses
+OpenSSL's chain loader, so the handshake carries the intermediate that signs
+the leaf.  FILE_TYPE is 1 for PEM format."
+  (let ((result (ssl-ctx-use-certificate-chain-file
+                 (ssl-context-pointer ctx) file)))
+    (when (zerop result)
+      (error 'ssl-context-error
+             :error-message (format nil "Failed to load certificate chain from ~A"
+                                    file)))))
+
 (defun context-set-private-key-file (ctx file)
   "Load a private key from FILE into CTX.
 FILE_TYPE is 1 for PEM format. OpenSSL returns 1 on success, 0 on failure."

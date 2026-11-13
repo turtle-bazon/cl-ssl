@@ -208,6 +208,7 @@
   (:use #:cl)
   (:export #:parse-certificate
            #:pem-decode
+           #:pem-decode-all
            #:parse-private-key
            #:parse-rsa-private-key
            #:parse-pkcs8-private-key

@@ -598,21 +598,27 @@ extensions carry the negotiated version and server key exchange."
   (vector (logand (ash suite -8) #xFF)
           (logand suite #xFF)))
 
-(defun encode-certificate (cert-bytes)
-  "Encode Certificate message (RFC 5246 Section 7.4.2):
-certificate_list_length(3) || certificate_length(3) || certificate_der."
-  (let* ((cert-len (length cert-bytes))
-         (list-len (+ 3 cert-len))
-         (payload (make-array (+ 3 list-len) :element-type '(unsigned-byte 8))))
-    ;; Certificate list length
-    (setf (aref payload 0) (logand (ash list-len -16) #xFF))
-    (setf (aref payload 1) (logand (ash list-len -8) #xFF))
-    (setf (aref payload 2) (logand list-len #xFF))
-    ;; Single certificate entry: length prefix + DER
-    (setf (aref payload 3) (logand (ash cert-len -16) #xFF))
-    (setf (aref payload 4) (logand (ash cert-len -8) #xFF))
-    (setf (aref payload 5) (logand cert-len #xFF))
-    (replace payload cert-bytes :start1 6)
+(defun encode-certificate (cert-list)
+  "Encode Certificate message (RFC 5246 Section 7.4.2) for CERT-LIST:
+certificate_list_length(3) || (certificate_length(3) || certificate_der)*.
+CERT-LIST is DER bytes, leaf first, then every intermediate.  Sending only
+the leaf makes a client fail with \"unable to get local issuer certificate\"
+even though the intermediate is present in the PEM file."
+  (let* ((entries
+           (mapcar (lambda (cert)
+                     (let ((entry (make-array (+ 3 (length cert))
+                                              :element-type '(unsigned-byte 8))))
+                       (%put-be24 entry 0 (length cert))
+                       (replace entry cert :start1 3)
+                       entry))
+                   cert-list))
+         (list-len (reduce #'+ entries :key #'length :initial-value 0))
+         (payload (make-array (+ 3 list-len) :element-type '(unsigned-byte 8)))
+         (position 3))
+    (%put-be24 payload 0 list-len)
+    (dolist (entry entries)
+      (replace payload entry :start1 position)
+      (incf position (length entry)))
     (encode-handshake +handshake-certificate+ payload)))
 
 (defun encode-server-key-exchange (params)

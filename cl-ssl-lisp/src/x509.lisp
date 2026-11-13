@@ -23,6 +23,42 @@ binary DER input never trips the UTF-8 decoder."
                                             (subseq text body-start body-end))))
               (cl-base64:base64-string-to-usb8-array base64-chars))))))))
 
+(defun pem-decode-all (bytes)
+  "Decode every CERTIFICATE block in a PEM bundle to DER, leaf first.
+A non-PEM input is returned as a one-element list, so a caller can treat a
+bare DER certificate and a bundle alike.  The chain order matters: RFC 5246
+and RFC 8446 both expect the sender's certificate first and its issuers
+after it."
+  (let ((marker "-----BEGIN CERTIFICATE-----")
+        (text (and (search (map '(vector (unsigned-byte 8)) #'char-code
+                               "-----BEGIN")
+                           bytes)
+                   (flexi-streams:octets-to-string bytes :external-format :utf-8))))
+    (unless text
+      (return-from pem-decode-all (list bytes)))
+    (let ((result nil)
+          (position 0))
+      (loop
+        (let ((start (search marker text :start2 position)))
+          (unless start (return))
+          (let* ((body-start (position #\Newline text :start start))
+                 (body-end (and body-start
+                                (search "-----END" text :start2 body-start))))
+            (unless (and body-start body-end)
+              (return))
+            (incf body-start)
+            (push (cl-base64:base64-string-to-usb8-array
+                   (remove-if
+                    (lambda (c)
+                      (member c '(#\Space #\Tab #\Newline #\Return)))
+                    (subseq text body-start body-end)))
+                  result)
+            (setf position (1+ body-end)))))
+      ;; A PEM file with no CERTIFICATE block is not a certificate bundle;
+      ;; fall back to PEM-DECODE so the caller sees the same failure as before.
+      (or (nreverse result)
+          (list (pem-decode bytes))))))
+
 ;;; X.509 certificate parsing (RFC 5280)
 
 (defstruct x509-certificate

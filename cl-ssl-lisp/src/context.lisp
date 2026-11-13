@@ -90,17 +90,22 @@ SINGLE-USE-TICKETS makes a session ticket resumable once only."
 (defparameter *cert-parse-cache* (make-hash-table :test #'equal))
 
 (defun tls-context-load-certificate (ctx cert-path)
-  "Load X.509 certificate from file. Handles PEM and DER formats."
+  "Load an X.509 certificate chain from file. Handles PEM and DER formats.
+The first certificate is the leaf; every following PEM block is an
+intermediate that has to travel with it.  A client that receives only the
+leaf cannot build a path to a root it trusts, even when that root is in its
+store, because the intermediate that signs the leaf is missing."
   (let* ((cache-key (list :cert cert-path))
-         (der (gethash cache-key *cert-parse-cache*)))
-    (unless der
+         (chain (gethash cache-key *cert-parse-cache*)))
+    (unless chain
       (with-open-file (stream cert-path :element-type '(unsigned-byte 8))
         (let ((bytes (make-array (file-length stream) :element-type '(unsigned-byte 8))))
           (read-sequence bytes stream)
-          ;; Decode PEM to DER for storage (TLS handshake sends DER)
-          (setf der (cl-ssl.x509:pem-decode bytes))))
-      (setf (gethash cache-key *cert-parse-cache*) der))
-    (setf (tls-context-certificate ctx) der))
+          ;; Decode PEM to DER for storage (TLS handshake sends DER).
+          (setf chain (cl-ssl.x509:pem-decode-all bytes))))
+      (setf (gethash cache-key *cert-parse-cache*) chain))
+    (setf (tls-context-certificate ctx) (first chain)
+          (tls-context-certificate-chain ctx) chain))
   ctx)
 
 (defun tls-context-load-private-key (ctx key-path)

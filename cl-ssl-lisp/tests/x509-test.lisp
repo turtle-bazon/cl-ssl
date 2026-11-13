@@ -51,6 +51,13 @@
 (defun load-test-cert (name)
   (first (cl-ssl.x509:load-pem-bundle (ip-san-cert-file name))))
 
+(defun read-test-octets (path)
+  (with-open-file (stream path :element-type '(unsigned-byte 8))
+    (let ((out (make-array (file-length stream)
+                           :element-type '(unsigned-byte 8))))
+      (read-sequence out stream)
+      out)))
+
 (defun p384-chain-and-store ()
   "VALUES leaf intermediate and a CA store holding the P-384 root."
   (let ((leaf (load-test-cert "ecdsa-p384-leaf.pem"))
@@ -84,6 +91,34 @@
                :hostname "wrong.example.test")
               nil)
           (error () t)))))
+  (funcall check "PEM bundles decode leaf first and encode every certificate"
+    (lambda ()
+      (let* ((leaf-file (ip-san-cert-file "ecdsa-p384-leaf.pem"))
+             (intermediate-file (ip-san-cert-file
+                                 "ecdsa-p384-intermediate.pem"))
+             (bundle (concatenate '(vector (unsigned-byte 8))
+                                  (read-test-octets leaf-file)
+                                  (read-test-octets intermediate-file)))
+             (chain (cl-ssl.x509:pem-decode-all bundle))
+             (message (cl-ssl.handshake::encode-certificate chain))
+             ;; ENCODE-CERTIFICATE returns handshake type(1) + length(3)
+             ;; before the certificate_list.
+             (payload (subseq message 4)))
+        (and (= 2 (length chain))
+             (equalp (cl-ssl.x509:pem-decode
+                      (read-test-octets leaf-file))
+                     (first chain))
+             ;; certificate_list_length is the sum of every entry's
+             ;; 3-byte length prefix and DER body.
+             (= (+ (* 2 3) (reduce #'+ chain :key #'length))
+                (+ (ash (aref payload 0) 16)
+                   (ash (aref payload 1) 8)
+                   (aref payload 2)))
+             ;; The first entry's length is the leaf's DER length.
+             (= (length (first chain))
+                (+ (ash (aref payload 3) 16)
+                   (ash (aref payload 4) 8)
+                   (aref payload 5)))))))
   (funcall check "Critical basicConstraints and keyUsage parse"
     (lambda ()
       (multiple-value-bind (leaf intermediate) (p384-chain-and-store)

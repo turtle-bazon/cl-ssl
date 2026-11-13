@@ -413,6 +413,13 @@ BIO_meth_set-write-ex."
   (file :string)
   (type :int))
 
+;; SSL_CTX_use_certificate_chain_file reads the leaf and every following
+;; certificate in the PEM file, which is what lets the handshake carry the
+;; intermediate the client needs to build a path to a trusted root.
+(defcfun ("SSL_CTX_use_certificate_chain_file" ssl-ctx-use-certificate-chain-file) :int
+  (ctx ssl-ctx)
+  (file :string))
+
 (defcfun ("SSL_CTX_use_PrivateKey_file" ssl-ctx-use-private-key-file) :int
   (ctx ssl-ctx)
   (file :string)

@@ -46,6 +46,7 @@
            #:context-set-default-verify-paths
            #:context-set-verify-mode
            #:context-set-certificate-file
+           #:context-set-certificate-chain-file
            #:context-set-private-key-file
            #:context-set-alpn-protocols
 
