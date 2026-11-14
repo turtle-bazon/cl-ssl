@@ -546,6 +546,16 @@ so a caller that assembles the hello itself can use it too."
   (progn
     (cl-ssl.handshake:append-handshake-message hs-state payload)
     (let ((client-hello (cl-ssl.handshake::decode-client-hello ch-payload)))
+      ;; SNI is read from the ClientHello before the certificate is chosen.
+      ;; The provider answers with the material for this name; a NIL answer
+      ;; keeps whatever the listener loaded.
+      (let ((name (getf client-hello :server-name)))
+        (when (and name (tls-context-servername-provider ctx))
+          (multiple-value-bind (cert key)
+              (funcall (tls-context-servername-provider ctx) name)
+            (when (and cert key)
+              (tls-context-load-certificate ctx cert)
+              (tls-context-load-private-key ctx key)))))
       (setf (cl-ssl.handshake::handshake-state-client-random hs-state)
             (getf client-hello :client-random))
       (client-hello-note-extensions hs-state client-hello)

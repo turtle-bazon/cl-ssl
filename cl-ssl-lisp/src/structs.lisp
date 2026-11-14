@@ -44,6 +44,9 @@
   verify-mode       ; :none, :peer, :fail-if-no-peer-cert
   ca-certificates   ; trusted CA certificates (hash table)
   ca-cert-paths     ; list of PEM file paths to load
+  ;; A function of the client's SNI name returning (VALUES cert key), or NIL.
+  ;; The server handshake calls it before it sends the certificate.
+  servername-provider
   hostname          ; server hostname for verification
   session-cache     ; session cache for resumption
   (session-cache-lock (bordeaux-threads:make-lock "session-cache"))

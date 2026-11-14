@@ -32,6 +32,7 @@
                               min-version max-version
                               cipher-suites alpn-protocols hostname
                               verify-mode ca-certificates ca-file ca-path
+                              servername-provider
                               session-cache method)
   "Unified make-tls-context for lisp backend. Accepts superset of keys
 from both backends; extra keys (ca-file, ca-path, method) are mapped.
@@ -59,6 +60,7 @@ range; when given, they override PROTOCOLS."
               :protocols protocols :cipher-suites cipher-suites
               :alpn-protocols alpn-protocols :hostname hostname
               :verify-mode verify-mode :ca-certificates ca-certificates
+              :servername-provider servername-provider
               :session-cache session-cache)))
     ;; FFI compat: ca-file / ca-path as additional CA locations
     (when ca-file
@@ -98,4 +100,15 @@ range; when given, they override PROTOCOLS."
   "Return the certificate as DER bytes (pure-CL backend stores DER)."
   (tls-context-certificate ctx))
 
+(defun tls-context-certificate-chain-bytes (ctx)
+  "The certificate chain as DER byte vectors, leaf first.
+
+A TLS server has to send the whole chain, not just the leaf: a client that
+trusts the root still cannot build a path to it without the intermediate
+that signed the leaf, and refuses the handshake."
+  (or (tls-context-certificate-chain ctx)
+      (let ((leaf (tls-context-certificate ctx)))
+        (when leaf (list leaf)))))
+
 (export 'tls-context-certificate-bytes :cl-ssl)
+(export 'tls-context-certificate-chain-bytes :cl-ssl)

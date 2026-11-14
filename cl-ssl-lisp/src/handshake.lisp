@@ -1208,6 +1208,30 @@ Returns (values entries-alist new-pos)."
               (parse-pre-shared-key-client payload pos ext-len))
         (values (+ pos ext-len) result))))
 
+(defun %parse-server-name (payload pos ext-len result)
+  "Parse a server_name extension body and record its host_name.
+The list is a 2-byte length, then entries of name_type, 2-byte length and
+name.  Only the first host_name is the one a server may use; RFC 6066
+forbids more than one of the same type.  Always advances exactly EXT-LEN."
+  (let ((end (+ pos ext-len))
+        (p (+ pos 2))
+        (name nil))
+    (when (>= ext-len 2)
+      (loop while (< (+ p 3) end)
+            do (let ((type (aref payload p))
+                     (len (%be16 payload (+ p 1))))
+                 (incf p 3)
+                 (when (> (+ p len) end)
+                   (return))
+                 (when (and (= type 0) (null name))
+                   (setf name (flexi-streams:octets-to-string
+                               (subseq payload p (+ p len))
+                               :external-format :utf-8)))
+                 (incf p len))))
+    (when name
+      (setf (getf result :server-name) name))
+    (values end result)))
+
 (defun %parse-alpn (payload pos ext-len result)
   "Parse an ALPN extension body. Returns (values new-pos new-result).
 Always advances exactly EXT-LEN bytes: the loop in parse-tls13-extensions
@@ -1229,6 +1253,7 @@ mismatched length field shift every following extension."
     (,+ext-signature-algorithms+ . ,#'%parse-sig-algs)
     (,+ext-psk-key-exchange-modes+ . ,#'%parse-psk-modes)
     (,+ext-pre-shared-key+ . ,#'%parse-psk)
+    (,+ext-server-name+ . ,#'%parse-server-name)
     (,+ext-application-layer-protocol-negotiation+ . ,#'%parse-alpn)))
 
 (defun parse-tls13-extensions (payload pos &optional (end (length payload)))
@@ -1355,6 +1380,7 @@ mismatched length field shift every following extension."
                         :signature-algorithms (getf exts :signature-algorithms)
                         :pre-shared-key (getf exts :pre-shared-key)
                         :psk-modes (getf exts :psk-modes)
+                        :server-name (getf exts :server-name)
                         ;; RFC 7301 3.2: the ClientHello carries the list the
                         ;; client offers and the server picks from it, so this is
                         ;; the whole list. The ServerHello carries one protocol,

@@ -25,7 +25,7 @@
                               (protocols '(:tls-1.2 :tls-1.3))
                               cipher-suites alpn-protocols hostname
                               verify-mode ca-certificates session-cache
-                              single-use-tickets)
+                              single-use-tickets servername-provider)
   "Create a TLS context with optional PEM certificate/key paths,
 allowed protocol versions, cipher suites, ALPN protocols, and hostname.
 SINGLE-USE-TICKETS makes a session ticket resumable once only."
@@ -60,6 +60,8 @@ SINGLE-USE-TICKETS makes a session ticket resumable once only."
       (setf (tls-context-session-cache ctx) session-cache))
     (when single-use-tickets
       (setf (tls-context-single-use-tickets ctx) single-use-tickets))
+    (when servername-provider
+      (setf (tls-context-servername-provider ctx) servername-provider))
     ctx))
 
 (defun tls-context-add-protocol (ctx protocol)
