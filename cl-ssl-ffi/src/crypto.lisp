@@ -15,6 +15,8 @@
 
 (cffi:define-foreign-library libcrypto
   (:unix (:or "libcrypto.so.3" "libcrypto.so.1.1" "libcrypto.so"))
+  ;; Windows: libcrypto-<major>-x64.dll (OpenSSL 4 vs 3); try both.
+  (:windows (:or "libcrypto-4-x64.dll" "libcrypto-3-x64.dll" "libcrypto-1_1-x64.dll" "libcrypto.dll"))
   (t (:default "libcrypto")))
 (cffi:use-foreign-library libcrypto)
 

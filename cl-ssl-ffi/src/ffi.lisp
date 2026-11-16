@@ -13,16 +13,19 @@
 ;;; Library loading
 ;;; ---------------------------------------------------------------------------
 
+;;; On Windows the DLLs are named libcrypto-<major>-x64.dll (OpenSSL 4
+;;; ships libcrypto-4-x64.dll, OpenSSL 3 ships libcrypto-3-x64.dll).  Try
+;;; the newest first, keep the old names for existing installations.
 (define-foreign-library libcrypto
   (:darwin (:or "libcrypto.dylib" "libcrypto.3.dylib" "libcrypto.1.1.dylib"))
   (:unix (:or "libcrypto.so.3" "libcrypto.so.1.1" "libcrypto.so.1.0.2" "libcrypto.so"))
-  (:windows (:or "libcrypto-3-x64.dll" "libcrypto-1_1-x64.dll" "libcrypto.dll"))
+  (:windows (:or "libcrypto-4-x64.dll" "libcrypto-3-x64.dll" "libcrypto-1_1-x64.dll" "libcrypto.dll"))
   (t (:default "libcrypto")))
 
 (define-foreign-library libssl
   (:darwin (:or "libssl.dylib" "libssl.3.dylib" "libssl.1.1.dylib"))
   (:unix (:or "libssl.so.3" "libssl.so.1.1" "libssl.so.1.0.2" "libssl.so"))
-  (:windows (:or "libssl-3-x64.dll" "libssl-1_1-x64.dll" "libssl.dll"))
+  (:windows (:or "libssl-4-x64.dll" "libssl-3-x64.dll" "libssl-1_1-x64.dll" "libssl.dll"))
   (t (:default "libssl")))
 
 (use-foreign-library libcrypto)
