@@ -5,6 +5,11 @@
 (defstruct (tls-context (:constructor %make-tls-context-ffi)
                         (:conc-name tls-context-))
   certificate
+  ;; The pure-Lisp handshake code in cl-ssl-lisp-core reads this slot even
+  ;; when OpenSSL does the handshake, so the FFI layout carries it too.
+  ;; OpenSSL loads the whole PEM bundle itself; this slot keeps the shared
+  ;; code compiling and tells QUIC consumers what the file held.
+  certificate-chain
   private-key
   private-key-plist
   protocols
@@ -15,6 +20,10 @@
   ca-certificates
   ca-file
   ca-path
+  ;; A function of the client's SNI name returning (VALUES cert key), or NIL.
+  ;; OpenSSL calls it during the handshake so one listener can serve several
+  ;; names from separate certificate stores.
+  servername-provider
   hostname
   session-cache
   ffi-ctx
@@ -38,6 +47,7 @@
                               min-version max-version
                               cipher-suites alpn-protocols hostname
                               verify-mode ca-certificates ca-file ca-path
+                              servername-provider
                               session-cache method)
   (declare (ignore method))
   (let* ((protocols (or (when (or min-version max-version)
@@ -63,6 +73,7 @@
               :ca-certificates ca-certificates
               :ca-file ca-file
               :ca-path ca-path
+              :servername-provider servername-provider
               :session-cache (or session-cache (make-hash-table :test (quote equal))))))
     (when certificate (tls-context-load-certificate ctx certificate))
     (when private-key (tls-context-load-private-key ctx private-key))
@@ -95,6 +106,7 @@ points at the shared SSL_CTX."
               :ca-certificates (tls-context-ca-certificates template)
               :ca-file (tls-context-ca-file template)
               :ca-path (tls-context-ca-path template)
+              :servername-provider (tls-context-servername-provider template)
               :hostname (tls-context-hostname template)
               :session-cache (tls-context-session-cache template)
               :certificate (tls-context-certificate template)
@@ -129,6 +141,13 @@ points at the shared SSL_CTX."
                      :ca-file ca-file
                      :ca-path ca-path)))
       (setf (tls-context-ffi-ctx ctx) ffi-ctx)
+      ;; SNI is installed on the shared SSL_CTX: the callback runs for every
+      ;; connection that uses it and replaces the certificate on the SSL
+      ;; object, so the per-connection context clone stays untouched.
+      (when (tls-context-servername-provider ctx)
+        (ignore-errors
+          (cl-ssl-ffi:context-set-servername-provider
+           ffi-ctx (tls-context-servername-provider ctx))))
       ;; A peer-verifying context with no explicit CA material trusts the
       ;; system store, exactly as the pure-Lisp client does through
       ;; CL-SSL.X509:MAKE-DEFAULT-CA-STORE. OpenSSL does not load its default
@@ -139,10 +158,13 @@ points at the shared SSL_CTX."
                  (null ca-file)
                  (null ca-path))
         (ignore-errors (cl-ssl-ffi:context-set-default-verify-paths ffi-ctx)))
-      ;; Apply stored cert/key if they were set before ffi-ctx creation
+      ;; Apply stored cert/key if they were set before ffi-ctx creation.
+      ;; The chain loader is deliberate: a PEM file from ACME carries the
+      ;; leaf and its intermediates, and the handshake must send all of them.
       (when (tls-context-certificate ctx)
         (ignore-errors
-          (cl-ssl-ffi:context-set-certificate-file ffi-ctx (namestring (tls-context-certificate ctx)))))
+          (cl-ssl-ffi:context-set-certificate-chain-file
+           ffi-ctx (namestring (tls-context-certificate ctx)))))
       (when (tls-context-private-key ctx)
         (ignore-errors
           (cl-ssl-ffi:context-set-private-key-file ffi-ctx (namestring (tls-context-private-key ctx)))))
@@ -173,21 +195,25 @@ are paths, so a concurrent table covers the sharing without a global lock.")
   (let ((path (namestring cert-path)))
     (setf (tls-context-certificate ctx) path)
     (when (tls-context-ffi-ctx ctx)
-      (cl-ssl-ffi:context-set-certificate-file (tls-context-ffi-ctx ctx) path))
-    ;; Cache DER bytes for consumers (e.g. QUIC) that need the certificate
+      (cl-ssl-ffi:context-set-certificate-chain-file (tls-context-ffi-ctx ctx) path))
+    ;; Cache the DER bytes for consumers (e.g. QUIC) that need the certificate
     ;; in memory, mirroring the pure-CL backend, without clobbering the path
-    ;; used by %ensure-ffi-ctx to load the certificate into OpenSSL.
+    ;; used by %ensure-ffi-ctx to load the certificate into OpenSSL.  Every
+    ;; CERTIFICATE block is kept, leaf first: OpenSSL sends the whole bundle
+    ;; itself, but a QUIC server frames its own Certificate message and has to
+    ;; know the intermediates too.
     (ignore-errors
       (let* ((pkg (find-package :cl-ssl.x509))
-             (pem-decode (and pkg (find-symbol "PEM-DECODE" pkg))))
-        (when pem-decode
+             (pem-decode-all (and pkg (find-symbol "PEM-DECODE-ALL" pkg))))
+        (when pem-decode-all
           (with-open-file (stream cert-path :element-type '(unsigned-byte 8))
             (let* ((bytes (make-array (file-length stream) :element-type '(unsigned-byte 8)))
                    (_ (read-sequence bytes stream))
-                   (der (funcall (symbol-function pem-decode) bytes)))
+                   (chain (funcall (symbol-function pem-decode-all) bytes)))
               (declare (ignore _))
-              (when der
-                (setf (cl-cht:cht-gethash path *ffi-cert-der-cache*) der)))))))
+              (when chain
+                (setf (tls-context-certificate-chain ctx) chain)
+                (setf (cl-cht:cht-gethash path *ffi-cert-der-cache*) (first chain))))))))
     ctx))
 
 (defun tls-context-load-private-key (ctx key-path)
@@ -263,6 +289,11 @@ are paths, so a concurrent table covers the sharing without a global lock.")
          (ffi-ctx (%ensure-ffi-ctx ctx :method method))
          (conn (cl-ssl-ffi:make-ssl-connection ffi-ctx)))
     (setf (tls-context-ffi-conn ctx) conn)
+    ;; A client that names its target lets a server with several certificate
+    ;; stores present the right one.  It has to be set before the handshake
+    ;; starts, because the name is an extension of the ClientHello.
+    (when (and (eq role :client) (tls-context-hostname ctx))
+      (cl-ssl-ffi:ssl-set-hostname conn (tls-context-hostname ctx)))
     (when (tls-context-resumption-session ctx)
       (cl-ssl-ffi:ssl-set-session conn (tls-context-resumption-session ctx)))
     (let ((fd (%fd-from-stream stream)))
@@ -737,8 +768,11 @@ the buffered stream around each step, which keeps the SSL cursor in OpenSSL."
               (cl-ssl-ffi:ssl-set-alpn-select-cb
                conn (tls-context-alpn-protocols ctx))))
         (ecase role
-          (:client (cl-ssl-ffi::ssl-set-connect-state
-                    (cl-ssl-ffi:ssl-connection-pointer conn)))
+          (:client
+           (when (tls-context-hostname ctx)
+             (cl-ssl-ffi:ssl-set-hostname conn (tls-context-hostname ctx)))
+           (cl-ssl-ffi::ssl-set-connect-state
+            (cl-ssl-ffi:ssl-connection-pointer conn)))
           (:server (cl-ssl-ffi::ssl-set-accept-state
                     (cl-ssl-ffi:ssl-connection-pointer conn)))))))
   (tls-context-ffi-conn ctx))
@@ -871,6 +905,16 @@ the buffered stream around each step, which keeps the SSL cursor in OpenSSL."
                 (when der
                   (setf (cl-cht:cht-gethash path *ffi-cert-der-cache*) der)
                   der))))))))
+
+(defun tls-context-certificate-chain-bytes (ctx)
+  "The certificate chain as DER byte vectors, leaf first.
+
+OpenSSL sends the whole bundle for an ordinary TLS handshake, but a QUIC
+server frames its own Certificate message and needs the intermediates as
+well as the leaf."
+  (or (tls-context-certificate-chain ctx)
+      (let ((leaf (tls-context-certificate-bytes ctx)))
+        (when leaf (list leaf)))))
 
 (defun %bytes->hex-string (bytes)
   (format nil "~{~2,'0X~}" (coerce bytes 'list)))

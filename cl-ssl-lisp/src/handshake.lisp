@@ -598,21 +598,27 @@ extensions carry the negotiated version and server key exchange."
   (vector (logand (ash suite -8) #xFF)
           (logand suite #xFF)))
 
-(defun encode-certificate (cert-bytes)
-  "Encode Certificate message (RFC 5246 Section 7.4.2):
-certificate_list_length(3) || certificate_length(3) || certificate_der."
-  (let* ((cert-len (length cert-bytes))
-         (list-len (+ 3 cert-len))
-         (payload (make-array (+ 3 list-len) :element-type '(unsigned-byte 8))))
-    ;; Certificate list length
-    (setf (aref payload 0) (logand (ash list-len -16) #xFF))
-    (setf (aref payload 1) (logand (ash list-len -8) #xFF))
-    (setf (aref payload 2) (logand list-len #xFF))
-    ;; Single certificate entry: length prefix + DER
-    (setf (aref payload 3) (logand (ash cert-len -16) #xFF))
-    (setf (aref payload 4) (logand (ash cert-len -8) #xFF))
-    (setf (aref payload 5) (logand cert-len #xFF))
-    (replace payload cert-bytes :start1 6)
+(defun encode-certificate (cert-list)
+  "Encode Certificate message (RFC 5246 Section 7.4.2) for CERT-LIST:
+certificate_list_length(3) || (certificate_length(3) || certificate_der)*.
+CERT-LIST is DER bytes, leaf first, then every intermediate.  Sending only
+the leaf makes a client fail with \"unable to get local issuer certificate\"
+even though the intermediate is present in the PEM file."
+  (let* ((entries
+           (mapcar (lambda (cert)
+                     (let ((entry (make-array (+ 3 (length cert))
+                                              :element-type '(unsigned-byte 8))))
+                       (%put-be24 entry 0 (length cert))
+                       (replace entry cert :start1 3)
+                       entry))
+                   cert-list))
+         (list-len (reduce #'+ entries :key #'length :initial-value 0))
+         (payload (make-array (+ 3 list-len) :element-type '(unsigned-byte 8)))
+         (position 3))
+    (%put-be24 payload 0 list-len)
+    (dolist (entry entries)
+      (replace payload entry :start1 position)
+      (incf position (length entry)))
     (encode-handshake +handshake-certificate+ payload)))
 
 (defun encode-server-key-exchange (params)
@@ -1202,6 +1208,30 @@ Returns (values entries-alist new-pos)."
               (parse-pre-shared-key-client payload pos ext-len))
         (values (+ pos ext-len) result))))
 
+(defun %parse-server-name (payload pos ext-len result)
+  "Parse a server_name extension body and record its host_name.
+The list is a 2-byte length, then entries of name_type, 2-byte length and
+name.  Only the first host_name is the one a server may use; RFC 6066
+forbids more than one of the same type.  Always advances exactly EXT-LEN."
+  (let ((end (+ pos ext-len))
+        (p (+ pos 2))
+        (name nil))
+    (when (>= ext-len 2)
+      (loop while (< (+ p 3) end)
+            do (let ((type (aref payload p))
+                     (len (%be16 payload (+ p 1))))
+                 (incf p 3)
+                 (when (> (+ p len) end)
+                   (return))
+                 (when (and (= type 0) (null name))
+                   (setf name (flexi-streams:octets-to-string
+                               (subseq payload p (+ p len))
+                               :external-format :utf-8)))
+                 (incf p len))))
+    (when name
+      (setf (getf result :server-name) name))
+    (values end result)))
+
 (defun %parse-alpn (payload pos ext-len result)
   "Parse an ALPN extension body. Returns (values new-pos new-result).
 Always advances exactly EXT-LEN bytes: the loop in parse-tls13-extensions
@@ -1223,6 +1253,7 @@ mismatched length field shift every following extension."
     (,+ext-signature-algorithms+ . ,#'%parse-sig-algs)
     (,+ext-psk-key-exchange-modes+ . ,#'%parse-psk-modes)
     (,+ext-pre-shared-key+ . ,#'%parse-psk)
+    (,+ext-server-name+ . ,#'%parse-server-name)
     (,+ext-application-layer-protocol-negotiation+ . ,#'%parse-alpn)))
 
 (defun parse-tls13-extensions (payload pos &optional (end (length payload)))
@@ -1349,6 +1380,7 @@ mismatched length field shift every following extension."
                         :signature-algorithms (getf exts :signature-algorithms)
                         :pre-shared-key (getf exts :pre-shared-key)
                         :psk-modes (getf exts :psk-modes)
+                        :server-name (getf exts :server-name)
                         ;; RFC 7301 3.2: the ClientHello carries the list the
                         ;; client offers and the server picks from it, so this is
                         ;; the whole list. The ServerHello carries one protocol,

@@ -29,7 +29,12 @@
 ;;; cl-ssl-lisp-core uses it under either backend.
 #-ssl-backend-ffi
 (defstruct (tls-context (:constructor %make-tls-context))
-  certificate       ; X.509 certificate (DER bytes)
+  certificate       ; X.509 leaf certificate (DER bytes)
+  ;; Leaf first, then every intermediate from the PEM file.  A TLS server
+  ;; must send them with the leaf: a client that receives only the leaf
+  ;; cannot build a path to a root it trusts, even when the root is in its
+  ;; store, because it does not have the intermediate that signs the leaf.
+  certificate-chain
   private-key       ; ironclad RSA/ECC private key object
   private-key-plist ; parsed key plist (:type :n :e :d :p :q ...)
   protocols         ; list of supported protocols
@@ -39,6 +44,9 @@
   verify-mode       ; :none, :peer, :fail-if-no-peer-cert
   ca-certificates   ; trusted CA certificates (hash table)
   ca-cert-paths     ; list of PEM file paths to load
+  ;; A function of the client's SNI name returning (VALUES cert key), or NIL.
+  ;; The server handshake calls it before it sends the certificate.
+  servername-provider
   hostname          ; server hostname for verification
   session-cache     ; session cache for resumption
   (session-cache-lock (bordeaux-threads:make-lock "session-cache"))

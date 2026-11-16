@@ -46,8 +46,10 @@
            #:context-set-default-verify-paths
            #:context-set-verify-mode
            #:context-set-certificate-file
+           #:context-set-certificate-chain-file
            #:context-set-private-key-file
            #:context-set-alpn-protocols
+           #:context-set-servername-provider
 
             ;; Version constants
             #:+tls1-version+
@@ -85,6 +87,7 @@
            #:ssl-get-peer-certificate
            #:ssl-get-verify-result
            #:ssl-set-alpn-protocols
+           #:ssl-set-hostname
            #:ssl-clear-server-alpn-protocols
            #:ssl-set-alpn-select-cb
            #:ssl-get-alpn-selected

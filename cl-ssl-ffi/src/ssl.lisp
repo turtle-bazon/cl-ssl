@@ -350,6 +350,87 @@ OpenSSL drives this as server side ALPN; the client-side API has no callback."
    (%ssl-alpn-select-callback-pointer))
   0)
 
+;;; ---------------------------------------------------------------------------
+;;; Server name indication
+;;; ---------------------------------------------------------------------------
+
+(defun ssl-set-hostname (conn hostname)
+  "Ask for HOSTNAME in CONN's ClientHello (SSL_set_tlsext_host_name).
+A server that serves several names chooses its certificate from this, so a
+client that leaves it out gets whatever the listener's default is.  Returns
+T when OpenSSL accepted the name."
+  (when (and conn hostname (plusp (length hostname)))
+    (cffi:with-foreign-string (name hostname)
+      (= 1 (ssl-ctrl (ssl-connection-pointer conn)
+                     +ssl-ctrl-set-tlsext-hostname+
+                     +tlsext-nametype-host-name+
+                     name)))))
+
+(defvar *servername-providers* (cl-cht:make-cht :test 'eql :size 64 :mode :auto)
+  "SNI provider per SSL_CTX pointer, so one process can serve several names.
+The callback only looks this up; it never builds a context or reads a file
+before the provider has chosen the material.")
+
+(defvar *servername-callback* nil
+  "The pinned C callback for the servername select function above.")
+
+(defun context-set-servername-provider (ctx provider)
+  "Install PROVIDER on CTX.  PROVIDER takes the client's SNI name and returns
+\(VALUES cert-path key-path), or NIL to leave the context's certificate in
+place.  It is called during the handshake, before OpenSSL sends a
+certificate, and the material is applied to that connection only."
+  (setf (cl-cht:cht-gethash (pointer-address (ssl-context-pointer ctx))
+                            *servername-providers*)
+        provider)
+  (ssl-ctx-callback-ctrl (ssl-context-pointer ctx)
+                         +ssl-ctrl-set-tlsext-servername-cb+
+                         (%ssl-servername-callback-pointer))
+  0)
+
+(defun %ssl-servername-callback-pointer ()
+  (unless *servername-callback*
+    (setf *servername-callback*
+          (callback servername-select-callback)))
+  *servername-callback*)
+
+(defun %ssl-connection-servername (ssl)
+  "The host_name SNI value SSL asked for, or NIL."
+  (let ((ptr (ssl-get-servername-raw ssl +tlsext-nametype-host-name+)))
+    (unless (or (null ptr) (null-pointer-p ptr))
+      (foreign-string-to-lisp ptr))))
+
+(defcallback servername-select-callback :int
+    ((ssl ssl-pointer)
+     (alert :pointer)
+     (arg :pointer))
+  "Ask the context's provider which certificate this name needs.
+SSL_TLSEXT_ERR_OK leaves the current certificate alone; a provider that
+answers with material but cannot load it fails the handshake with a fatal
+alert rather than serving a certificate for another name."
+  (declare (ignore alert arg))
+  (handler-case
+      (let* ((ctx (ssl-get-ssl-ctx-raw ssl))
+             (provider (and ctx
+                            (cl-cht:cht-gethash (pointer-address ctx)
+                                                *servername-providers*))))
+        (when provider
+          (let ((name (%ssl-connection-servername ssl)))
+            (multiple-value-bind (cert key) (funcall provider name)
+              (when (and cert key)
+                (unless (and (= 1 (ssl-use-certificate-chain-file
+                                   ssl (namestring cert)))
+                             (= 1 (ssl-use-private-key-file
+                                   ssl (namestring key) +ssl-filettype-pem+)))
+                  (format *error-output*
+                          "cl-ssl-ffi: cannot load the certificate for ~A~%"
+                          (or name "the requested name"))
+                  (finish-output *error-output*)
+                  (return-from servername-select-callback 2))))))
+        0)
+    (error (e)
+      (format *error-output* "cl-ssl-ffi: SNI selection failed: ~A~%" e)
+      (finish-output *error-output*)
+      2)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Error string helper

@@ -23,6 +23,42 @@ binary DER input never trips the UTF-8 decoder."
                                             (subseq text body-start body-end))))
               (cl-base64:base64-string-to-usb8-array base64-chars))))))))
 
+(defun pem-decode-all (bytes)
+  "Decode every CERTIFICATE block in a PEM bundle to DER, leaf first.
+A non-PEM input is returned as a one-element list, so a caller can treat a
+bare DER certificate and a bundle alike.  The chain order matters: RFC 5246
+and RFC 8446 both expect the sender's certificate first and its issuers
+after it."
+  (let ((marker "-----BEGIN CERTIFICATE-----")
+        (text (and (search (map '(vector (unsigned-byte 8)) #'char-code
+                               "-----BEGIN")
+                           bytes)
+                   (flexi-streams:octets-to-string bytes :external-format :utf-8))))
+    (unless text
+      (return-from pem-decode-all (list bytes)))
+    (let ((result nil)
+          (position 0))
+      (loop
+        (let ((start (search marker text :start2 position)))
+          (unless start (return))
+          (let* ((body-start (position #\Newline text :start start))
+                 (body-end (and body-start
+                                (search "-----END" text :start2 body-start))))
+            (unless (and body-start body-end)
+              (return))
+            (incf body-start)
+            (push (cl-base64:base64-string-to-usb8-array
+                   (remove-if
+                    (lambda (c)
+                      (member c '(#\Space #\Tab #\Newline #\Return)))
+                    (subseq text body-start body-end)))
+                  result)
+            (setf position (1+ body-end)))))
+      ;; A PEM file with no CERTIFICATE block is not a certificate bundle;
+      ;; fall back to PEM-DECODE so the caller sees the same failure as before.
+      (or (nreverse result)
+          (list (pem-decode bytes))))))
+
 ;;; X.509 certificate parsing (RFC 5280)
 
 (defstruct x509-certificate
@@ -48,6 +84,7 @@ binary DER input never trips the UTF-8 decoder."
 (defvar *ed25519-oid* '(1 3 101 112))
 (defvar *ecdsa-with-sha256-oid* '(1 2 840 10045 4 3 2))
 (defvar *ecdsa-with-sha384-oid* '(1 2 840 10045 4 3 3))
+(defvar *ecdsa-with-sha512-oid* '(1 2 840 10045 4 3 4))
 
 ;;; Named curves
 (defvar *nist-p256-oid* '(1 2 840 10045 3 1 7))
@@ -242,6 +279,7 @@ failed on the DER header bytes rather than on a date."
     ((equal alg-oid *ec-public-key-oid*) :ec)
     ((equal alg-oid *ecdsa-with-sha256-oid*) :ecdsa-sha256)
     ((equal alg-oid *ecdsa-with-sha384-oid*) :ecdsa-sha384)
+    ((equal alg-oid *ecdsa-with-sha512-oid*) :ecdsa-sha512)
     ((equal alg-oid *ed25519-oid*) :ed25519)
     (t :unknown)))
 
@@ -456,9 +494,19 @@ or NIL. Curve detection from the [0] named-curve parameter when present."
       (unless (and children (>= (length children) 2))
         (return-from parse-ec-private-key-sec1 nil))
       (let* ((version (cl-ssl.asn1:asn1-integer (first children)))
-             (priv-octets (cl-ssl.asn1:asn1-octet-string (second children)))
+             (priv-element (second children))
+             (priv-octets (cl-ssl.asn1:asn1-octet-string priv-element))
              (curve :secp256r1))
-        (declare (ignore version))
+        ;; RFC 5915 fixes the version at 1 and puts the scalar in an OCTET
+        ;; STRING.  Without both checks a PKCS#1 RSAPrivateKey, whose second
+        ;; element is the modulus INTEGER, was accepted as an EC key and the
+        ;; server signed CertificateVerify with ECDSA while its certificate
+        ;; held an RSA key.
+        (unless (and (= version 1)
+                     priv-octets
+                     (= 4 (cl-ssl.asn1:asn1-tag-number
+                           (cl-ssl.asn1:asn1-element-tag priv-element))))
+          (return-from parse-ec-private-key-sec1 nil))
         ;; optional context tags after the private key
         (when (>= (length children) 3)
           (let ((elem (third children)))
@@ -488,16 +536,19 @@ ECPrivateKey, and PEM-wrapped formats."
              (let ((inner (parse-rsa-private-key (getf pkcs8 :private-key-bytes))))
                (when inner
                  (cons :type (cons (getf pkcs8 :algorithm) inner)))))))))
+      ;; Try raw PKCS#1 RSAPrivateKey before SEC1.  Both start with a
+      ;; SEQUENCE and an INTEGER version, so the RSA shape is the more
+      ;; specific test; the SEC1 parser now also rejects a second element
+      ;; that is not an OCTET STRING.
+      (let ((pkcs1 (parse-rsa-private-key der-bytes)))
+        (when pkcs1
+          (return-from parse-private-key
+            (cons :type (cons :rsa pkcs1)))))
       ;; Try raw SEC1 ECPrivateKey ("EC PRIVATE KEY" PEM)
       (let ((ec (ignore-errors
                   (parse-ec-private-key-sec1 der-bytes))))
         (when ec
-          (return-from parse-private-key ec)))
-      ;; Try raw PKCS#1 RSAPrivateKey
-      (let ((pkcs1 (parse-rsa-private-key der-bytes)))
-        (when pkcs1
-          (return-from parse-private-key
-            (cons :type (cons :rsa pkcs1)))))))
+          (return-from parse-private-key ec)))))
 
 ;;; RSA public key parsing (for certificate verification)
 
@@ -572,6 +623,7 @@ RSAPublicKey DER (the BIT STRING content). Returns plist with :n :e or NIL."
       ((equal algo *sha512-with-rsa-encryption-oid*) :sha512)
       ((equal algo *ecdsa-with-sha256-oid*) :sha256)
       ((equal algo *ecdsa-with-sha384-oid*) :sha384)
+      ((equal algo *ecdsa-with-sha512-oid*) :sha512)
       (t nil))))
 
 (defun signature-algorithm-type (sig-alg)
@@ -583,7 +635,8 @@ RSAPublicKey DER (the BIT STRING content). Returns plist with :n :e or NIL."
            (equal algo *sha512-with-rsa-encryption-oid*))
        :rsa)
       ((or (equal algo *ecdsa-with-sha256-oid*)
-           (equal algo *ecdsa-with-sha384-oid*))
+           (equal algo *ecdsa-with-sha384-oid*)
+           (equal algo *ecdsa-with-sha512-oid*))
        :ecdsa)
       ((equal algo *ed25519-oid*) :ed25519)
       (t nil))))
@@ -606,6 +659,43 @@ certificate signature ever verified and no CA-signed chain was accepted."
          (cl-ssl.crypto::rsa-verify-pkcs1-v15 pub-key hash-type tbs-bytes
                                                 sig-bytes))))
 
+(defun ec-public-key-curve (public-key)
+  "The NIST curve of an EC SubjectPublicKeyInfo plist, from its point width.
+An uncompressed point is 1 + 2*coordinate-octets bytes; the compressed forms
+are accepted too because the point decoder understands them. NIL when the
+width names no curve this verifier knows."
+  (let ((bytes (if (listp public-key)
+                   (getf public-key :key-bytes)
+                   public-key)))
+    (case (and bytes (length bytes))
+      ((65 33) :secp256r1)
+      ((97 49) :secp384r1)
+      ((133 67) :secp521r1)
+      (t nil))))
+
+(defun verify-ecdsa-certificate-signature (issuer-pub sig-alg tbs-bytes sig-bytes)
+  "Verify an X.509 ECDSA signature with the hash and curve it names.
+The digest has to come from SIG-ALG: a P-384 chain signed with ECDSA-SHA384
+does not verify against the SHA-256/P-256 pair VERIFY-ECDSA assumes."
+  (let* ((hash-type (signature-algorithm-hash sig-alg))
+         (key-bytes (if (listp issuer-pub)
+                        (getf issuer-pub :key-bytes)
+                        issuer-pub))
+         (curve (ec-public-key-curve issuer-pub))
+         (digest (cond ((null hash-type) nil)
+                       ((eq hash-type :sha256) (cl-ssl.crypto:sha256 tbs-bytes))
+                       ((eq hash-type :sha384) (cl-ssl.crypto:sha384 tbs-bytes))
+                       ((eq hash-type :sha512) (cl-ssl.crypto:sha512 tbs-bytes))
+                       (t nil))))
+    (and digest
+         key-bytes
+         curve
+         (multiple-value-bind (r s-val)
+             (cl-ssl.crypto:decode-ecdsa-signature sig-bytes)
+           (and r s-val
+                (cl-ssl.crypto:verify-ecdsa-digest
+                 key-bytes digest r s-val curve))))))
+
 (defun verify-certificate-signature (cert issuer-cert)
   "Verify CERT signature using ISSUER-CERT public key. Returns T if valid."
   (let ((sig-alg (x509-certificate-signature-algorithm cert))
@@ -622,11 +712,7 @@ certificate signature ever verified and no CA-signed chain was accepted."
          (let ((hash-type (signature-algorithm-hash sig-alg)))
            (verify-rsa-certificate-signature issuer-pub hash-type tbs-bytes sig-bytes)))
         (:ecdsa
-         (multiple-value-bind (r s-val)
-               (cl-ssl.crypto:decode-ecdsa-signature sig-bytes)
-             (cl-ssl.crypto:verify-ecdsa
-              (if (listp issuer-pub) (getf issuer-pub :key-bytes) issuer-pub)
-              tbs-bytes r s-val)))
+         (verify-ecdsa-certificate-signature issuer-pub sig-alg tbs-bytes sig-bytes))
         (:ed25519
          (let ((pub-bytes (if (listp issuer-pub) (getf issuer-pub :key-bytes) issuer-pub)))
            (when (and pub-bytes (= (length pub-bytes) 32))
@@ -647,21 +733,29 @@ certificate signature ever verified and no CA-signed chain was accepted."
 
 (defun has-basic-constraints-ca-p (cert)
   "Check if certificate has basicConstraints CA=TRUE."
-  (let ((extensions (x509-certificate-extensions cert))
-        (bc-oid '(2 5 29 19)))
-    (dolist (ext extensions)
-      (let ((ext-children (cl-ssl.asn1:asn1-sequence ext)))
-        (when (and ext-children (>= (length ext-children) 2))
-          (let ((oid (cl-ssl.asn1:asn1-object-identifier (first ext-children))))
-            (when (equal oid bc-oid)
-              (let* ((extn-value (cl-ssl.asn1:asn1-octet-string (second ext-children)))
-                     (bc-seq (cl-ssl.asn1:parse-asn1-sequence extn-value 0)))
-                (when bc-seq
-                  (let ((bc-children (cl-ssl.asn1:asn1-sequence bc-seq)))
-                    (when (and bc-children (>= (length bc-children) 1))
-                      (let ((ca-flag (cl-ssl.asn1:asn1-element-value (first bc-children))))
-                        (return (and ca-flag (> (length ca-flag) 0)
-                                     (not (zerop (aref ca-flag 0)))))))))))))))))
+  (dolist (ext (x509-certificate-extensions cert) nil)
+    (let ((children (cl-ssl.asn1:asn1-sequence ext)))
+      (when (and children
+                 (equal (cl-ssl.asn1:asn1-object-identifier (first children))
+                        '(2 5 29 19)))
+        ;; An extension is OID [critical BOOLEAN] extnValue.  A critical
+        ;; basicConstraints carries the BOOLEAN, so the value is not always
+        ;; SECOND; reading the BOOLEAN as the value made every critical CA
+        ;; certificate look like a leaf.
+        (let ((octet (find-if
+                      (lambda (child)
+                        (eq (cl-ssl.asn1:asn1-tag-number
+                             (cl-ssl.asn1:asn1-element-tag child))
+                            cl-ssl.asn1::+tag-octet-string+))
+                      (rest children))))
+          (when octet
+            (let* ((value (cl-ssl.asn1:asn1-octet-string octet))
+                   (bc (cl-ssl.asn1:parse-asn1-sequence value 0))
+                   (fields (and bc (cl-ssl.asn1:asn1-sequence bc))))
+              (when fields
+                (let ((flag (cl-ssl.asn1:asn1-element-value (first fields))))
+                  (return (and flag (> (length flag) 0)
+                               (not (zerop (aref flag 0))))))))))))))
 
 ;;; Name matching for chain building
 
@@ -765,7 +859,10 @@ memoized; callers must treat it as read-only."
   "Find extension with OID in CERT. Returns the extnValue octet-string bytes or NIL."
   (let ((exts (x509-certificate-extensions cert)))
     (dolist (ext exts)
-      (let ((children (and (consp ext) (cl-ssl.asn1:asn1-sequence (first ext)))))
+      ;; EXT is an ASN.1 element, not a cons of (element . rest); testing
+      ;; CONSP here matched nothing and silently disabled keyUsage and
+      ;; extendedKeyUsage checks.
+      (let ((children (cl-ssl.asn1:asn1-sequence ext)))
         (when children
           (let ((oid-val (cl-ssl.asn1:asn1-object-identifier (first children))))
             (when (equal oid-val oid)
@@ -785,15 +882,17 @@ Bits per RFC 5280 Section 4.2.1.3 (bit 0 = digitalSignature)."
       ;; keyUsage is a BIT STRING inside the octet string; parse inner DER
       (let ((elem (ignore-errors (cl-ssl.asn1:parse-asn1 bytes 0))))
         (when elem
-          (let ((bits (cl-ssl.asn1:asn1-bit-string elem)))
+          ;; ASN1-BIT-STRING strips the leading unused-bit count and returns
+          ;; it as a second value.  Treating the stripped data as if it still
+          ;; carried that byte made every keyUsage parse produce NIL, so the
+          ;; leaf and issuer checks below were silently skipped.
+          (multiple-value-bind (bits unused)
+              (cl-ssl.asn1:asn1-bit-string elem)
             (when (and bits (> (length bits) 0))
-              ;; LET*, not LET: NBITS's init form reads UNUSED, and parallel
-              ;; LET bindings would evaluate it before UNUSED is bound.
-              (let* ((unused (aref bits 0))
-                     (val nil)
-                     (nbits (- (* (1- (length bits)) 8) unused)))
+              (let ((val nil)
+                    (nbits (- (* (length bits) 8) unused)))
                 (dotimes (i nbits)
-                  (let ((byte-idx (1+ (floor i 8)))
+                  (let ((byte-idx (floor i 8))
                         (bit-idx (- 7 (mod i 8))))
                     (when (logbitp bit-idx (aref bits byte-idx))
                       (push (nth i '(digital-signature non-repudiation

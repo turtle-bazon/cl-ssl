@@ -25,7 +25,7 @@
                               (protocols '(:tls-1.2 :tls-1.3))
                               cipher-suites alpn-protocols hostname
                               verify-mode ca-certificates session-cache
-                              single-use-tickets)
+                              single-use-tickets servername-provider)
   "Create a TLS context with optional PEM certificate/key paths,
 allowed protocol versions, cipher suites, ALPN protocols, and hostname.
 SINGLE-USE-TICKETS makes a session ticket resumable once only."
@@ -60,6 +60,8 @@ SINGLE-USE-TICKETS makes a session ticket resumable once only."
       (setf (tls-context-session-cache ctx) session-cache))
     (when single-use-tickets
       (setf (tls-context-single-use-tickets ctx) single-use-tickets))
+    (when servername-provider
+      (setf (tls-context-servername-provider ctx) servername-provider))
     ctx))
 
 (defun tls-context-add-protocol (ctx protocol)
@@ -89,65 +91,80 @@ SINGLE-USE-TICKETS makes a session ticket resumable once only."
 #-sbcl
 (defparameter *cert-parse-cache* (make-hash-table :test #'equal))
 
+(defun file-cache-stamp (path)
+  "The cache component that changes when PATH is rewritten.
+A certificate store renews by replacing the same path, so a cache keyed by
+path alone would keep serving the previous certificate and key."
+  (ignore-errors (file-write-date path)))
+
 (defun tls-context-load-certificate (ctx cert-path)
-  "Load X.509 certificate from file. Handles PEM and DER formats."
-  (let* ((cache-key (list :cert cert-path))
-         (der (gethash cache-key *cert-parse-cache*)))
-    (unless der
+  "Load an X.509 certificate chain from file. Handles PEM and DER formats.
+The first certificate is the leaf; every following PEM block is an
+intermediate that has to travel with it.  A client that receives only the
+leaf cannot build a path to a root it trusts, even when that root is in its
+store, because the intermediate that signs the leaf is missing."
+  (let* ((cache-key (list :cert cert-path (file-cache-stamp cert-path)))
+         (chain (gethash cache-key *cert-parse-cache*)))
+    (unless chain
       (with-open-file (stream cert-path :element-type '(unsigned-byte 8))
         (let ((bytes (make-array (file-length stream) :element-type '(unsigned-byte 8))))
           (read-sequence bytes stream)
-          ;; Decode PEM to DER for storage (TLS handshake sends DER)
-          (setf der (cl-ssl.x509:pem-decode bytes))))
-      (setf (gethash cache-key *cert-parse-cache*) der))
-    (setf (tls-context-certificate ctx) der))
+          ;; Decode PEM to DER for storage (TLS handshake sends DER).
+          (setf chain (cl-ssl.x509:pem-decode-all bytes))))
+      (setf (gethash cache-key *cert-parse-cache*) chain))
+    (setf (tls-context-certificate ctx) (first chain)
+          (tls-context-certificate-chain ctx) chain))
   ctx)
 
 (defun tls-context-load-private-key (ctx key-path)
   "Load private key from file (PEM or DER). Parses PKCS#1/PKCS#8 and creates ironclad key.
-Parsed plist is memoized by path."
-  ;; fast path: the key object itself is immutable and safe to share, so a
-  ;; worker builds it once instead of once per accepted connection.
-  (let ((obj (gethash (list :key-object key-path) *cert-parse-cache*)))
-    (when obj
-      (setf (tls-context-private-key ctx) obj
-            (tls-context-private-key-plist ctx)
-            (gethash (list :key key-path) *cert-parse-cache*))
-      (return-from tls-context-load-private-key ctx)))
-  (when (gethash (list :key key-path) *cert-parse-cache*)
-    (let ((parsed (gethash (list :key key-path) *cert-parse-cache*)))
-      (setf (tls-context-private-key-plist ctx) parsed)
-      (let ((type (getf parsed :type)))
-        (if (eq type :rsa)
-            (let ((obj (cl-ssl.crypto:make-rsa-private-key
-                        (getf parsed :n) (getf parsed :e) (getf parsed :d)
-                        (getf parsed :p) (getf parsed :q))))
-              (setf (tls-context-private-key ctx) obj
-                    (gethash (list :key-object key-path) *cert-parse-cache*) obj))
-            (setf (tls-context-private-key ctx) parsed
-                  (gethash (list :key-object key-path) *cert-parse-cache*) parsed)))
-      (return-from tls-context-load-private-key ctx)))
-  (with-open-file (stream key-path :element-type '(unsigned-byte 8))
-    (let ((bytes (make-array (file-length stream) :element-type '(unsigned-byte 8))))
-      (read-sequence bytes stream)
-      (let ((parsed (cl-ssl.x509:parse-private-key bytes)))
-        (when parsed
-          (setf (gethash (list :key key-path) *cert-parse-cache*) parsed)
-          (setf (tls-context-private-key-plist ctx) parsed)
-          (let ((type (getf parsed :type)))
-            (case type
-              (:rsa
-               (let ((obj (cl-ssl.crypto:make-rsa-private-key
-                           (getf parsed :n)
-                           (getf parsed :e)
-                           (getf parsed :d)
-                           (getf parsed :p)
-                           (getf parsed :q))))
-                 (setf (tls-context-private-key ctx) obj
-                       (gethash (list :key-object key-path) *cert-parse-cache*) obj)))
-              (otherwise
-               (setf (tls-context-private-key ctx) parsed
-                     (gethash (list :key-object key-path) *cert-parse-cache*) parsed))))))))
+Parsed plist is memoized by path and file write date."
+  (let* ((stamp (file-cache-stamp key-path))
+         (key-cache-key (list :key key-path stamp))
+         (object-cache-key (list :key-object key-path stamp)))
+    ;; fast path: the key object itself is immutable and safe to share, so a
+    ;; worker builds it once instead of once per accepted connection.
+    (let ((obj (gethash object-cache-key *cert-parse-cache*)))
+      (when obj
+        (setf (tls-context-private-key ctx) obj
+              (tls-context-private-key-plist ctx)
+              (gethash key-cache-key *cert-parse-cache*))
+        (return-from tls-context-load-private-key ctx)))
+    (when (gethash key-cache-key *cert-parse-cache*)
+      (let ((parsed (gethash key-cache-key *cert-parse-cache*)))
+        (setf (tls-context-private-key-plist ctx) parsed)
+        (let ((type (getf parsed :type)))
+          (if (eq type :rsa)
+              (let ((obj (cl-ssl.crypto:make-rsa-private-key
+                          (getf parsed :n) (getf parsed :e) (getf parsed :d)
+                          (getf parsed :p) (getf parsed :q))))
+                (setf (tls-context-private-key ctx) obj
+                      (gethash object-cache-key *cert-parse-cache*) obj))
+              (setf (tls-context-private-key ctx) parsed
+                    (gethash object-cache-key *cert-parse-cache*) parsed)))
+        (return-from tls-context-load-private-key ctx)))
+    (with-open-file (stream key-path :element-type '(unsigned-byte 8))
+      (let ((bytes (make-array (file-length stream)
+                               :element-type '(unsigned-byte 8))))
+        (read-sequence bytes stream)
+        (let ((parsed (cl-ssl.x509:parse-private-key bytes)))
+          (when parsed
+            (setf (gethash key-cache-key *cert-parse-cache*) parsed)
+            (setf (tls-context-private-key-plist ctx) parsed)
+            (let ((type (getf parsed :type)))
+              (case type
+                (:rsa
+                 (let ((obj (cl-ssl.crypto:make-rsa-private-key
+                             (getf parsed :n)
+                             (getf parsed :e)
+                             (getf parsed :d)
+                             (getf parsed :p)
+                             (getf parsed :q))))
+                   (setf (tls-context-private-key ctx) obj
+                         (gethash object-cache-key *cert-parse-cache*) obj)))
+                (otherwise
+                 (setf (tls-context-private-key ctx) parsed
+                       (gethash object-cache-key *cert-parse-cache*) parsed)))))))))
   ctx)
 
 ;;; CA certificate management

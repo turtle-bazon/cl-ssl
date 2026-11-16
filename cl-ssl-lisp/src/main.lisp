@@ -546,6 +546,16 @@ so a caller that assembles the hello itself can use it too."
   (progn
     (cl-ssl.handshake:append-handshake-message hs-state payload)
     (let ((client-hello (cl-ssl.handshake::decode-client-hello ch-payload)))
+      ;; SNI is read from the ClientHello before the certificate is chosen.
+      ;; The provider answers with the material for this name; a NIL answer
+      ;; keeps whatever the listener loaded.
+      (let ((name (getf client-hello :server-name)))
+        (when (and name (tls-context-servername-provider ctx))
+          (multiple-value-bind (cert key)
+              (funcall (tls-context-servername-provider ctx) name)
+            (when (and cert key)
+              (tls-context-load-certificate ctx cert)
+              (tls-context-load-private-key ctx key)))))
       (setf (cl-ssl.handshake::handshake-state-client-random hs-state)
             (getf client-hello :client-random))
       (client-hello-note-extensions hs-state client-hello)
@@ -587,7 +597,8 @@ so a caller that assembles the hello itself can use it too."
     (when (tls-context-certificate ctx)
       (send-handshake-record stream hs-state
                              (cl-ssl.handshake::encode-certificate
-                              (tls-context-certificate ctx))
+                              (or (tls-context-certificate-chain ctx)
+                                  (list (tls-context-certificate ctx))))
                              :version version))
     (when (ecdhe-cipher-suite-p cipher-suite)
       (send-ske-ecdhe stream hs-state ctx))
@@ -1655,15 +1666,16 @@ The client echoes this request context in its Certificate."
   "Our Certificate, with the OCSP response stapled if we have one to staple."
   (unless (tls-context-certificate ctx)
     (error "TLS 1.3 server requires a certificate"))
-  (let ((leaf (tls-context-certificate ctx))
-        (ocsp (and (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state)
-                   (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state))))
+  (let* ((leaf (tls-context-certificate ctx))
+         (chain (or (tls-context-certificate-chain ctx) (list leaf)))
+         (ocsp (and (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state)
+                    (cl-ssl.handshake::handshake-state-tls13-stapled-ocsp hs-state))))
     (tls13-send-handshake-message stream hs-state
                                   (cl-ssl.handshake::encode-tls13-certificate
-                                   (list (if ocsp
+                                   (cons (if ocsp
                                              (list :der leaf :ocsp ocsp)
-                                             leaf)))))
-)
+                                             leaf)
+                                         (rest chain))))))
 
 (defun tls13-send-server-certificate-verify (stream hs-state ctx)
   "CertificateVerify: our signature over the transcript through Certificate."
@@ -2409,7 +2421,8 @@ covers the transcript through our Certificate."
       (tls13-send-handshake-message
        stream hs-state
        (cl-ssl.handshake::encode-tls13-certificate
-        (list (tls-context-certificate ctx))
+        (or (tls-context-certificate-chain ctx)
+            (list (tls-context-certificate ctx)))
         (cl-ssl.handshake::handshake-state-tls13-cert-request-context hs-state)))
       ;; CertificateVerify over transcript through our Certificate,
       ;; signed with the CLIENT context string

@@ -208,6 +208,7 @@
   (:use #:cl)
   (:export #:parse-certificate
            #:pem-decode
+           #:pem-decode-all
            #:parse-private-key
            #:parse-rsa-private-key
            #:parse-pkcs8-private-key
@@ -294,6 +295,7 @@
             #:compute-verify-data
             #:sign-ecdsa
            #:verify-ecdsa
+           #:verify-ecdsa-digest
            #:encode-ecdsa-signature
            #:decode-ecdsa-signature
            #:make-signed-server-key-exchange

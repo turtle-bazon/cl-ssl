@@ -118,6 +118,16 @@ Return type goes LAST (CFFI convention: arg-type arg-val ... return-type)."
 (defconstant +ssl-ctrl-set-max-proto-version+ 124)
 (defconstant +ssl-ctrl-set-curves-list+ 92)
 (defconstant +ssl-ctrl-set-options+ 32)
+;; SSL_CTRL_SET_TLSEXT_SERVERNAME_CB, from ssl.h.  The public
+;; SSL_CTX_set_tlsext_servername_callback macro expands to a call of
+;; SSL_CTX_callback_ctrl with this command.
+(defconstant +ssl-ctrl-set-tlsext-servername-cb+ 53)
+;; SSL_CTRL_SET_TLSEXT_HOSTNAME, the command behind the client's
+;; SSL_set_tlsext_host_name macro: it is how a client puts its target name
+;; in the ClientHello, and a server with several certificates needs it.
+(defconstant +ssl-ctrl-set-tlsext-hostname+ 55)
+(defconstant +tlsext-nametype-host-name+ 0)
+(defconstant +ssl-filettype-pem+ 1)
 (defconstant +ssl-op-no-ssl2+        #x01000000)
 (defconstant +ssl-op-no-ssl3+        #x02000000)
 (defconstant +ssl-op-no-tls1+        #x04000000)
@@ -416,6 +426,13 @@ BIO_meth_set-write-ex."
   (file :string)
   (type :int))
 
+;; SSL_CTX_use_certificate_chain_file reads the leaf and every following
+;; certificate in the PEM file, which is what lets the handshake carry the
+;; intermediate the client needs to build a path to a trusted root.
+(defcfun ("SSL_CTX_use_certificate_chain_file" ssl-ctx-use-certificate-chain-file) :int
+  (ctx ssl-ctx)
+  (file :string))
+
 (defcfun ("SSL_CTX_use_PrivateKey_file" ssl-ctx-use-private-key-file) :int
   (ctx ssl-ctx)
   (file :string)
@@ -428,6 +445,34 @@ BIO_meth_set-write-ex."
   (ctx ssl-ctx)
   (protos :pointer)
   (protoslen :unsigned-int))
+
+;; SSL_CTX_set_tlsext_servername_callback is a macro over this function:
+;; its third argument is a plain function pointer, so a CFFI :pointer is the
+;; right type.  The callback runs while the ClientHello is parsed, before
+;; OpenSSL picks the certificate, which is where a name can still change it.
+(defcfun ("SSL_CTX_callback_ctrl" ssl-ctx-callback-ctrl) :long
+  (ctx ssl-ctx)
+  (cmd :int)
+  (cb :pointer))
+
+(defcfun ("SSL_get_servername" ssl-get-servername-raw) :pointer
+  (ssl ssl-pointer)
+  (type :int))
+
+(defcfun ("SSL_get_SSL_CTX" ssl-get-ssl-ctx-raw) ssl-ctx
+  (ssl ssl-pointer))
+
+;; Per-connection certificate override.  The servername callback runs before
+;; the certificate is sent, so these replace the shared context's material for
+;; this handshake only, without cloning the context or touching ALPN.
+(defcfun ("SSL_use_certificate_chain_file" ssl-use-certificate-chain-file) :int
+  (ssl ssl-pointer)
+  (file :string))
+
+(defcfun ("SSL_use_PrivateKey_file" ssl-use-private-key-file) :int
+  (ssl ssl-pointer)
+  (file :string)
+  (type :int))
 
 ;;; ---------------------------------------------------------------------------
 ;;; SSL connection functions
