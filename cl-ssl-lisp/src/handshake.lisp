@@ -362,7 +362,10 @@ Secure renegotiation is unconditional. For TLS <= 1.2 we must also advertise
 supported_groups, ec_point_formats and signature_algorithms ourselves; the
 TLS 1.3 path adds its own alongside key_share, and duplicates are illegal."
   (declare (ignore state))
-  (let ((exts (list (encode-extension #xff01 (vector 0 0)))))
+  ;; RFC 5746 3.4: renegotiated_connection<0..255>, empty on a first
+  ;; handshake - one zero byte. Two zero bytes were malformed, and strict
+  ;; servers (the Kilo gateway) dropped the connection on the ClientHello.
+  (let ((exts (list (encode-extension #xff01 (vector 0)))))
     (unless tls13-p
       ;; supported_groups (RFC 8422): x25519, secp256r1, secp384r1
       (setf exts (append exts
@@ -411,10 +414,13 @@ payload is built, because the binders hash the message that precedes them."
                                  +sig-algo-rsa-pss-rsae-sha256+
                                  #x0401            ; rsa_pkcs1_sha256
                                  #x0201))          ; rsa_pkcs1_sha1, CBC/SHA
-                          ;; RFC 8446 4.3.2 status_request wants an empty
-                          ;; CertificateStatusList: two zero bytes.
+                          ;; RFC 6066 8: CertificateStatusRequest is a
+                          ;; status_type (1, ocsp) and an OCSPStatusRequest
+                          ;; of two empty lists. Two zero bytes (status_type
+                          ;; 0, cut short) were malformed: strict servers
+                          ;; dropped the connection on the ClientHello.
                           (encode-extension +ext-status-request+
-                                             (vector #x00 #x00)))))
+                                             (vector #x01 #x00 #x00 #x00 #x00)))))
       (when (handshake-state-tls13-psk state)
         (setf exts (append exts
                         (list (encode-psk-key-exchange-modes-extension

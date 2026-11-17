@@ -349,6 +349,7 @@ hands CAR the record, which is not a list."
     (format t "~%--- TLS 1.3 Tests ---~%")
     (run-tls-1.3-tests check)
     (run-tls13-handshake-buffer-tests check)
+    (run-client-hello-encoding-tests check)
     (format t "~%--- Certificate Verification Tests ---~%")
     (run-cert-verify-tests check)
     (format t "~%--- X.509 Time Tests ---~%")

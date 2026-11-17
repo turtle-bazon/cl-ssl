@@ -534,3 +534,44 @@ then signalling tls-need-more-input like a starved stream."
                 (= 11 (cl-ssl::tls13-next-handshake-message nil hs))
                 (= 15 (cl-ssl::tls13-peek-handshake-type nil hs))
                 (= 15 (cl-ssl::tls13-next-handshake-message nil hs)))))))))
+
+;;; --- ClientHello extension encodings ---
+;;; Strict servers drop a ClientHello with a malformed extension without an
+;;; alert: renegotiation_info was two zero bytes and status_request was two
+;;; zero bytes, and the Kilo AI gateway closed every connection.
+
+(defun %client-hello-extensions (hello)
+  "The extensions of the encoded ClientHello HELLO as an alist type -> data."
+  (let* ((p (+ 4 2 32))
+         (p (+ p 1 (aref hello p)))
+         (p (+ p 2 (logior (ash (aref hello p) 8) (aref hello (1+ p)))))
+         (p (+ p 1 (aref hello p)))
+         (end (+ p 2 (logior (ash (aref hello p) 8) (aref hello (1+ p)))))
+         (p (+ p 2))
+         (exts '()))
+    (loop while (< p end)
+          do (let ((type (logior (ash (aref hello p) 8) (aref hello (1+ p))))
+                   (len (logior (ash (aref hello (+ p 2)) 8) (aref hello (+ p 3)))))
+               (push (cons type (subseq hello (+ p 4) (+ p 4 len))) exts)
+               (incf p (+ 4 len))))
+    (nreverse exts)))
+
+(defun run-client-hello-encoding-tests (check)
+  (dolist (version (list #x0304 #x0303))
+    (let ((version version))
+      (funcall check (format nil "ClientHello ~4,'0X: renegotiation_info is one zero byte" version)
+        (lambda ()
+          (let* ((hs (cl-ssl.handshake::make-handshake-state))
+                 (exts (progn (setf (cl-ssl.handshake::handshake-state-version hs) version
+                                    (cl-ssl.handshake::handshake-state-hostname hs) "example.com")
+                              (%client-hello-extensions
+                               (cl-ssl.handshake::encode-client-hello hs)))))
+            (equalp #(0) (cdr (assoc #xff01 exts))))))))
+  (funcall check "ClientHello 1.3: status_request is ocsp with two empty lists"
+    (lambda ()
+      (let* ((hs (cl-ssl.handshake::make-handshake-state))
+             (exts (progn (setf (cl-ssl.handshake::handshake-state-version hs) #x0304
+                                (cl-ssl.handshake::handshake-state-hostname hs) "example.com")
+                          (%client-hello-extensions
+                           (cl-ssl.handshake::encode-client-hello hs)))))
+        (equalp #(1 0 0 0 0) (cdr (assoc 5 exts)))))))
