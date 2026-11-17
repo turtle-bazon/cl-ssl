@@ -1407,78 +1407,71 @@ Skips compatibility ChangeCipherSpec records. Returns (values content-type plain
   (tls13-recompute-transcript hs-state)
   (tls13-send-record stream hs-state cl-ssl.record::+content-handshake+ message-bytes phase))
 
+(defun %tls13-hs-buffer (hs-state)
+  "The handshake byte buffer of HS-STATE: decrypted handshake record payloads
+not yet taken as whole messages."
+  (or (cl-ssl.handshake::handshake-state-tls13-pending-message hs-state)
+      (setf (cl-ssl.handshake::handshake-state-tls13-pending-message hs-state)
+            (make-array 0 :element-type '(unsigned-byte 8)
+                          :adjustable t :fill-pointer 0))))
+
+(defun %tls13-buffered-message-length (buf)
+  "The length of the whole handshake message at the front of BUF (header
+included), or NIL when it is not all there yet."
+  (when (>= (length buf) 4)
+    (let ((total (+ 4 (logior (ash (aref buf 1) 16)
+                              (ash (aref buf 2) 8)
+                              (aref buf 3)))))
+      (and (>= (length buf) total) total))))
+
+(defun %tls13-fill-handshake-buffer (stream hs-state phase)
+  "Read handshake records until a whole message is at the front of the
+buffer. RFC 8446 5.1: one record may carry several handshake messages
+(servers commonly send EncryptedExtensions, Certificate, CertificateVerify
+and Finished in one) and one message may span several records (a long
+certificate chain). Each record goes into the buffer as soon as it is
+decrypted, so a stepped handshake that is starved between records loses
+nothing. Returns the buffer and the message length."
+  (let ((buf (%tls13-hs-buffer hs-state)))
+    (loop
+      (let ((total (%tls13-buffered-message-length buf)))
+        (when total (return (values buf total))))
+      (multiple-value-bind (ct payload)
+          (tls13-recv-record stream hs-state phase)
+        (unless (= ct cl-ssl.record::+content-handshake+)
+          (error "Expected handshake record, got content type ~A" ct))
+        (loop for b across payload do (vector-push-extend b buf))))))
+
+(defun %tls13-take-buffered-message (buf total)
+  "Remove the first TOTAL bytes of BUF and return them as a fresh vector."
+  (let ((msg (subseq buf 0 total))
+        (rest (- (length buf) total)))
+    (replace buf buf :start2 total)
+    (setf (fill-pointer buf) rest)
+    msg))
+
+(defun tls13-peek-handshake-type (stream hs-state &optional (phase :handshake))
+  "The type of the next handshake message, read but not taken."
+  (multiple-value-bind (buf total) (%tls13-fill-handshake-buffer stream hs-state phase)
+    (declare (ignore total))
+    (aref buf 0)))
+
+(defun tls13-next-handshake-message (stream hs-state &optional (phase :handshake))
+  "Take the next whole handshake message: (values type message), MESSAGE with
+its 4-byte header."
+  (multiple-value-bind (buf total) (%tls13-fill-handshake-buffer stream hs-state phase)
+    (let ((msg (%tls13-take-buffered-message buf total)))
+      (values (aref msg 0) msg))))
+
 (defun tls13-recv-handshake-message (stream hs-state expected-type &optional (phase :handshake))
-  "Read encrypted handshake message, verify type, append to transcript.
-Returns the message payload (without header). Consumes any message that
-was read ahead into the pending slot first."
-  (multiple-value-bind (ptype ppayload)
-      (tls13-pending-message-pop hs-state)
-    (if ptype
-        (progn
-          (unless (= ptype expected-type)
-            (error "Expected handshake message type ~A, got ~A"
-                   expected-type ptype))
-          (cl-ssl.handshake:append-handshake-message hs-state ppayload)
-          (tls13-recompute-transcript hs-state)
-          (subseq ppayload 4))
-        (tls13-recv-handshake-message-fresh stream hs-state expected-type phase))))
-
-(defun tls13-recv-handshake-message-fresh (stream hs-state expected-type phase)
-  "Read a fresh encrypted record and extract one handshake message."
-  (multiple-value-bind (ct payload)
-      (tls13-recv-record stream hs-state phase)
-    (unless (= ct cl-ssl.record::+content-handshake+)
-      (error "Expected handshake record, got content type ~A" ct))
-    (unless (= (aref payload 0) expected-type)
-      (error "Expected handshake message type ~A, got ~A" expected-type (aref payload 0)))
-    (cl-ssl.handshake:append-handshake-message hs-state payload)
+  "Take the next handshake message, check its type, append it to the
+transcript. Returns the message payload (without header)."
+  (multiple-value-bind (type msg) (tls13-next-handshake-message stream hs-state phase)
+    (unless (= type expected-type)
+      (error "Expected handshake message type ~A, got ~A" expected-type type))
+    (cl-ssl.handshake:append-handshake-message hs-state msg)
     (tls13-recompute-transcript hs-state)
-    (subseq payload 4)))
-
-(defun tls13-pending-message-push (hs-state type payload)
-  "Stash an already-decrypted handshake message for later consumption."
-  (setf (cl-ssl.handshake::handshake-state-tls13-pending-message hs-state)
-        (cons type payload)))
-
-(defun tls13-pending-message-pop (hs-state)
-  "Return (values type payload) of the stashed message or NIL."
-  (let ((p (cl-ssl.handshake::handshake-state-tls13-pending-message hs-state)))
-    (when p
-      (setf (cl-ssl.handshake::handshake-state-tls13-pending-message hs-state) nil)
-      (values (car p) (cdr p)))))
-
-(defun tls13-peek-or-read-handshake (stream hs-state)
-  "Return (values type payload) of the next handshake message without
-transcript bookkeeping beyond what recv does. Uses the pending slot when
-a message was already read ahead."
-  (multiple-value-bind (type payload)
-      (tls13-pending-message-pop hs-state)
-    (if type
-        (values type payload)
-        (multiple-value-bind (ct payload)
-            (tls13-recv-record stream hs-state :handshake)
-          (unless (= ct cl-ssl.record::+content-handshake+)
-            (error "Expected handshake record, got ~A" ct))
-          ;; A record may contain several handshake messages; split them.
-          ;; Each entry's cdr is the FULL message (header included) so that
-          ;; consumers treat pending and fresh messages identically.
-          (let ((msgs nil)
-                (pos 0))
-            (loop while (< pos (length payload))
-                  do (let* ((len (logior (ash (aref payload (+ pos 1)) 16)
-                                         (ash (aref payload (+ pos 2)) 8)
-                                         (aref payload (+ pos 3))))
-                            (total (+ 4 len)))
-                       (push (cons (aref payload pos)
-                                   (subseq payload pos (+ pos total)))
-                             msgs)
-                       (incf pos total)))
-            (setf msgs (nreverse msgs))
-            ;; first message is the answer, rest go to pending in order
-            (let ((first (first msgs)))
-              (dolist (m (rest msgs))
-                (tls13-pending-message-push hs-state (car m) (cdr m)))
-              (values (car first) (cdr first))))))))
+    (subseq msg 4)))
 
 (defun tls13-compute-finished (hs-state traffic-secret)
   "Compute TLS 1.3 Finished verify data over current transcript."
@@ -2361,20 +2354,16 @@ selected. Fails if the server picked a group we offered no share for."
 
 (defun tls13-client-maybe-read-cert-request (stream hs-state)
   "Read an optional CertificateRequest. It arrives right after
-EncryptedExtensions, so we read ahead one message and push back anything
-that is not a request."
-  (multiple-value-bind (next-type next-payload)
-      (tls13-peek-or-read-handshake stream hs-state)
-    (if (= next-type cl-ssl.handshake::+handshake-certificate-request+)
-        (progn
-          (cl-ssl.handshake:append-handshake-message hs-state next-payload)
-          (tls13-recompute-transcript hs-state)
-          (setf (cl-ssl.handshake::handshake-state-tls13-cert-request-context
-                 hs-state)
-                (cl-ssl.handshake::decode-certificate-request
-                 (subseq next-payload 4))))
-        ;; not a request: push back for the regular flow
-        (tls13-pending-message-push hs-state next-type next-payload)))
+EncryptedExtensions, so the next message is peeked at first."
+  ;; peek: anything that is not a request stays in the buffer for the
+  ;; regular flow
+  (when (= (tls13-peek-handshake-type stream hs-state)
+           cl-ssl.handshake::+handshake-certificate-request+)
+    (setf (cl-ssl.handshake::handshake-state-tls13-cert-request-context
+           hs-state)
+          (cl-ssl.handshake::decode-certificate-request
+           (tls13-recv-handshake-message
+            stream hs-state cl-ssl.handshake::+handshake-certificate-request+))))
 )
 
 (defun tls13-client-verify-certificate-verify (stream hs-state)

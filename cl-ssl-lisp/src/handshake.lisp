@@ -135,7 +135,7 @@
   tls13-cert-request-context    ; client-auth CertificateRequest context
   tls13-client-cert-received    ; T when peer's Certificate was processed
   client-key-pub                ; peer client certificate public key
-  tls13-pending-message         ; cons (msg-type . payload) read ahead
+  tls13-pending-message         ; handshake bytes received, not yet taken as messages
   tls13-hrr                     ; T when ServerHello was a HelloRetryRequest
   tls13-client-status-request   ; T when ClientHello carried status_request
   tls13-stapled-ocsp            ; OCSP response we will staple (server) or received (client)
