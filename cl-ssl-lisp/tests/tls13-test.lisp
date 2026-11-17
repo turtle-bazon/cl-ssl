@@ -459,3 +459,78 @@ ENCODE-UNIVERSAL-TIME takes no zone, so the offset is applied here."
   (with-open-file (s path :element-type '(unsigned-byte 8))
     (let ((b (make-array (file-length s) :element-type '(unsigned-byte 8))))
       (read-sequence b s) b)))
+
+;;; --- TLS 1.3 handshake message buffer (RFC 8446 5.1) ---
+;;; A record may carry several handshake messages and a message may span
+;;; several records. The client used to take one message per record: a
+;;; server that sent EncryptedExtensions, Certificate, CertificateVerify and
+;;; Finished in one record (Cloudflare does) left the handshake waiting
+;;; forever for messages it had already received.
+
+(defun %hs-msg (type len)
+  "A handshake message of TYPE with a LEN-byte body of TYPE bytes."
+  (concatenate '(vector (unsigned-byte 8))
+               (vector type (ldb (byte 8 16) len) (ldb (byte 8 8) len) (ldb (byte 8 0) len))
+               (make-array len :element-type '(unsigned-byte 8) :initial-element type)))
+
+(defun %with-stub-records (records thunk)
+  "Run THUNK with TLS13-RECV-RECORD returning the handshake RECORDS in turn,
+then signalling tls-need-more-input like a starved stream."
+  (let ((old (fdefinition 'cl-ssl::tls13-recv-record)))
+    (unwind-protect
+         (progn
+           (setf (fdefinition 'cl-ssl::tls13-recv-record)
+                 (lambda (stream hs-state phase)
+                   (declare (ignore stream hs-state phase))
+                   (if records
+                       (values cl-ssl.record::+content-handshake+ (pop records))
+                       (error 'cl-ssl::tls-need-more-input))))
+           (funcall thunk))
+      (setf (fdefinition 'cl-ssl::tls13-recv-record) old))))
+
+(defun run-tls13-handshake-buffer-tests (check)
+  (funcall check "TLS 1.3: several handshake messages in one record"
+    (lambda ()
+      (let ((hs (cl-ssl.handshake::make-handshake-state)))
+        (%with-stub-records
+         (list (concatenate '(vector (unsigned-byte 8))
+                            (%hs-msg 8 3) (%hs-msg 11 40) (%hs-msg 15 9) (%hs-msg 20 32)))
+         (lambda ()
+           (loop for type in '(8 11 15 20)
+                 for len in '(3 40 9 32)
+                 always (multiple-value-bind (ty msg)
+                            (cl-ssl::tls13-next-handshake-message nil hs)
+                          (and (= ty type) (= (length msg) (+ 4 len))))))))))
+  (funcall check "TLS 1.3: a handshake message split over records"
+    (lambda ()
+      (let* ((hs (cl-ssl.handshake::make-handshake-state))
+             (cert (%hs-msg 11 5000))
+             (fin (%hs-msg 20 32)))
+        (%with-stub-records
+         (list (subseq cert 0 2) (subseq cert 2 3000)
+               (concatenate '(vector (unsigned-byte 8)) (subseq cert 3000) fin))
+         (lambda ()
+           (and (equalp cert (nth-value 1 (cl-ssl::tls13-next-handshake-message nil hs)))
+                (equalp fin (nth-value 1 (cl-ssl::tls13-next-handshake-message nil hs)))))))))
+  (funcall check "TLS 1.3: starved part way keeps the bytes received"
+    (lambda ()
+      (let* ((hs (cl-ssl.handshake::make-handshake-state))
+             (cert (%hs-msg 11 100)))
+        (and (eq :starved
+                 (%with-stub-records (list (subseq cert 0 50))
+                   (lambda ()
+                     (handler-case (cl-ssl::tls13-next-handshake-message nil hs)
+                       (cl-ssl::tls-need-more-input () :starved)))))
+             (%with-stub-records (list (subseq cert 50))
+               (lambda ()
+                 (equalp cert (nth-value 1 (cl-ssl::tls13-next-handshake-message nil hs)))))))))
+  (funcall check "TLS 1.3: peeking does not take the message"
+    (lambda ()
+      (let ((hs (cl-ssl.handshake::make-handshake-state)))
+        (%with-stub-records
+         (list (concatenate '(vector (unsigned-byte 8)) (%hs-msg 11 4) (%hs-msg 15 4)))
+         (lambda ()
+           (and (= 11 (cl-ssl::tls13-peek-handshake-type nil hs))
+                (= 11 (cl-ssl::tls13-next-handshake-message nil hs))
+                (= 15 (cl-ssl::tls13-peek-handshake-type nil hs))
+                (= 15 (cl-ssl::tls13-next-handshake-message nil hs)))))))))
