@@ -436,7 +436,7 @@ ENCODE-UNIVERSAL-TIME takes no zone, so the offset is applied here."
     (lambda ()
       (let* ((cert (cl-ssl.x509:parse-certificate
                     (cl-ssl.x509:pem-decode
-                     (cl-ssl-lisp-tests::slurp-file "/home/turtle/pesekey/cl-ssl-lisp/tests/certs/server-cert.pem")))))
+                     (cl-ssl-lisp-tests::slurp-file (cl-ssl-lisp-tests::ip-san-cert-file "server-cert.pem"))))))
         (or (null (cl-ssl.x509:key-usage-bits cert))
             (listp (cl-ssl.x509:key-usage-bits cert))))))
 
@@ -444,14 +444,14 @@ ENCODE-UNIVERSAL-TIME takes no zone, so the offset is applied here."
     (lambda ()
       (let* ((cert (cl-ssl.x509:parse-certificate
                     (cl-ssl.x509:pem-decode
-                     (cl-ssl-lisp-tests::slurp-file "/home/turtle/pesekey/cl-ssl-lisp/tests/certs/server-cert.pem")))))
+                     (cl-ssl-lisp-tests::slurp-file (cl-ssl-lisp-tests::ip-san-cert-file "server-cert.pem"))))))
         (= (cl-ssl.x509:rsa-public-key-size cert) 2048))))
 
   (funcall check "Public key type detection"
     (lambda ()
       (let* ((cert (cl-ssl.x509:parse-certificate
                     (cl-ssl.x509:pem-decode
-                     (cl-ssl-lisp-tests::slurp-file "/home/turtle/pesekey/cl-ssl-lisp/tests/certs/server-cert.pem"))))
+                     (cl-ssl-lisp-tests::slurp-file (cl-ssl-lisp-tests::ip-san-cert-file "server-cert.pem")))))
              (pub-info (cl-ssl.x509:x509-certificate-public-key cert)))
         (eq (cl-ssl.x509:public-key-type pub-info) :rsa)))))
 
