@@ -688,6 +688,13 @@ than mistaken for the whole message."
                        (cl-ssl.handshake::handshake-state-handshake-fragment
                         hs-state)
                        fragment))
+                ((= content-type 21)
+                 ;; an alert instead of the ServerHello: say which, the
+                 ;; peer's reason is the only clue to what it refused
+                 (let ((payload (cl-ssl.record::tls-record-payload record)))
+                   (error "Expected ServerHello, got TLS alert ~A (level ~A)"
+                          (if (>= (length payload) 2) (aref payload 1) "?")
+                          (if (>= (length payload) 1) (aref payload 0) "?"))))
                 ((/= content-type cl-ssl.record::+content-change-cipher-spec+)
                  (error "Expected ServerHello handshake record, got record ~A"
                         content-type))))))))
@@ -788,7 +795,9 @@ pending resumption offer."
         (cl-ssl.crypto:generate-random-bytes 32))
   (when (tls-context-alpn-protocols ctx)
     (setf (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state)
-          (first (tls-context-alpn-protocols ctx))))
+          (first (tls-context-alpn-protocols ctx))
+          (cl-ssl.handshake::handshake-state-alpn-offer hs-state)
+          (tls-context-alpn-protocols ctx)))
   (when (tls-context-hostname ctx)
     (setf (cl-ssl.handshake::handshake-state-hostname hs-state)
           (tls-context-hostname ctx)))
