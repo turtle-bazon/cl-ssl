@@ -97,6 +97,7 @@
   handshake-messages            ; concatenation of handshake messages
   handshake-fragment            ; handshake message read so far, across records
   negotiated-alpn               ; negotiated ALPN protocol string
+  alpn-offer                    ; client: every ALPN protocol to offer, in order
   hostname                       ; target hostname for SNI extension
   ;; TLS 1.3 fields
   tls13-transcript-hash         ; running transcript hash (octets)
@@ -508,8 +509,13 @@ binder comes from the early secret and its finished key."
   (let ((exts nil))
     (when (handshake-state-hostname state)
       (push (encode-sni (handshake-state-hostname state)) exts))
-    (when (handshake-state-negotiated-alpn state)
-      (push (encode-alpn (list (handshake-state-negotiated-alpn state))) exts))
+    ;; the client offers its whole list: a server that does not speak the
+    ;; first protocol picks a later one (api.telegram.org refuses h2 and
+    ;; answers no_application_protocol to an offer of h2 alone)
+    (cond ((handshake-state-alpn-offer state)
+           (push (encode-alpn (handshake-state-alpn-offer state)) exts))
+          ((handshake-state-negotiated-alpn state)
+           (push (encode-alpn (list (handshake-state-negotiated-alpn state))) exts)))
     (nreverse exts)))
 
 (defun encode-client-hello-simple (state tls13-p cipher-suites compression

@@ -309,6 +309,16 @@ hands CAR the record, which is not a list."
 )
 
 (defun run-handshake-tests (check)
+  (funcall check "ClientHello ALPN offers every protocol, not only the first"
+    ;; a server that refuses h2 (api.telegram.org) must still see http/1.1
+    (lambda ()
+      (let ((state (cl-ssl.handshake::init-handshake-state)))
+        (setf (cl-ssl.handshake::handshake-state-negotiated-alpn state) "h2"
+              (cl-ssl.handshake::handshake-state-alpn-offer state) (list "h2" "http/1.1"))
+        (let ((exts (cl-ssl.handshake::client-hello-sni-alpn-extensions state)))
+          (and (= 1 (length exts))
+               (equalp (first exts)
+                       (cl-ssl.handshake::encode-alpn (list "h2" "http/1.1"))))))))
   (funcall check "Encode ClientHello"
     (lambda ()
       (let ((msg (cl-ssl.handshake::encode-client-hello
