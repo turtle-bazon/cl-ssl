@@ -146,4 +146,37 @@
                      (cl-ssl.x509:key-usage-bits intermediate))
              (member '(1 3 6 1 5 5 7 3 1)
                      (cl-ssl.x509:extended-key-usages leaf)
-                     :test #'equal))))))
+                     :test #'equal)))))
+  ;; A chain can end in a cross-signed copy of a trusted root.  Cloudflare's
+  ;; SSL.com chain for example.com does: its last certificate carries the
+  ;; SSL.com root's subject and key but is signed by AAA Certificate Services.
+  ;; The trust store has the self-signed SSL.com root, not that signer, so
+  ;; the walk used to stop at "Could not find issuer for certificate".
+  (funcall check "A cross-signed copy of a trusted root anchors the chain"
+    (lambda ()
+      (let ((store (cl-ssl.x509:make-ca-store)))
+        (cl-ssl.x509:ca-store-add-cert store (load-test-cert "cross-root-a.pem"))
+        (handler-case
+            (and (cl-ssl.x509:verify-certificate-chain
+                  (list (load-test-cert "cross-leaf.pem")
+                        (load-test-cert "cross-signed-root-a.pem"))
+                  store
+                  :hostname "cross.example.test")
+                 t)
+          (error () nil)))))
+  (funcall check "A same-name root with another key does not anchor the chain"
+    (lambda ()
+      (let ((store (cl-ssl.x509:make-ca-store)))
+        ;; The decoy has the subject of the real root but a different key, so
+        ;; the signatures below the anchor were not made by it.
+        (cl-ssl.x509:ca-store-add-cert
+         store (load-test-cert "cross-root-a-decoy.pem"))
+        (handler-case
+            (progn
+              (cl-ssl.x509:verify-certificate-chain
+               (list (load-test-cert "cross-leaf.pem")
+                     (load-test-cert "cross-signed-root-a.pem"))
+               store
+               :hostname "cross.example.test")
+              nil)
+          (error () t))))))
