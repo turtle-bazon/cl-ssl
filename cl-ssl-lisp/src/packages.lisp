@@ -242,6 +242,7 @@
             #:ca-store-add-cert
             #:ca-store-load-pem
             #:ca-store-find-issuer
+            #:ca-store-find-anchor
             #:make-default-ca-store
             #:load-pem-bundle
             #:signature-algorithm-hash

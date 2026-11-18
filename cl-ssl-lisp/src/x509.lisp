@@ -828,6 +828,24 @@ Returns list of parsed x509-certificate objects."
   "Find issuer certificate for CERT in store. Returns cert or NIL."
   (gethash (x509-certificate-issuer cert) store))
 
+(defun public-keys-equal-p (a b)
+  "Check whether two parsed subjectPublicKeyInfo values carry the same key."
+  (and a b
+       (equalp (getf a :key-bytes) (getf b :key-bytes))))
+
+(defun ca-store-find-anchor (store cert)
+  "The trusted certificate CERT is a copy of, or NIL.
+
+A chain can end in a cross-signed copy of a trusted root: the subject and
+the key are the root's, while the issuer is an older root the store may
+not carry.  The copy stands for the root the chain was verified against,
+so subject and key both have to agree."
+  (let ((trusted (gethash (x509-certificate-subject cert) store)))
+    (when (and trusted
+               (public-keys-equal-p (x509-certificate-public-key trusted)
+                                    (x509-certificate-public-key cert)))
+      trusted)))
+
 (defparameter *default-ca-store* nil
   "Memoized default CA store — parsing the system bundle is expensive.")
 
@@ -985,6 +1003,11 @@ Returns T on success, signals error on failure."
         ;; If self-signed but NOT in store, fail
         (when (self-signed-p current)
           (error "Self-signed certificate not in trusted store"))
+        ;; A cross-signed copy of a trusted root anchors the chain: the
+        ;; signature below it was checked with this same key, and the store
+        ;; vouches for the subject and key.
+        (when (ca-store-find-anchor ca-store current)
+          (return-from verify-certificate-chain t))
         (let ((next (find-next-issuer current remaining ca-store)))
           (unless next
             (error "Could not find issuer for certificate"))
