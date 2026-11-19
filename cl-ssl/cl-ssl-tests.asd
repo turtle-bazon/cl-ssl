@@ -1,5 +1,5 @@
 (defsystem "cl-ssl-tests"
-  :description "Cross-backend tests for cl-ssl (run against both :lisp and :ffi)"
+  :description "Tests for cl-ssl"
   :version "0.0.1.0"
   :author "pesekey"
   :license "GPL-3.0-or-later"

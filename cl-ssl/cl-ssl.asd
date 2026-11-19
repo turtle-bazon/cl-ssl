@@ -1,5 +1,5 @@
 (defsystem "cl-ssl"
-  :description "Unified TLS dispatcher over cl-ssl-lisp (pure CL) or cl-ssl-ffi (OpenSSL). Select backend via feature :ssl-backend-ffi."
+  :description "TLS client and server"
   :version "0.0.1.0"
   :author "pesekey"
   :license "GPL-3.0-or-later"
