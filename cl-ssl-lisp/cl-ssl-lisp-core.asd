@@ -1,5 +1,5 @@
 (asdf:defsystem #:cl-ssl-lisp-core
-  :description "Pure Common Lisp TLS crypto, x509, handshake, record (no context/stream). Backend building block."
+  :description "Pure Common Lisp TLS crypto, x509, handshake and record"
   :author "Azamat S. Kalimoulline"
   :version "0.0.1.0"
   :license "GPL-3.0-or-later"
