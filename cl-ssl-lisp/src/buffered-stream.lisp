@@ -106,12 +106,18 @@ single bytes."
   (let ((written (nreverse (tls-buffered-stream-output stream))))
     (setf (tls-buffered-stream-output stream) nil)
     (when written
-      (let ((out (make-array (reduce #'+ written :key #'length :initial-value 0)
-                             :element-type '(unsigned-byte 8)))
-            (at 0))
-        (dolist (chunk written out)
-          (replace out chunk :start1 at)
-          (incf at (length chunk)))))))
+      (if (and (null (cdr written))
+               (typep (car written)
+                      '(simple-array (unsigned-byte 8) (*))))
+          ;; The common case: one record.  Hand it over as it stands; copying
+          ;; it again was a second 64 KiB per piece for a long body.
+          (car written)
+          (let ((out (make-array (reduce #'+ written :key #'length :initial-value 0)
+                                 :element-type '(unsigned-byte 8)))
+                (at 0))
+            (dolist (chunk written out)
+              (replace out chunk :start1 at)
+              (incf at (length chunk))))))))
 
 (defun tls-buffered-drain-buffer (stream)
   "Drop the consumed prefix of the buffer. Called by the loop when the
