@@ -299,6 +299,42 @@ Returns a plist describing what the test saw."
                  (equal (cl-ssl:tls-ech-rejected-retry-configs condition)
                         (list config))))))))
 
+  (funcall check "ECH rejection in HRR retries as ClientHelloOuter"
+    (lambda ()
+      (multiple-value-bind (sk pk)
+          (cl-ssl.crypto:ecdh-generate-key :x25519)
+        (declare (ignore sk))
+        (multiple-value-bind (config suite)
+            (test-make-ech-config pk "localhost" 9)
+          (declare (ignore suite))
+          (let ((client-ctx nil))
+            (handler-case
+                (progn
+                  (e2e-run
+                   (list :server-context-fn #'make-server-context
+                         :server-preferred-group #x0018
+                         :client-context-fn
+                         (lambda ()
+                           (setf client-ctx
+                                 (make-client-context
+                                  :hostname "secret.example" :verify t))
+                           (setf (cl-ssl:tls-context-ech-configs client-ctx)
+                                 (list config))
+                           client-ctx))
+                   (lambda (stream ctx)
+                     (declare (ignore stream ctx))
+                     nil)
+                   (lambda (stream ctx)
+                     (declare (ignore stream ctx))
+                     nil))
+                  nil)
+              (cl-ssl:tls-ech-rejected (condition)
+                (and (string=
+                      (cl-ssl:tls-ech-rejected-public-name condition)
+                      "localhost")
+                     (null (cl-ssl:tls-ech-rejected-retry-configs condition))
+                     (not (cl-ssl:tls-ech-accepted-p client-ctx))))))))))
+
   (funcall check "ECH rejection authenticates the public name before reporting"
     (lambda ()
       (multiple-value-bind (sk pk)

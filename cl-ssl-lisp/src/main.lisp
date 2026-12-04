@@ -839,37 +839,51 @@ is known by then."
                 ;; condition is signalled once the handshake has completed.
                 (tls-client-ech-switch-to-outer hs-state payload ctx)))))))
 
+(defun tls-client-ech-reject-hrr (hs-state payload ctx)
+  "Continue with ClientHelloOuter after ECH was rejected in an HRR.
+The first outer hello is already on the state; put it in the transcript and
+build the second hello without ECH, because the client-facing server has
+already said it will not decrypt the extension."
+  (tls-client-ech-switch-to-outer hs-state payload ctx)
+  (setf (cl-ssl.handshake::handshake-state-ech-config hs-state) nil)
+  nil)
+
 (defun tls-client-check-ech-hrr (hs-state payload sh-data ctx)
   "Check RFC 9849 Section 7.2.1 acceptance for a HelloRetryRequest."
   (when (and (cl-ssl.handshake::handshake-state-ech-config hs-state)
              (cl-ssl.handshake::handshake-state-ech-offered-p hs-state))
     (let ((confirmation (getf sh-data :ech-confirmation)))
-      (unless (and confirmation (= (length confirmation) 8))
-        (error 'tls-ech-rejected
-               :public-name
-               (cl-ssl.handshake::handshake-state-ech-public-name hs-state)))
-      (let* ((offset (%ech-extension-value-offset payload))
-             (hash-type (tls13-suite-hash-type (getf sh-data :cipher-suite)))
-             (modified (copy-seq payload)))
-        (unless offset
-          (error "ECH: HelloRetryRequest lacks the ECH extension"))
-        (fill modified 0 :start offset :end (+ offset 8))
-        (let* ((hash (%ech-transcript-hash hs-state payload modified hash-type))
-               (expected (cl-ssl.ech:ech-hrr-accept-confirmation
-                          (cl-ssl.handshake::handshake-state-ech-inner-random
-                           hs-state)
-                          hash hash-type)))
-          (if (and (= (cl-ssl.handshake::handshake-state-version hs-state)
-                      #x0304)
-                   (cl-ssl.crypto::constant-time-equalp confirmation expected))
-              (progn
-                (setf (cl-ssl.handshake::handshake-state-ech-accepted hs-state)
-                      t)
-                t)
-              (error 'tls-ech-rejected
-                     :public-name
-                     (cl-ssl.handshake::handshake-state-ech-public-name
-                      hs-state))))))))
+      (cond
+        ((null confirmation)
+         ;; A rejecting client-facing server may omit the extension entirely.
+         (tls-client-ech-reject-hrr hs-state payload ctx))
+        ((/= (length confirmation) 8)
+         ;; RFC 9849 Section 6.1.4: a malformed confirmation is fatal.
+         (error "ECH: HelloRetryRequest confirmation is not eight bytes"))
+        (t
+         (let* ((offset (%ech-extension-value-offset payload))
+                (hash-type
+                  (tls13-suite-hash-type (getf sh-data :cipher-suite)))
+                (modified (copy-seq payload)))
+           (unless offset
+             (error "ECH: HelloRetryRequest lacks the ECH extension"))
+           (fill modified 0 :start offset :end (+ offset 8))
+           (let* ((hash
+                    (%ech-transcript-hash hs-state payload modified hash-type))
+                  (expected (cl-ssl.ech:ech-hrr-accept-confirmation
+                             (cl-ssl.handshake::handshake-state-ech-inner-random
+                              hs-state)
+                             hash hash-type)))
+             (if (and (= (cl-ssl.handshake::handshake-state-version hs-state)
+                         #x0304)
+                      (cl-ssl.crypto::constant-time-equalp
+                       confirmation expected))
+                 (progn
+                   (setf (cl-ssl.handshake::handshake-state-ech-accepted
+                          hs-state)
+                         t)
+                   t)
+                 (tls-client-ech-reject-hrr hs-state payload ctx)))))))))
 
 (defun read-server-hello-for-client (stream hs-state ctx)
   "Read ServerHello, store cipher suite, server random, ALPN, negotiated version."

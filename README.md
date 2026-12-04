@@ -97,8 +97,9 @@ signals `tls-ech-rejected`. When the server supplied retry configurations in
 `EncryptedExtensions`, the condition's `retry-configs` slot carries them as
 parsed configs; serialize them with `cl-ssl.ech:serialize-ech-config-list`
 for the next connection. With no usable retry config, retry with
-`:ech-enabled nil`. A rejection delivered in a `HelloRetryRequest` is
-reported immediately and does not harvest retry configs.
+`:ech-enabled nil`. The same applies when rejection is detected in a
+`HelloRetryRequest`: the client continues as `ClientHelloOuter` and still
+reports the server's retry configs.
 
 ECH configurations are caller-supplied, so a stale configuration can also be
 replaced by fetching a fresh HTTPS record. The OpenSSL FFI backend accepts the

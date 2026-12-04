@@ -101,8 +101,8 @@ A rejected ECH completes the outer handshake, authenticates the certificate
 against `public_name`, sends `ech_required`, and signals
 `cl-ssl:tls-ech-rejected`. Read `tls-ech-rejected-retry-configs` for the
 server's parsed retry configs, or retry with `:ech-enabled nil` when there are
-none. A rejection carried by a `HelloRetryRequest` is reported immediately
-and does not collect retry configs.
+none. A `HelloRetryRequest` rejection is handled the same way: the client
+resends `ClientHelloOuter` and still collects retry configs.
 
 ## API overview
 
