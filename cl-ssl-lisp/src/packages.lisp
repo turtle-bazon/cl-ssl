@@ -266,7 +266,10 @@
             #:parse-crl
             #:crl-valid-p
             #:crl-revoked-p
-            #:verify-crl-signature))
+            #:verify-crl-signature
+            #:crl-distribution-points
+            #:fetch-crl
+            #:*crl-fetcher*))
 
 (defpackage #:cl-ssl.crypto
   (:use #:cl)

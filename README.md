@@ -75,8 +75,12 @@ The pure-Lisp backend supports OCSP stapling and CRL checking. Parse one or
 more CRLs with `cl-ssl.x509:parse-crl`, then pass them to
 `verify-certificate-chain` with `:crls` and `:check-revocation t` (or
 `:require` to reject a certificate with no matching CRL). CRLs are parsed,
-signature-checked and checked against their validity window locally; fetching
-them is the caller's responsibility.
+signature-checked and checked against their validity window locally.
+
+CRL Distribution Points are parsed too. Install
+`cl-ssl.x509:*crl-fetcher*` to a function of one URI returning CRL bytes, and
+chain verification will fetch from those URIs. CL-SSL does no network I/O
+itself; the hook lets the application plug in its own HTTP client.
 
 ## Quick start
 

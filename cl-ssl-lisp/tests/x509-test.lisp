@@ -185,8 +185,8 @@
   (let* ((ca (load-test-cert "ca-cert.pem"))
          (good (load-test-cert "good-cert.pem"))
          (revoked (load-test-cert "revoked-cert.pem"))
-         (crl (cl-ssl.x509:parse-crl
-               (read-test-octets (ip-san-cert-file "crl.pem"))))
+         (crl-bytes (read-test-octets (ip-san-cert-file "crl.pem")))
+         (crl (cl-ssl.x509:parse-crl crl-bytes))
          (store (cl-ssl.x509:make-ca-store)))
     (cl-ssl.x509:ca-store-add-cert store ca)
     (funcall check "CRL parses its issuer and revoked serial"
@@ -232,4 +232,34 @@
                     (list good ca) store :verify-hostname nil
                     :crls nil :check-revocation :require)
                    nil)
-               (error () t)))))))
+               (error () t)))))
+    (funcall check "CRL distribution points parse"
+      (lambda ()
+        (equal (cl-ssl.x509:crl-distribution-points revoked)
+               '("http://example.test/crl.pem"))))
+    (funcall check "A revoked certificate is caught through the CRL fetcher"
+      (lambda ()
+        (let ((cl-ssl.x509:*crl-fetcher*
+                (lambda (url)
+                  (when (string= url "http://example.test/crl.pem")
+                    crl-bytes))))
+          (handler-case
+              (progn
+                (cl-ssl.x509:verify-certificate-chain
+                 (list revoked ca) store :verify-hostname nil
+                 :crls nil :check-revocation t)
+                nil)
+            (error () t)))))
+    (funcall check "A good certificate passes through the CRL fetcher"
+      (lambda ()
+        (let ((cl-ssl.x509:*crl-fetcher*
+                (lambda (url)
+                  (when (string= url "http://example.test/crl.pem")
+                    crl-bytes))))
+          (handler-case
+              (progn
+                (cl-ssl.x509:verify-certificate-chain
+                 (list good ca) store :verify-hostname nil
+                 :crls nil :check-revocation t)
+                t)
+            (error () nil)))))))

@@ -17,8 +17,8 @@ binary streams, with no FFI or external TLS library.
   default in TLS 1.3, with X25519/P-256/P-384 fallback
 - **Post-quantum authentication**: ML-DSA-44/65/87 certificates and
   `CertificateVerify`, including PKCS#8 seed loading
-- **CRL checking**: parse and verify caller-supplied CRLs during chain
-  validation
+- **CRL checking**: parse and verify CRLs during chain validation, including
+  distribution-point fetching through a caller-installed fetcher
 - **Session resumption** for both TLS 1.2 (session ID) and TLS 1.3 (tickets)
 - Pure Common Lisp — no FFI or external TLS library required
 - Operates over any binary input/output stream pair

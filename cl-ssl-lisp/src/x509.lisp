@@ -863,6 +863,74 @@ allowed by RFC 5280 but means the CRL never expires on its own."
                :signature-bytes (x509-crl-signature-bytes crl))))
     (verify-certificate-signature fake issuer-cert)))
 
+(defun %x509-extension-octets (cert oid)
+  "The extnValue OCTET STRING of CERT's extension OID, or NIL."
+  (let ((extension
+          (find-if (lambda (element)
+                     (let ((children (cl-ssl.asn1:asn1-sequence element)))
+                       (and children
+                            (equal (cl-ssl.asn1:asn1-object-identifier
+                                    (first children))
+                                   oid))))
+                   (x509-certificate-extensions cert))))
+    (when extension
+      (let ((children (cl-ssl.asn1:asn1-sequence extension)))
+        (when children
+          (cl-ssl.asn1:asn1-octet-string (car (last children))))))))
+
+(defun crl-distribution-points (cert)
+  "The URI strings in CERT's CRL Distribution Points extension (2.5.29.31)."
+  (let* ((der (%x509-extension-octets cert '(2 5 29 31)))
+         (outer (and der (ignore-errors
+                           (cl-ssl.asn1:parse-asn1-sequence der 0))))
+         (uris nil))
+    (when outer
+      (dolist (point (cl-ssl.asn1:asn1-sequence outer))
+        (let ((fields (ignore-errors (cl-ssl.asn1:asn1-sequence point))))
+          (when fields
+            (let ((name (first fields)))
+              ;; DistributionPointName is a CHOICE; fullName is [0].
+              (when (and name
+                         (eql 2 (cl-ssl.asn1:asn1-tag-class
+                                 (cl-ssl.asn1:asn1-element-tag name)))
+                         (= 0 (cl-ssl.asn1:asn1-tag-number
+                               (cl-ssl.asn1:asn1-element-tag name))))
+                ;; distributionPoint [0] contains distributionPointName.
+                ;; fullName [0] uses implicit tagging, so the GeneralNames
+                ;; SEQUENCE tag is replaced by [0] and its children are the
+                ;; GeneralName entries directly.
+                (dolist (full-name (cl-ssl.asn1:asn1-element-children name))
+                  (when (and full-name
+                             (eql 2 (cl-ssl.asn1:asn1-tag-class
+                                     (cl-ssl.asn1:asn1-element-tag full-name)))
+                             (= 0 (cl-ssl.asn1:asn1-tag-number
+                                   (cl-ssl.asn1:asn1-element-tag full-name))))
+                    (dolist (general-name
+                             (cl-ssl.asn1:asn1-element-children full-name))
+                      (when (and (eql 2 (cl-ssl.asn1:asn1-tag-class
+                                         (cl-ssl.asn1:asn1-element-tag
+                                          general-name)))
+                                 (= 6 (cl-ssl.asn1:asn1-tag-number
+                                       (cl-ssl.asn1:asn1-element-tag
+                                        general-name))))
+                        (push (flexi-streams:octets-to-string
+                               (cl-ssl.asn1:asn1-element-value general-name)
+                               :external-format :ascii)
+                              uris)))))))))))
+    (nreverse uris)))
+
+(defvar *crl-fetcher* nil
+  "A function of one URI string returning CRL DER or PEM bytes, or NIL.
+CL-SSL does no network I/O itself; the caller installs this hook when it
+wants VERIFY-CERTIFICATE-CHAIN to fetch CRLs from distribution points.")
+
+(defun fetch-crl (url)
+  "Fetch and parse URL through *CRL-FETCHER*, or NIL when unavailable."
+  (when *crl-fetcher*
+    (let ((bytes (funcall *crl-fetcher* url)))
+      (when bytes
+        (parse-crl bytes)))))
+
 ;;; Validity checking
 
 (defun check-certificate-validity (cert &optional (time (get-universal-time)))
@@ -1148,6 +1216,14 @@ Returns T on success, signals error on failure."
                                  (find (x509-certificate-issuer cert) crls
                                        :key #'x509-crl-issuer
                                        :test #'equal))))
+                   ;; No supplied CRL: try the certificate's distribution
+                   ;; points through the caller's fetcher.
+                   (unless crl
+                     (dolist (url (crl-distribution-points cert))
+                       (let ((fetched (fetch-crl url)))
+                         (when fetched
+                           (setf crl fetched)
+                           (return)))))
                    (cond
                      ((null crl)
                       (when (eq check-revocation :require)
