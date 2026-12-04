@@ -463,6 +463,49 @@ Returns a plist describing what the test saw."
                         (cl-ssl.ech:ech-config-contents-public-name
                          (cl-ssl.ech:ech-config-contents (first retry)))
                         "public.example")
+                       (not (cl-ssl:tls-ech-accepted-p client-ctx)))))))))))
+
+  (funcall check "ECH server rejection over HRR returns retry configs"
+    (lambda ()
+      (multiple-value-bind (server-config server-key)
+          (cl-ssl.ech:generate-ech-config
+           "public.example" :maximum-name-length 32)
+        (multiple-value-bind (client-config client-key)
+            (cl-ssl.ech:generate-ech-config
+             "localhost" :maximum-name-length 32)
+          (declare (ignore client-key))
+          (let ((client-ctx nil))
+            (handler-case
+                (progn
+                  (e2e-run
+                   (list :server-context-fn
+                         (lambda ()
+                           (test-ech-server-context server-config server-key))
+                         :server-preferred-group #x0018
+                         :client-context-fn
+                         (lambda ()
+                           (setf client-ctx
+                                 (test-ech-client-context
+                                  client-config "localhost"))
+                           client-ctx))
+                   (lambda (stream ctx)
+                     (declare (ignore stream ctx))
+                     nil)
+                   (lambda (stream ctx)
+                     (declare (ignore stream ctx))
+                     nil))
+                  nil)
+              (cl-ssl:tls-ech-rejected (condition)
+                (let ((retry
+                        (cl-ssl:tls-ech-rejected-retry-configs condition)))
+                  (and (string=
+                        (cl-ssl:tls-ech-rejected-public-name condition)
+                        "localhost")
+                       (= (length retry) 1)
+                       (string=
+                        (cl-ssl.ech:ech-config-contents-public-name
+                         (cl-ssl.ech:ech-config-contents (first retry)))
+                        "public.example")
                        (not (cl-ssl:tls-ech-accepted-p client-ctx))))))))))))
 
 (defun test-hello-body (session-id random extensions)
