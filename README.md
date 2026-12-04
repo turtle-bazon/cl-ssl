@@ -71,9 +71,9 @@ certificate and `CertificateVerify` under peer verification.
 
 ## Encrypted Client Hello
 
-The pure-Lisp backend implements client-side ECH (RFC 9849). The caller
-supplies an `ECHConfigList` from the server's DNS HTTPS record; the library
-does no DNS of its own:
+The pure-Lisp backend implements ECH (RFC 9849) on both client and server.
+The caller supplies an `ECHConfigList` from the server's DNS HTTPS record; the
+library does no DNS of its own:
 
 ```common-lisp
 (let ((ctx (cl-ssl:make-tls-context :hostname "crypto.cloudflare.com"
@@ -82,6 +82,25 @@ does no DNS of its own:
   (cl-ssl:tls-handshake ctx stream :client)
   (cl-ssl:tls-ech-accepted-p ctx))
 ```
+
+On the server, generate a key and configuration, publish the serialized
+configuration in DNS, and install the pair:
+
+```common-lisp
+(multiple-value-bind (config private-key)
+    (cl-ssl.ech:generate-ech-config "public.example"
+                                    :maximum-name-length 32)
+  ;; Publish (cl-ssl.ech:serialize-ech-config-list (list config)) in DNS,
+  ;; then:
+  (setf (cl-ssl:tls-context-ech-server-configs ctx)
+        (list (list :config config :private-key private-key))))
+```
+
+The server tries each configured key, reconstructs `ClientHelloInner`
+including `ech_outer_extensions`, and confirms acceptance in
+`ServerHello.random` or in the `HelloRetryRequest` extension. If it cannot
+decrypt an offered ECH extension, it proceeds with `ClientHelloOuter` and
+advertises its configured retry list in `EncryptedExtensions`.
 
 The client builds a `ClientHelloInner` with the real SNI, encrypts it with
 HPKE (X25519, HKDF-SHA256/SHA-384, AES-128/256-GCM or ChaCha20-Poly1305) and

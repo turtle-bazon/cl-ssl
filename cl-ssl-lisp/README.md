@@ -17,9 +17,10 @@ binary streams, with no FFI or external TLS library.
   default in TLS 1.3, with X25519/P-256/P-384 fallback
 - **Post-quantum authentication**: ML-DSA-44/65/87 certificates and
   `CertificateVerify`, including PKCS#8 seed loading
-- **Encrypted Client Hello (ECH)**: client-side RFC 9849 with HPKE,
-  `ClientHelloInner`/`ClientHelloOuter`, padding, HRR confirmation and
-  acceptance detection; the caller supplies the `ECHConfigList`
+- **Encrypted Client Hello (ECH)**: RFC 9849 client and server with HPKE,
+  `ClientHelloInner`/`ClientHelloOuter`, padding, HRR confirmation,
+  acceptance detection, `ech_outer_extensions` reconstruction and retry
+  configurations
 - **CRL checking**: parse and verify CRLs during chain validation, including
   distribution-point fetching through a caller-installed fetcher
 - **Session resumption** for both TLS 1.2 (session ID) and TLS 1.3 (tickets)
@@ -96,6 +97,21 @@ DNS HTTPS record. The library never performs DNS itself:
 The outer hello carries the configuration's `public_name`; the inner hello
 carries the real SNI and is HPKE-encrypted. `cl-ssl.ech:parse-ech-config-list`
 is available if you want to inspect the configuration first.
+
+For a server, generate a configuration and private key and install them:
+
+```common-lisp
+(multiple-value-bind (config private-key)
+    (cl-ssl.ech:generate-ech-config "public.example"
+                                    :maximum-name-length 32)
+  ;; Publish (cl-ssl.ech:serialize-ech-config-list (list config)) in DNS.
+  (setf (cl-ssl:tls-context-ech-server-configs ctx)
+        (list (list :config config :private-key private-key))))
+```
+
+The server decrypts `ClientHelloOuter`, reconstructs `ClientHelloInner`
+(including `ech_outer_extensions`), confirms acceptance, and sends its
+configured retry list when it cannot decrypt the extension.
 
 A rejected ECH completes the outer handshake, authenticates the certificate
 against `public_name`, sends `ech_required`, and signals

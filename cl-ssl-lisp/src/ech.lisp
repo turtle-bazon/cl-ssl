@@ -479,6 +479,32 @@ The high bit of an ECHConfig extension type marks it mandatory."
            (vector 0)
            (serialize-ech-config config)))
 
+(defun generate-ech-config (public-name &key (maximum-name-length 0)
+                                           (config-id nil))
+  "Generate an ECHConfig and its X25519 private key.
+Returns (VALUES CONFIG PRIVATE-KEY).  The private key is a raw 32-byte X25519
+scalar for the server side; publish the serialized config in DNS."
+  (multiple-value-bind (private-key public-key)
+      (cl-ssl.crypto:ecdh-generate-key :x25519)
+    (let* ((suite (make-ech-hpke-cipher-suite
+                   :kdf-id +hpke-kdf-hkdf-sha256+
+                   :aead-id +hpke-aead-aes-128-gcm+))
+           (config-id (or config-id
+                          (aref (cl-ssl.crypto:generate-random-bytes 1) 0)))
+           (config (make-ech-config
+                    :version +ech-version+
+                    :contents (make-ech-config-contents
+                               :key-config (make-ech-hpke-key-config
+                                            :config-id config-id
+                                            :kem-id +hpke-kem-x25519-sha256+
+                                            :public-key public-key
+                                            :cipher-suites (list suite))
+                               :maximum-name-length maximum-name-length
+                               :public-name public-name
+                               :extensions (make-array
+                                            0 :element-type '(unsigned-byte 8))))))
+      (values config private-key))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; encrypted_client_hello extension payloads
 

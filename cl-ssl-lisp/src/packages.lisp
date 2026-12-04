@@ -181,6 +181,7 @@
            #:tls-receive-application-data-step
            ;; Encrypted Client Hello
            #:tls-context-ech-configs
+           #:tls-context-ech-server-configs
            #:tls-context-ech-enabled
            #:tls-context-ech-accepted
            #:tls-ech-accepted-p
@@ -447,4 +448,5 @@
            #:ech-padding-length
            #:ech-accept-confirmation
            #:ech-hrr-accept-confirmation
-           #:ech-config-info))
+           #:ech-config-info
+           #:generate-ech-config))

@@ -52,6 +52,8 @@
   ;; cl-ssl.ech:ech-config objects supplied by the caller, and whether to use
   ;; it.  The library never performs DNS itself.
   ech-configs
+  ;; Server side: ((:config <ech-config> :private-key <32-byte X25519 scalar>) ...)
+  ech-server-configs
   (ech-enabled t)
   ech-accepted      ; T when the handshake confirmed ECH acceptance
   session-cache     ; session cache for resumption

@@ -160,6 +160,7 @@
   ech-rejected-p                ; T when the server rejected ECH
   ech-retry-configs             ; retry ECHConfigs from EncryptedExtensions
   ech-accepted                  ; T when the server confirmed ECH acceptance
+  ech-hrr-confirmation          ; server: 8-byte HRR confirmation to emit
   ech-public-name)              ; public_name from the selected config
 
 (defun increment-sequence-number (state)
@@ -737,16 +738,24 @@ sends OUTER but puts INNER in the transcript."
 
 (defun server-hello-extension-bytes (state tls13-p)
   "The extension block for this ServerHello, or NIL when it has none."
-  (encode-server-hello-extensions
-   (handshake-state-negotiated-alpn state)
-   (when tls13-p
-     ;; selected group plus our public share for it
-     (cons (or (handshake-state-tls13-selected-group state)
-               +group-secp256r1+)
-           (handshake-state-tls13-key-share-public state)))
-   (and tls13-p
-        (handshake-state-tls13-psk state)
-        (handshake-state-tls13-psk-accepted state))))
+  (let ((exts
+          (encode-server-hello-extensions
+           (handshake-state-negotiated-alpn state)
+           (when tls13-p
+             ;; selected group plus our public share for it
+             (cons (or (handshake-state-tls13-selected-group state)
+                       +group-secp256r1+)
+                   (handshake-state-tls13-key-share-public state)))
+           (and tls13-p
+                (handshake-state-tls13-psk state)
+                (handshake-state-tls13-psk-accepted state)))))
+    (if (handshake-state-ech-hrr-confirmation state)
+        (concatenate '(vector (unsigned-byte 8))
+                     (or exts #())
+                     (encode-extension
+                      +ext-encrypted-client-hello+
+                      (handshake-state-ech-hrr-confirmation state)))
+        exts)))
 
 (defun encode-server-hello (state)
   "Encode ServerHello message. Uses negotiated-alpn from state if set.
@@ -1335,12 +1344,31 @@ Returns (values entries-alist new-pos)."
   (setf (getf result :status-request) t)
   (values (+ pos ext-len) result))
 
-(defun %parse-ech-confirmation (payload pos ext-len result)
-  "An ECH extension in a HelloRetryRequest carries an 8-byte confirmation
-inside the extension wrapper (RFC 9849 Section 5)."
-  (when (= ext-len 8)
-    (setf (getf result :ech-confirmation)
-          (subseq payload pos (+ pos 8))))
+(defun %parse-ech-extension (payload pos ext-len result)
+  "Parse encrypted_client_hello in a ClientHello, ServerHello or HRR.
+RFC 9849 Section 5 uses one extension type with three shapes: an outer
+ClientHello payload, a one-byte inner marker, and an eight-byte HRR
+confirmation."
+  (cond
+    ((= ext-len 8)
+     (setf (getf result :ech-confirmation)
+           (subseq payload pos (+ pos 8))))
+    ((and (> ext-len 0) (= (aref payload pos) 0))
+     (let ((decoded
+             (ignore-errors
+               (cl-ssl.ech:decode-ech-outer-extension-data
+                (subseq payload pos (+ pos ext-len))))))
+       (when (eq (getf decoded :type) :outer)
+         (let* ((enc (getf decoded :enc))
+                (payload-offset (+ pos 1 4 1 2 (length enc) 2)))
+           (setf (getf result :ech-outer)
+                 (append decoded
+                         (list :payload-offset payload-offset
+                               :payload-length
+                               (length (getf decoded :payload))
+                               :value-offset pos)))))))
+    ((and (> ext-len 0) (= (aref payload pos) 1))
+     (setf (getf result :ech-inner) t)))
   (values (+ pos ext-len) result))
 
 (defun %parse-supported-versions (payload pos ext-len result)
@@ -1448,7 +1476,7 @@ mismatched length field shift every following extension."
     (,+ext-pre-shared-key+ . ,#'%parse-psk)
     (,+ext-server-name+ . ,#'%parse-server-name)
     (,+ext-application-layer-protocol-negotiation+ . ,#'%parse-alpn)
-    (,+ext-encrypted-client-hello+ . ,#'%parse-ech-confirmation)))
+    (,+ext-encrypted-client-hello+ . ,#'%parse-ech-extension)))
 
 (defun parse-tls13-extensions (payload pos &optional (end (length payload)))
   "Parse extensions from payload. Returns plist with :supported-versions, :key-share, :alpn, etc."
@@ -1576,11 +1604,124 @@ mismatched length field shift every following extension."
                         :pre-shared-key (getf exts :pre-shared-key)
                         :psk-modes (getf exts :psk-modes)
                         :server-name (getf exts :server-name)
+                        :ech-outer (getf exts :ech-outer)
+                        :ech-inner (getf exts :ech-inner)
                         ;; RFC 7301 3.2: the ClientHello carries the list the
                         ;; client offers and the server picks from it, so this is
                         ;; the whole list. The ServerHello carries one protocol,
                         ;; and that is the other end of the negotiation.
                         :alpn (getf exts :alpn)))))))))))
+(defun client-hello-raw-extensions (body)
+  "Split a ClientHello body into its fields and raw extensions.
+Returns (VALUES EXTENSIONS FIELDS END), where EXTENSIONS is a list of
+\(TYPE . VALUE) in wire order and END is the offset just past the extension
+block.  ECH needs the raw values to reconstruct ClientHelloInner."
+  (let ((pos 0))
+    (let ((version (%be16 body pos)))
+      (incf pos 2)
+      (let ((random (subseq body pos (+ pos 32))))
+        (incf pos 32)
+        (let ((sid-len (aref body pos)))
+          (incf pos)
+          (let ((session-id (subseq body pos (+ pos sid-len))))
+            (incf pos sid-len)
+            (let ((cs-len (%be16 body pos)))
+              (incf pos 2)
+              (let ((cipher-suites (subseq body pos (+ pos cs-len))))
+                (incf pos cs-len)
+                (let ((comp-len (aref body pos)))
+                  (incf pos)
+                  (let ((compression (subseq body pos (+ pos comp-len))))
+                    (incf pos comp-len)
+                    (let ((ext-len (%be16 body pos)))
+                      (incf pos 2)
+                      (let ((ext-end (+ pos ext-len))
+                            (entries nil))
+                        (loop while (< pos ext-end)
+                              do (let ((type (%be16 body pos))
+                                       (len (%be16 body (+ pos 2))))
+                                   (incf pos 4)
+                                   (push (cons type (subseq body pos (+ pos len)))
+                                         entries)
+                                   (incf pos len)))
+                        (values (nreverse entries)
+                                (list :version version
+                                      :random random
+                                      :session-id session-id
+                                      :cipher-suites cipher-suites
+                                      :compression compression)
+                                ext-end)))))))))))))
+
+(defun %ech-resolve-outer-extensions (inner-entries outer-entries)
+  "Replace ech_outer_extensions in INNER-ENTRIES with OUTER-ENTRIES."
+  (let ((outer-map (make-hash-table :test #'eql)))
+    (dolist (entry outer-entries)
+      (setf (gethash (car entry) outer-map) (cdr entry)))
+    (let ((referenced nil)
+          (saw-outer-extensions nil)
+          (result nil))
+      (dolist (entry inner-entries)
+        (if (= (car entry) +ext-ech-outer-extensions+)
+            (let ((value (cdr entry)))
+              (when saw-outer-extensions
+                (error "ECH: more than one ech_outer_extensions"))
+              (setf saw-outer-extensions t)
+              (unless (zerop (mod (length value) 2))
+                (error "ECH: odd ech_outer_extensions length"))
+              (loop for i from 0 below (length value) by 2
+                    do (let ((type (logior (ash (aref value i) 8)
+                                           (aref value (1+ i)))))
+                         (when (or (member type referenced)
+                                   (= type +ext-ech-outer-extensions+)
+                                   (= type +ext-encrypted-client-hello+))
+                           (error "ECH: invalid outer extension reference ~D"
+                                  type))
+                         (let ((outer-value (gethash type outer-map)))
+                           (unless outer-value
+                             (error "ECH: missing outer extension ~D" type))
+                           (push (cons type outer-value) result)
+                           (push type referenced)))))
+            (push entry result)))
+      ;; The referenced extensions must appear in the same relative order in
+      ;; ClientHelloOuter, or an attacker could reorder the reconstructed inner.
+      (let ((outer-order
+              (loop for entry in outer-entries
+                    when (member (car entry) referenced)
+                      collect (car entry))))
+        (unless (equal outer-order (reverse referenced))
+          (error "ECH: outer_extensions order mismatch")))
+      (nreverse result))))
+
+(defun reconstruct-ech-client-hello-inner (outer-body inner-body)
+  "Turn an EncodedClientHelloInner into the ClientHelloInner the server uses.
+Copies the outer legacy_session_id and resolves ech_outer_extensions.
+Returns the reconstructed ClientHello body."
+  (multiple-value-bind (inner-entries inner-fields inner-end)
+      (client-hello-raw-extensions inner-body)
+    (unless (every #'zerop (subseq inner-body inner-end))
+      (error "ECH: ClientHelloInner padding is not zero"))
+    (multiple-value-bind (outer-entries outer-fields)
+        (client-hello-raw-extensions outer-body)
+      (declare (ignore outer-fields))
+      (let* ((resolved
+               (%ech-resolve-outer-extensions inner-entries outer-entries))
+             (state (make-handshake-state
+                     :version (getf inner-fields :version)
+                     :client-random (getf inner-fields :random)
+                     :session-id (getf outer-fields :session-id)))
+             (extensions
+               (mapcar (lambda (entry)
+                         (encode-extension (car entry) (cdr entry)))
+                       resolved))
+             (ext-len (reduce #'+ extensions :key #'length
+                              :initial-value 0)))
+        (encode-client-hello-payload
+         state
+         (getf inner-fields :cipher-suites)
+         (getf inner-fields :compression)
+         extensions
+         ext-len)))))
+
 (defun decode-alpn-extension (payload offset length)
   "Decode ALPN extension from payload at offset. Returns list of protocol strings."
   (let ((pos offset)

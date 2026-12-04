@@ -56,6 +56,17 @@
                 (make-array 10 :element-type '(unsigned-byte 8)
                             :initial-element 0))))
 
+(defun test-ech-server-context (config private-key)
+  (let ((ctx (make-server-context)))
+    (setf (cl-ssl:tls-context-ech-server-configs ctx)
+          (list (list :config config :private-key private-key)))
+    ctx))
+
+(defun test-ech-client-context (config hostname)
+  (let ((ctx (make-client-context :hostname hostname :verify t)))
+    (setf (cl-ssl:tls-context-ech-configs ctx) (list config))
+    ctx))
+
 (defun test-make-ech-state (config suite hostname)
   (let ((state (cl-ssl.handshake::init-handshake-state)))
     (setf (cl-ssl.handshake::handshake-state-version state) #x0304
@@ -369,3 +380,167 @@ Returns a plist describing what the test saw."
                       "localhost")
                      (null (cl-ssl:tls-ech-rejected-retry-configs condition))
                      (not (cl-ssl:tls-ech-accepted-p client-ctx)))))))))))
+
+(defun run-ech-server-tests (check)
+  (funcall check "ECH server accepts a decryptable ClientHelloOuter"
+    (lambda ()
+      (multiple-value-bind (config private-key)
+          (cl-ssl.ech:generate-ech-config
+           "public.example" :maximum-name-length 32)
+        (let ((accepted nil))
+          (e2e-run
+           (list :server-context-fn
+                 (lambda () (test-ech-server-context config private-key))
+                 :client-context-fn
+                 (lambda () (test-ech-client-context config "localhost")))
+           (lambda (stream ctx)
+             (declare (ignore stream))
+             (setf accepted (cl-ssl:tls-ech-accepted-p ctx))
+             accepted)
+           (lambda (stream ctx)
+             (declare (ignore stream ctx))
+             nil))
+          accepted))))
+
+  (funcall check "ECH server accepts over HelloRetryRequest"
+    (lambda ()
+      (multiple-value-bind (config private-key)
+          (cl-ssl.ech:generate-ech-config
+           "public.example" :maximum-name-length 32)
+        (let ((accepted nil))
+          (e2e-run
+           (list :server-context-fn
+                 (lambda () (test-ech-server-context config private-key))
+                 :server-preferred-group #x0018
+                 :client-context-fn
+                 (lambda () (test-ech-client-context config "localhost")))
+           (lambda (stream ctx)
+             (declare (ignore stream))
+             (setf accepted (cl-ssl:tls-ech-accepted-p ctx))
+             accepted)
+           (lambda (stream ctx)
+             (declare (ignore stream ctx))
+             nil))
+          accepted))))
+
+  (funcall check "ECH server rejection returns its retry configs"
+    (lambda ()
+      (multiple-value-bind (server-config server-key)
+          (cl-ssl.ech:generate-ech-config
+           "public.example" :maximum-name-length 32)
+        (multiple-value-bind (client-config client-key)
+            (cl-ssl.ech:generate-ech-config
+             "localhost" :maximum-name-length 32)
+          (declare (ignore client-key))
+          (let ((client-ctx nil))
+            (handler-case
+                (progn
+                  (e2e-run
+                   (list :server-context-fn
+                         (lambda ()
+                           (test-ech-server-context server-config server-key))
+                         :client-context-fn
+                         (lambda ()
+                           (setf client-ctx
+                                 (test-ech-client-context
+                                  client-config "localhost"))
+                           client-ctx))
+                   (lambda (stream ctx)
+                     (declare (ignore stream ctx))
+                     nil)
+                   (lambda (stream ctx)
+                     (declare (ignore stream ctx))
+                     nil))
+                  nil)
+              (cl-ssl:tls-ech-rejected (condition)
+                (let ((retry
+                        (cl-ssl:tls-ech-rejected-retry-configs condition)))
+                  (and (string=
+                        (cl-ssl:tls-ech-rejected-public-name condition)
+                        "localhost")
+                       (= (length retry) 1)
+                       (string=
+                        (cl-ssl.ech:ech-config-contents-public-name
+                         (cl-ssl.ech:ech-config-contents (first retry)))
+                        "public.example")
+                       (not (cl-ssl:tls-ech-accepted-p client-ctx))))))))))))
+
+(defun test-hello-body (session-id random extensions)
+  (let ((state (cl-ssl.handshake::make-handshake-state
+                :version #x0303
+                :client-random random
+                :session-id session-id)))
+    (cl-ssl.handshake::encode-client-hello-payload
+     state
+     (vector #x13 #x01)
+     (vector 0)
+     extensions
+     (reduce #'+ extensions :key #'length :initial-value 0))))
+
+(defun test-raw-extension (entries type)
+  (cdr (assoc type entries)))
+
+(defun test-key-share-value ()
+  (concatenate '(vector (unsigned-byte 8))
+               (vector 0 #x1d 0 32)
+               (make-array 32 :element-type '(unsigned-byte 8)
+                           :initial-element 7)))
+
+(defun run-ech-reconstruction-tests (check)
+  (funcall check "ECH server resolves ech_outer_extensions"
+    (lambda ()
+      (let* ((random (cl-ssl.crypto:generate-random-bytes 32))
+             (outer
+               (test-hello-body
+                (vector 1 2 3 4) random
+                (list (cl-ssl.handshake::encode-sni "public.example")
+                      (cl-ssl.handshake::encode-extension
+                       #x0033 (test-key-share-value))
+                      (cl-ssl.handshake::encode-extension
+                       #x002b (vector 2 3 4)))))
+             (inner
+               (test-hello-body
+                (vector) random
+                (list (cl-ssl.handshake::encode-sni "secret.example")
+                      (cl-ssl.handshake::encode-extension
+                       #xfd00 (vector 0 #x33 0 #x2b))
+                      (cl-ssl.handshake::encode-extension
+                       #xfe0d (vector 1)))))
+             (padded
+               (concatenate '(vector (unsigned-byte 8))
+                            inner
+                            (make-array 5 :element-type '(unsigned-byte 8)
+                                        :initial-element 0)))
+             (recon (cl-ssl.handshake::reconstruct-ech-client-hello-inner
+                     outer padded)))
+        (multiple-value-bind (entries fields)
+            (cl-ssl.handshake::client-hello-raw-extensions recon)
+          (and (equalp (getf fields :session-id) (vector 1 2 3 4))
+               (string= (getf (cl-ssl.handshake::decode-client-hello recon)
+                              :server-name)
+                        "secret.example")
+               (equalp (test-raw-extension entries #x0033)
+                       (test-key-share-value))
+               (equalp (test-raw-extension entries #x002b)
+                       (vector 2 3 4))
+               (null (test-raw-extension entries #xfd00)))))))
+
+  (funcall check "ECH server rejects non-zero ClientHelloInner padding"
+    (lambda ()
+      (let* ((random (cl-ssl.crypto:generate-random-bytes 32))
+             (outer
+               (test-hello-body
+                (vector 1 2 3 4) random
+                (list (cl-ssl.handshake::encode-sni "public.example"))))
+             (inner
+               (test-hello-body
+                (vector) random
+                (list (cl-ssl.handshake::encode-sni "secret.example"))))
+             (bad (concatenate '(vector (unsigned-byte 8))
+                               inner (vector 1)))))
+        (handler-case
+            (progn
+              (cl-ssl.handshake::reconstruct-ech-client-hello-inner
+               outer bad)
+              nil)
+          (error () t)))))
