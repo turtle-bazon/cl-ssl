@@ -13,11 +13,8 @@
 ;; cl-ssl.crypto package is created by cl-ssl-lisp-core (a dependency).
 ;; We only override the AES-GCM primitives here with EVP implementations.
 
-(cffi:define-foreign-library libcrypto
-  (:unix (:or "libcrypto.so.3" "libcrypto.so.1.1" "libcrypto.so"))
-  ;; Windows: libcrypto-<major>-x64.dll (OpenSSL 4 vs 3); try both.
-  (:windows (:or "libcrypto-4-x64.dll" "libcrypto-3-x64.dll" "libcrypto-1_1-x64.dll" "libcrypto.dll"))
-  (t (:default "libcrypto")))
+;; LIBCRYPTO is defined by ffi.lisp, which this system loads first.  Reuse
+;; that definition so every OpenSSL user gets the same search order.
 (cffi:use-foreign-library libcrypto)
 
 (cffi:defcfun ("EVP_CIPHER_CTX_new" %evp-ctx-new) :pointer)

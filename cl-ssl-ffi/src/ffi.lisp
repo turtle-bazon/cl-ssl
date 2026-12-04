@@ -13,18 +13,18 @@
 ;;; Library loading
 ;;; ---------------------------------------------------------------------------
 
-;;; On Windows the DLLs are named libcrypto-<major>-x64.dll (OpenSSL 4
-;;; ships libcrypto-4-x64.dll, OpenSSL 3 ships libcrypto-3-x64.dll).  Try
-;;; the newest first, keep the old names for existing installations.
+;;; The libraries are named by major version on every platform.  Prefer
+;;; OpenSSL 4, then 3, and keep the unversioned name as a last fallback.
+;;; The Windows list also keeps the 1.1 DLL name for existing installations.
 (define-foreign-library libcrypto
-  (:darwin (:or "libcrypto.dylib" "libcrypto.3.dylib" "libcrypto.1.1.dylib"))
-  (:unix (:or "libcrypto.so.3" "libcrypto.so.1.1" "libcrypto.so.1.0.2" "libcrypto.so"))
+  (:darwin (:or "libcrypto.4.dylib" "libcrypto.3.dylib" "libcrypto.dylib"))
+  (:unix (:or "libcrypto.so.4" "libcrypto.so.3" "libcrypto.so"))
   (:windows (:or "libcrypto-4-x64.dll" "libcrypto-3-x64.dll" "libcrypto-1_1-x64.dll" "libcrypto.dll"))
   (t (:default "libcrypto")))
 
 (define-foreign-library libssl
-  (:darwin (:or "libssl.dylib" "libssl.3.dylib" "libssl.1.1.dylib"))
-  (:unix (:or "libssl.so.3" "libssl.so.1.1" "libssl.so.1.0.2" "libssl.so"))
+  (:darwin (:or "libssl.4.dylib" "libssl.3.dylib" "libssl.dylib"))
+  (:unix (:or "libssl.so.4" "libssl.so.3" "libssl.so"))
   (:windows (:or "libssl-4-x64.dll" "libssl-3-x64.dll" "libssl-1_1-x64.dll" "libssl.dll"))
   (t (:default "libssl")))
 

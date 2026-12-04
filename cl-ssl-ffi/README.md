@@ -5,9 +5,15 @@ of the `cl-ssl` dispatcher.
 
 ## Requirements
 
-OpenSSL 3.x. The libraries are loaded at runtime as `libssl.so.3` /
-`libcrypto.so.3` on Unix, `libssl.dylib` / `libcrypto.dylib` on macOS, and the
-OpenSSL 3/4 DLL names on Windows.
+OpenSSL 4 or 3. The libraries are loaded at runtime, preferring version 4 and
+then falling back to version 3:
+
+- Unix: `libssl.so.4` / `libcrypto.so.4`, then `.so.3`, then the unversioned
+  `libssl.so` / `libcrypto.so`
+- macOS: `libssl.4.dylib` / `libcrypto.4.dylib`, then `.3.dylib`, then
+  `libssl.dylib` / `libcrypto.dylib`
+- Windows: the OpenSSL 4 DLL names, then the OpenSSL 3 names, then the older
+  1.1 and unversioned fallbacks
 
 ## Systems
 

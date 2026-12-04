@@ -43,7 +43,8 @@ for one backend is not interchangeable with the other, so keep separate ASDF
 output caches when switching (the `Makefile` below does this).
 
 The pure-Lisp backend needs no C library. The FFI backend loads `libssl` and
-`libcrypto` at runtime; OpenSSL 3.x is what this tree is tested against.
+`libcrypto` at runtime, preferring OpenSSL 4 and falling back to 3. The
+current test environment uses OpenSSL 3.x.
 
 ## Quick start
 
