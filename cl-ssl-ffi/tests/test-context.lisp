@@ -111,6 +111,8 @@
   (with-ssl-context (ctx :method :client)
     (is (context-set-sigalgs ctx "ECDSA+SHA256"))
     (is (context-set-sigalgs ctx "rsa_pss_rsae_sha256"))
+    (when (>= (openssl-version-num) #x30500000)
+      (is (context-set-sigalgs ctx "mldsa65")))
     (is (not (context-set-sigalgs ctx "definitely-not-a-sigalg")))))
 
 (test make-context-with-groups-and-sigalgs

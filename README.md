@@ -65,6 +65,10 @@ deployment can require X25519MLKEM768, ML-DSA-65 or a classical fallback. The
 names and their availability depend on the loaded OpenSSL build; OpenSSL 3.5/4
 provides the PQ names, and a misspelled or unsupported name is a hard error.
 
+Interop was verified against Cloudflare and Google for X25519MLKEM768, and
+against an OpenSSL 4.0.0 server for X25519MLKEM768 with an ML-DSA-65
+certificate and `CertificateVerify` under peer verification.
+
 ## Quick start
 
 ```common-lisp

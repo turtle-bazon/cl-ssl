@@ -48,6 +48,10 @@ The names are OpenSSL's, so availability depends on the loaded build:
 OpenSSL 3.5/4 knows the ML-KEM and ML-DSA names; older builds reject them.
 A misspelled or unsupported name is a hard error, not a silent fallback.
 
+The FFI suite has been run against OpenSSL 3.0.22 and OpenSSL 4.0.0. On 4.0.0,
+`X25519MLKEM768` is accepted as a group and `mldsa65` as a signature
+algorithm; on 3.0.22 those names are rejected as expected.
+
 ## Tests
 
 From the repository root, with no network access required:
