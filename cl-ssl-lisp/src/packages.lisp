@@ -340,7 +340,9 @@
             #:+tls13-cert-verify-context-client+
             #:+tls13-sig-algo-ecdsa-secp256r1-sha256+
             #:+tls13-sig-algo-rsa-pss-rsae-sha256+
-            #:+tls13-sig-algo-ml-dsa-65+))
+            #:+tls13-sig-algo-ml-dsa-44+
+            #:+tls13-sig-algo-ml-dsa-65+
+            #:+tls13-sig-algo-ml-dsa-87+))
 
 (defpackage #:cl-ssl.record
   (:use #:cl)

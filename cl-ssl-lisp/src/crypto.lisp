@@ -1709,8 +1709,10 @@ tls13-derive-secret, which would hash it a second time."
 
 (defconstant +tls13-sig-algo-ecdsa-secp256r1-sha256+ #x0403)
 (defconstant +tls13-sig-algo-rsa-pss-rsae-sha256+    #x0804)
-;; RFC-ietf-tls-mldsa-06: ML-DSA-65 for TLS 1.3 CertificateVerify.
+;; RFC-ietf-tls-mldsa-06: the three ML-DSA parameter sets for TLS 1.3.
+(defconstant +tls13-sig-algo-ml-dsa-44+             #x0904)
 (defconstant +tls13-sig-algo-ml-dsa-65+             #x0905)
+(defconstant +tls13-sig-algo-ml-dsa-87+             #x0906)
 
 (defparameter +tls13-cert-verify-context-server+
   "TLS 1.3, server CertificateVerify")
@@ -1748,10 +1750,14 @@ Algorithm is ecdsa_secp256r1_sha256 (#x0403) or rsa_pss_rsae_sha256 (#x0804)."
            (sign-ecdsa (getf private-key-plist :private-key-x) content)
          (values +tls13-sig-algo-ecdsa-secp256r1-sha256+
                  (encode-ecdsa-signature r s))))
-      (:ml-dsa-65
+      ((:ml-dsa-44 :ml-dsa-65 :ml-dsa-87)
        ;; FIPS 204 with the empty context, as TLS requires.
-       (let ((key (getf private-key-plist :key)))
-         (values +tls13-sig-algo-ml-dsa-65+
+       (let ((key (getf private-key-plist :key))
+             (algorithm (ecase key-type
+                          (:ml-dsa-44 +tls13-sig-algo-ml-dsa-44+)
+                          (:ml-dsa-65 +tls13-sig-algo-ml-dsa-65+)
+                          (:ml-dsa-87 +tls13-sig-algo-ml-dsa-87+))))
+         (values algorithm
                  (coerce (ironclad-unsafe:sign-message key content)
                          '(vector (unsigned-byte 8))))))
       (t (error "Unsupported key type for CertificateVerify: ~A" key-type)))))
@@ -1879,10 +1885,14 @@ Returns T if valid, NIL otherwise."
                (decode-ecdsa-signature signature)
              (verify-ecdsa public-key content r s))
          (error () nil)))
-      ((= algorithm +tls13-sig-algo-ml-dsa-65+)
+      ((member algorithm (list +tls13-sig-algo-ml-dsa-44+
+                               +tls13-sig-algo-ml-dsa-65+
+                               +tls13-sig-algo-ml-dsa-87+))
        (handler-case
-           (let ((pub (ironclad-unsafe:make-public-key :ml-dsa-65
-                                                       :bytes public-key)))
+           (let* ((kind (cond ((= algorithm +tls13-sig-algo-ml-dsa-44+) :ml-dsa-44)
+                              ((= algorithm +tls13-sig-algo-ml-dsa-87+) :ml-dsa-87)
+                              (t :ml-dsa-65)))
+                  (pub (ironclad-unsafe:make-public-key kind :bytes public-key)))
              (ironclad-unsafe:verify-signature pub content signature))
          (error () nil)))
       (t nil))))

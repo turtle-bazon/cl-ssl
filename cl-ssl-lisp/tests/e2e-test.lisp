@@ -323,12 +323,12 @@ Returns the client body result; signals if either side failed."
                                                 (utf8 "echo:") plain))
                plain))))
 
-(defun make-mldsa-server-context (cert-der private-key)
+(defun make-mldsa-server-context (cert-der private-key kind)
   (let ((ctx (cl-ssl:make-default-context)))
     (setf (cl-ssl::tls-context-certificate ctx) cert-der
           (cl-ssl::tls-context-certificate-chain ctx) (list cert-der)
           (cl-ssl::tls-context-private-key-plist ctx)
-          (list :type :ml-dsa-65 :key private-key))
+          (list :type kind :key private-key))
     ctx))
 
 (defun make-mldsa-client-context (pem-path)
@@ -340,10 +340,9 @@ Returns the client body result; signals if either side failed."
       (setf (cl-ssl::tls-context-ca-certificates ctx) store))
     ctx))
 
-(defun e2e-tls13-mldsa-exchange ()
+(defun e2e-tls13-mldsa-exchange (&optional (kind :ml-dsa-65))
   (let* ((seed (make-array 32 :element-type '(unsigned-byte 8)
                            :initial-element 29))
-         (kind :ml-dsa-65)
          (dp (ironclad-unsafe::ml-dsa-params-for-kind kind)))
     (multiple-value-bind (pk sk)
         (ironclad-unsafe::ml-dsa-keygen-from-coins seed dp)
@@ -360,7 +359,7 @@ Returns the client body result; signals if either side failed."
                            (cl-ssl:der-to-pem cert) :external-format :ascii)
                           out))
         (e2e-run (list :server-context-fn
-                       (lambda () (make-mldsa-server-context cert priv))
+                       (lambda () (make-mldsa-server-context cert priv kind))
                        :client-context-fn
                        (lambda () (make-mldsa-client-context pem-path)))
                  (lambda (stream cctx)
@@ -369,8 +368,8 @@ Returns the client body result; signals if either side failed."
                           (sig-type
                             (cl-ssl.x509::signature-algorithm-type
                              (cl-ssl.x509::x509-certificate-signature-algorithm leaf))))
-                     (unless (eq sig-type :ml-dsa-65)
-                       (error "Expected an ML-DSA-65 certificate, got ~A" sig-type))
+                     (unless (eq sig-type kind)
+                       (error "Expected an ~A certificate, got ~A" kind sig-type))
                      (cl-ssl:tls-encrypt cctx (utf8 "mldsa ping"))
                      (equalp (recv-records stream cctx 1) (utf8 "echo:mldsa ping"))))
                  (lambda (stream sctx)
@@ -418,8 +417,12 @@ Returns the client body result; signals if either side failed."
            (lambda () (e2e-tls13-pq-exchange)))
   (funcall check "TLS 1.3 PQ fallback via HelloRetryRequest to X25519"
            (lambda () (e2e-tls13-pq-fallback)))
+  (funcall check "TLS 1.3 ML-DSA-44 certificate and CertificateVerify"
+           (lambda () (e2e-tls13-mldsa-exchange :ml-dsa-44)))
   (funcall check "TLS 1.3 ML-DSA-65 certificate and CertificateVerify"
-           (lambda () (e2e-tls13-mldsa-exchange))))
+           (lambda () (e2e-tls13-mldsa-exchange :ml-dsa-65)))
+  (funcall check "TLS 1.3 ML-DSA-87 certificate and CertificateVerify"
+           (lambda () (e2e-tls13-mldsa-exchange :ml-dsa-87))))
 
 (defun e2e-tls12-exchange ()
   (e2e-run '(:client-protocols (:tls-1.2) :server-protocols (:tls-1.2))

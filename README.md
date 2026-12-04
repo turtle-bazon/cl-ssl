@@ -54,10 +54,11 @@ and falls back to X25519, P-256 or P-384 when it does not. The hybrid shared
 secret is `ML-KEM-768 shared secret || X25519 shared secret`; the ML-KEM
 implementation comes from `ironclad-unsafe`.
 
-For post-quantum authentication, the pure-Lisp backend supports **ML-DSA-65**
-certificates and `CertificateVerify` signatures. PKCS#8 private keys carrying
-the 32-byte FIPS 204 seed are expanded on load, and the certificate generator
-can create self-signed ML-DSA-65 certificates from a key pair.
+For post-quantum authentication, the pure-Lisp backend supports the
+**ML-DSA-44/65/87** parameter sets for certificates and `CertificateVerify`
+signatures. TLS 1.3 advertises and negotiates all three. PKCS#8 private keys
+carrying the 32-byte FIPS 204 seed are expanded on load, and the certificate
+generator can create self-signed ML-DSA certificates from a key pair.
 
 The OpenSSL FFI backend accepts explicit `:groups` and `:sigalgs` lists, so a
 deployment can require X25519MLKEM768, ML-DSA-65 or a classical fallback. The
