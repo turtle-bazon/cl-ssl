@@ -218,6 +218,34 @@ If PATH is already a CA store object, use it directly."
   (setf (tls-context-verify-mode ctx) mode)
   ctx)
 
+(defun tls13-early-data-status (ctx)
+  "OpenSSL-compatible early-data status for CTX: 0 not sent, 1 rejected,
+2 accepted."
+  (or (tls-context-early-data-status ctx) 0))
+
+(defun tls13-early-data-available-p (ctx)
+  "T when the server has buffered 0-RTT data to read."
+  (not (null (tls-context-early-data-received ctx))))
+
+(defun tls13-read-early-data (ctx buffer)
+  "Copy buffered server 0-RTT data into BUFFER. Returns (VALUES N STATUS)."
+  (let ((chunks (tls-context-early-data-received ctx)))
+    (if (null chunks)
+        (values 0 :want-read)
+        (let* ((chunk (first chunks))
+               (n (min (length buffer) (length chunk))))
+          (replace buffer chunk :end2 n)
+          (if (= n (length chunk))
+              (setf (tls-context-early-data-received ctx) (rest chunks))
+              (setf (first chunks) (subseq chunk n)))
+          (values n :success)))))
+
+(defun tls13-write-early-data (ctx buffer)
+  "Queue BUFFER for 0-RTT. The ClientHello must not have been sent yet."
+  (unless (tls-context-early-data ctx)
+    (setf (tls-context-early-data ctx) (copy-seq buffer)))
+  (values (length (tls-context-early-data ctx)) :success))
+
 (defun tls-ech-status (ctx)
   "The OpenSSL-style ECH status of CTX's last handshake."
   (tls-context-ech-status ctx))

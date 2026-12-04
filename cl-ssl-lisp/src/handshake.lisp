@@ -6,6 +6,7 @@
 (defconstant +handshake-client-hello+       1)
 (defconstant +handshake-server-hello+       2)
 (defconstant +handshake-new-session-ticket+ 4)
+(defconstant +handshake-end-of-early-data+ 5)
 (defconstant +handshake-encrypted-extensions+ 8)
 (defconstant +handshake-certificate+        11)
 (defconstant +handshake-server-key-exchange+ 12)
@@ -162,7 +163,20 @@
   ech-grease                    ; T to send a GREASE ECH extension
   ech-accepted                  ; T when the server confirmed ECH acceptance
   ech-hrr-confirmation          ; server: 8-byte HRR confirmation to emit
-  ech-public-name)              ; public_name from the selected config
+  ech-public-name               ; public_name from the selected config
+  ;; TLS 1.3 early data (0-RTT).
+  tls13-early-data-offered
+  tls13-early-data-accepted
+  tls13-early-data-max
+  tls13-early-data-cipher-suite
+  tls13-early-data-write-key
+  tls13-early-data-write-iv
+  tls13-early-data-write-seq
+  tls13-early-data-read-key
+  tls13-early-data-read-iv
+  tls13-early-data-read-seq
+  tls13-early-data-retransmit ; client data to resend if the server rejects
+  tls13-early-data-skip)       ; server: discard rejected 0-RTT records
 
 (defun increment-sequence-number (state)
   "Increment sequence number for cipher state."
@@ -463,6 +477,10 @@ ECH ClientHelloInner must not offer TLS 1.2 or a resumption from it."
         (setf exts (append exts
                         (list (encode-psk-key-exchange-modes-extension
                                '(#x01))))))
+      (when (and (handshake-state-tls13-early-data-offered state)
+                 (not ech-p))
+        (setf exts (append exts
+                        (list (encode-extension +ext-early-data+ #())))))
       exts)))
 
 (defun %octets->uint32 (x)
@@ -1181,10 +1199,14 @@ Returns plist (:lifetime :age-add :nonce :ticket)."
                                       (aref payload (+ pos 1)))))
               (incf pos 2)
               (let ((ticket (subseq payload pos (+ pos ticket-len))))
-                (list :lifetime lifetime
-                      :age-add age-add
-                      :nonce nonce
-                      :ticket ticket)))))))))
+                (incf pos ticket-len)
+                (let ((exts (and (< pos (length payload))
+                                 (parse-tls13-extensions payload pos))))
+                  (list :lifetime lifetime
+                        :age-add age-add
+                        :nonce nonce
+                        :ticket ticket
+                        :early-data-max (getf exts :early-data-max)))))))))))
 
 (defun encode-certificate-verify (algorithm signature)
   "Encode CertificateVerify message (TLS 1.3).
@@ -1393,6 +1415,20 @@ confirmation."
      (setf (getf result :ech-inner) t)))
   (values (+ pos ext-len) result))
 
+(defun %parse-early-data (payload pos ext-len result)
+  "early_data is empty in ClientHello/EncryptedExtensions and carries a
+uint32 maximum in NewSessionTicket."
+  (cond
+    ((zerop ext-len)
+     (setf (getf result :early-data) t))
+    ((= ext-len 4)
+     (setf (getf result :early-data-max)
+           (logior (ash (aref payload pos) 24)
+                   (ash (aref payload (+ pos 1)) 16)
+                   (ash (aref payload (+ pos 2)) 8)
+                   (aref payload (+ pos 3))))))
+  (values (+ pos ext-len) result))
+
 (defun %parse-supported-versions (payload pos ext-len result)
   (cond ((= ext-len 2)
          (setf (getf result :supported-version) (%be16 payload pos))
@@ -1492,6 +1528,7 @@ mismatched length field shift every following extension."
 (defvar *tls13-ext-parsers*
   `((,+ext-status-request+ . ,#'%parse-status-request)
     (,+ext-supported-versions+ . ,#'%parse-supported-versions)
+    (,+ext-early-data+ . ,#'%parse-early-data)
     (,+ext-key-share+ . ,#'%parse-key-share)
     (,+ext-signature-algorithms+ . ,#'%parse-sig-algs)
     (,+ext-psk-key-exchange-modes+ . ,#'%parse-psk-modes)
@@ -1628,6 +1665,8 @@ mismatched length field shift every following extension."
                         :server-name (getf exts :server-name)
                         :ech-outer (getf exts :ech-outer)
                         :ech-inner (getf exts :ech-inner)
+                        :early-data (getf exts :early-data)
+                        :early-data-max (getf exts :early-data-max)
                         ;; RFC 7301 3.2: the ClientHello carries the list the
                         ;; client offers and the server picks from it, so this is
                         ;; the whole list. The ServerHello carries one protocol,

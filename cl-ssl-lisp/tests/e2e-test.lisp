@@ -526,11 +526,13 @@ Returns the client body result; signals if either side failed."
   "When this is set, e2e-resumption-conn1's server burns each ticket it issues.
 Set with let-binding so one test cannot leak the policy into another.")
 
-(defun e2e-resumption-conn1 ()
+(defun e2e-resumption-conn1 (&key max-early-data)
   "Full handshake + NST. Returns (values client-ctx server-ctx ticket-hex)."
   (let ((client-ctx (make-client-context :hostname "localhost"))
         (server-ctx (make-server-context))
         (ticket-hex nil))
+    (when max-early-data
+      (setf (cl-ssl:tls-context-max-early-data server-ctx) max-early-data))
     (when *single-use-server*
       (setf (cl-ssl::tls-context-single-use-tickets server-ctx) t))
     ;; --- Connection 1: full handshake, exchange NST ---
@@ -600,6 +602,92 @@ Set with let-binding so one test cannot leak the policy into another.")
             (bordeaux-threads:wait-on-semaphore done)
             (when server-error (error "Conn2 server: ~A" server-error))
             (equalp plain (utf8 "resumed"))))))))
+
+(defun e2e-early-data-roundtrip ()
+  "Resume with a ticket that permits 0-RTT and deliver early data."
+  (multiple-value-bind (client-ctx server-ctx ticket-hex)
+      (e2e-resumption-conn1 :max-early-data 1024)
+    (multiple-value-bind (cs ss) (make-mem-stream-pair)
+      (let ((server-error nil)
+            (done (bordeaux-threads:make-semaphore)))
+        (bordeaux-threads:make-thread
+         (lambda ()
+           (unwind-protect
+                (handler-case
+                    (progn
+                      (cl-ssl:tls-handshake server-ctx ss :server)
+                      (unless (= 2 (cl-ssl:tls13-early-data-status server-ctx))
+                        (error "Server did not accept 0-RTT"))
+                      (let ((buf (make-array 1024
+                                             :element-type '(unsigned-byte 8))))
+                        (multiple-value-bind (n status)
+                            (cl-ssl:tls13-read-early-data server-ctx buf)
+                          (unless (and (eq status :success) (plusp n))
+                            (error "No early data buffered on the server"))
+                          (let* ((early (subseq buf 0 n))
+                                 (r (cl-ssl.record::decode-record ss))
+                                 (plain (cl-ssl:tls-decrypt server-ctx r)))
+                            (cl-ssl:tls-encrypt
+                             server-ctx
+                             (concatenate '(vector (unsigned-byte 8))
+                                          early plain))))))
+                  (error (e) (setf server-error e)
+                         (format t "[0RTT-SRV] ~A~%" e)))
+             (ignore-errors (close ss))
+             (bordeaux-threads:signal-semaphore done))))
+        (cl-ssl:tls13-set-resumption-ticket client-ctx ticket-hex)
+        (cl-ssl:tls13-write-early-data client-ctx (utf8 "early"))
+        (cl-ssl:tls-handshake client-ctx cs :client)
+        (unless (= 2 (cl-ssl:tls13-early-data-status client-ctx))
+          (error "Client did not report 0-RTT acceptance"))
+        (cl-ssl:tls-encrypt client-ctx (utf8 "after"))
+        (let* ((r (cl-ssl.record::decode-record cs))
+               (plain (cl-ssl:tls-decrypt client-ctx r)))
+          (bordeaux-threads:wait-on-semaphore done)
+          (when server-error (error "0-RTT server: ~A" server-error))
+          (equalp plain (utf8 "earlyafter")))))))
+
+(defun e2e-early-data-rejected ()
+  "A used ticket may resume but must not have its 0-RTT data accepted."
+  (multiple-value-bind (client-ctx server-ctx ticket-hex)
+      (e2e-resumption-conn1 :max-early-data 1024)
+    (let ((entry (gethash ticket-hex
+                          (cl-ssl:tls-context-session-cache server-ctx))))
+      (setf (getf entry :early-data-used) t)
+      (setf (gethash ticket-hex
+                     (cl-ssl:tls-context-session-cache server-ctx))
+            entry))
+    (multiple-value-bind (cs ss) (make-mem-stream-pair)
+      (let ((server-error nil)
+            (done (bordeaux-threads:make-semaphore)))
+        (bordeaux-threads:make-thread
+         (lambda ()
+           (unwind-protect
+                (handler-case
+                    (progn
+                      (cl-ssl:tls-handshake server-ctx ss :server)
+                      (when (cl-ssl:tls13-early-data-available-p server-ctx)
+                        (error "Server accepted replayed 0-RTT"))
+                      (let* ((r (cl-ssl.record::decode-record ss))
+                             (plain (cl-ssl:tls-decrypt server-ctx r)))
+                        (unless (equalp plain (utf8 "after"))
+                          (error "bad post-rejection ping"))
+                        (cl-ssl:tls-encrypt server-ctx plain)))
+                  (error (e) (setf server-error e)
+                         (format t "[0RTT-REJ-SRV] ~A~%" e)))
+             (ignore-errors (close ss))
+             (bordeaux-threads:signal-semaphore done))))
+        (cl-ssl:tls13-set-resumption-ticket client-ctx ticket-hex)
+        (cl-ssl:tls13-write-early-data client-ctx (utf8 "early"))
+        (cl-ssl:tls-handshake client-ctx cs :client)
+        (unless (= 1 (cl-ssl:tls13-early-data-status client-ctx))
+          (error "Client did not report 0-RTT rejection"))
+        (cl-ssl:tls-encrypt client-ctx (utf8 "after"))
+        (let* ((r (cl-ssl.record::decode-record cs))
+               (plain (cl-ssl:tls-decrypt client-ctx r)))
+          (bordeaux-threads:wait-on-semaphore done)
+          (when server-error (error "0-RTT rejection server: ~A" server-error))
+          (equalp plain (utf8 "after")))))))
 
 (defun e2e-resumption-conn2-declined-inner (client-ctx server-ctx)
   "Second handshake with the pending offer already arranged: it must be
@@ -828,7 +916,11 @@ into the other."
   (funcall check "TLS 1.3 KeyUpdate rotates keys and traffic keeps flowing"
            (lambda () (e2e-key-update)))
   (funcall check "TLS 1.3 single-use ticket is declined when replayed"
-           (lambda () (e2e-ticket-replay-declined))))
+           (lambda () (e2e-ticket-replay-declined)))
+  (funcall check "TLS 1.3 0-RTT early data is accepted and delivered"
+           (lambda () (e2e-early-data-roundtrip)))
+  (funcall check "TLS 1.3 replayed 0-RTT is rejected, full data still flows"
+           (lambda () (e2e-early-data-rejected))))
 
 
 (defun e2e-tls13-chacha20 ()

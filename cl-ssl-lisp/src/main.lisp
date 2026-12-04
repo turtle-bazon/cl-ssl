@@ -534,6 +534,29 @@ does not check out - and a NIL is a full handshake, not a failure."
                                              (first binders))
               (setf (cl-ssl.handshake::handshake-state-tls13-psk hs-state) psk)
               (%tls13-burn-ticket ctx ticket)
+              ;; 0-RTT is allowed only for an unused ticket whose
+              ;; NewSessionTicket carried a non-zero limit.
+              (when (and (getf client-hello :early-data)
+                         (plusp (or (getf entry :max-early-data) 0))
+                         (not (getf entry :early-data-used)))
+                (setf (cl-ssl.handshake::handshake-state-tls13-early-data-accepted
+                       hs-state)
+                      t
+                      (cl-ssl.handshake::handshake-state-tls13-early-data-max
+                       hs-state)
+                      (getf entry :max-early-data)
+                      (tls-context-early-data-status ctx) 2)
+                (bordeaux-threads:with-lock-held
+                    ((tls-context-session-cache-lock ctx))
+                  (setf (getf entry :early-data-used) t)
+                  (setf (gethash (bytes->hex-string ticket) cache) entry)))
+              (when (and (getf client-hello :early-data)
+                         (not (cl-ssl.handshake::
+                               handshake-state-tls13-early-data-accepted
+                               hs-state)))
+                (setf (cl-ssl.handshake::handshake-state-tls13-early-data-skip
+                       hs-state)
+                      t))
               cached-suite)))))))
 
 (defun read-client-hello (stream hs-state ctx)
@@ -613,6 +636,8 @@ so a caller that assembles the hello itself can use it too."
   ;; previous ClientHello must not leak into this one.
   (setf (tls-context-ech-status ctx) +tls-ech-status-not-configured+
         (tls-context-ech-retry-config-list ctx) nil
+        (tls-context-early-data-received ctx) nil
+        (tls-context-early-data-status ctx) 0
         (cl-ssl.handshake::handshake-state-ech-config hs-state) nil
         (cl-ssl.handshake::handshake-state-ech-hpke-context hs-state) nil
         (cl-ssl.handshake::handshake-state-ech-inner-message hs-state) nil
@@ -1060,7 +1085,12 @@ rather than whether we offered."
             (cl-ssl.handshake::handshake-state-tls13-psk-age-add hs-state)
             (or (getf pending :age-add) #(0 0 0 0))
             (cl-ssl.handshake::handshake-state-tls13-psk-issue-time hs-state)
-            (or (getf pending :issue-time) (get-universal-time)))
+            (or (getf pending :issue-time) (get-universal-time))
+            (cl-ssl.handshake::handshake-state-tls13-early-data-max hs-state)
+            (getf pending :max-early-data)
+            (cl-ssl.handshake::handshake-state-tls13-early-data-cipher-suite
+             hs-state)
+            (getf pending :cipher-suite))
       (when (getf pending :cipher-suite)
         (setf (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)
               (tls13-suite-hash-type (getf pending :cipher-suite)))))
@@ -1083,7 +1113,79 @@ pending resumption offer."
     (setf (cl-ssl.handshake::handshake-state-hostname hs-state)
           (tls-context-hostname ctx)))
   (tls-client-offer-psk ctx hs-state)
+  (tls-client-setup-early-data ctx hs-state)
   (tls-client-setup-ech ctx hs-state))
+
+(defun tls-client-send-early-data (stream hs-state ctx)
+  "Send the queued 0-RTT bytes under the early traffic keys."
+  (let* ((psk (cl-ssl.handshake::handshake-state-tls13-psk hs-state))
+         (hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
+         (suite
+           (or (cl-ssl.handshake::handshake-state-tls13-early-data-cipher-suite
+                hs-state)
+               (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
+         (hash-len (ecase hash-type (:sha256 32) (:sha384 48)))
+         (zeros (make-array hash-len :element-type '(unsigned-byte 8)
+                            :initial-element 0))
+         (transcript
+           (ecase hash-type
+             (:sha256 (cl-ssl.crypto:sha256
+                       (cl-ssl.handshake::handshake-state-handshake-messages
+                        hs-state)))
+             (:sha384 (cl-ssl.crypto:sha384
+                       (cl-ssl.handshake::handshake-state-handshake-messages
+                        hs-state)))))
+         (early-secret (cl-ssl.crypto:tls13-extract-secret zeros psk hash-type))
+         (secret (cl-ssl.crypto:tls13-derive-traffic-secret
+                  early-secret "c e traffic" transcript hash-type))
+         (key (cl-ssl.crypto:tls13-derive-traffic-key
+               secret hash-type
+               (tls13-suite-key-length suite hash-type)))
+         (iv (cl-ssl.crypto:tls13-derive-traffic-iv secret hash-type))
+         (aead (tls13-suite-aead suite))
+         (data (tls-context-early-data ctx))
+         (limit (min (length data)
+                     (or (cl-ssl.handshake::handshake-state-tls13-early-data-max
+                          hs-state)
+                         0)))
+         (seq 0)
+         (pos 0))
+    (setf (cl-ssl.handshake::handshake-state-tls13-early-data-write-key hs-state)
+          key
+          (cl-ssl.handshake::handshake-state-tls13-early-data-write-iv hs-state)
+          iv
+          (cl-ssl.handshake::handshake-state-tls13-early-data-write-seq hs-state)
+          0
+          (cl-ssl.handshake::handshake-state-tls13-early-data-retransmit hs-state)
+          (subseq data 0 limit))
+    (loop while (< pos limit)
+          do (let* ((end (min limit (+ pos 16384)))
+                    (chunk (subseq data pos end))
+                    (encrypted (cl-ssl.crypto:tls13-record-encrypt
+                                key iv seq
+                                cl-ssl.record::+content-application-data+
+                                chunk aead)))
+               (send-record stream encrypted
+                            :content-type cl-ssl.record::+content-application-data+
+                            :version #x0303)
+               (incf seq)
+               (setf pos end)))
+    (setf (cl-ssl.handshake::handshake-state-tls13-early-data-write-seq hs-state)
+          seq)))
+
+(defun tls-client-setup-early-data (ctx hs-state)
+  "Decide whether this ClientHello offers 0-RTT and reset its bookkeeping."
+  (setf (tls-context-early-data-status ctx) 0
+        (cl-ssl.handshake::handshake-state-tls13-early-data-offered hs-state) nil
+        (cl-ssl.handshake::handshake-state-tls13-early-data-accepted hs-state) nil
+        (cl-ssl.handshake::handshake-state-tls13-early-data-retransmit hs-state)
+        nil)
+  (when (and (tls-context-early-data ctx)
+             (plusp (or (cl-ssl.handshake::handshake-state-tls13-early-data-max
+                         hs-state)
+                        0)))
+    (setf (cl-ssl.handshake::handshake-state-tls13-early-data-offered hs-state)
+          t)))
 
 (defun tls-client-setup-ech (ctx hs-state)
   "Select an ECHConfig for this handshake, if the caller supplied one.
@@ -1318,6 +1420,8 @@ peer wants, so they are a run of their own and share no code with either branch.
                             :version #x0303)
                (cl-ssl.handshake:append-handshake-message hs-state inner))
              (send-handshake-record stream hs-state message)))
+       (when (cl-ssl.handshake::handshake-state-tls13-early-data-offered hs-state)
+         (tls-client-send-early-data stream hs-state ctx))
        :server-hello)
       (:server-hello
        (read-server-hello-for-client stream hs-state ctx)
@@ -1338,6 +1442,11 @@ time, after our own Finished had already moved the transcript."
              (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state))))
     (setf (cl-ssl.handshake::handshake-state-tls13-th-after-server-fin hs-state)
           th)
+    (when (cl-ssl.handshake::handshake-state-tls13-early-data-accepted hs-state)
+      (tls13-send-handshake-message
+       stream hs-state
+       (cl-ssl.handshake::encode-handshake
+        cl-ssl.handshake::+handshake-end-of-early-data+ #())))
     (tls13-client-send-certificate stream hs-state ctx)
     (tls13-client-send-finished stream hs-state)
     (tls13-switch-to-app-keys hs-state th)
@@ -1774,19 +1883,89 @@ Skips compatibility ChangeCipherSpec records. Returns (values content-type plain
                       (cl-ssl.record::tls-record-payload record)
                       (tls13-suite-aead
                        (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
-                (unless ct
-                  (with-open-file (f "/tmp/record-dump2.txt" :direction :output :if-exists :supersede)
-                    (format f "seq=~A suite=#x~4,'0X~%" seq-num (cl-ssl.handshake::handshake-state-cipher-suite hs-state))
-                    (format f "key=~{~2,'0X~}~%" (coerce key 'list))
-                    (format f "iv=~{~2,'0X~}~%" (coerce iv 'list))
-                    (format f "payload=~{~2,'0X~}~%" (coerce (cl-ssl.record::tls-record-payload record) 'list))
-                    (format f "outer-type=~A~%" outer-type))
-                  (error "TLS 1.3 record decryption failed (bad auth tag) seq=~A suite=#x~4,'0X key=~{~2,'0X~} iv=~{~2,'0X~}"
-                                      seq-num
-                                      (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
-                                      (coerce key 'list) (coerce iv 'list)))
+                (cond
+                  (ct
+                   (when (cl-ssl.handshake::
+                          handshake-state-tls13-early-data-skip hs-state)
+                     (setf (cl-ssl.handshake::
+                            handshake-state-tls13-early-data-skip hs-state)
+                           nil))
                    (incf (cl-ssl.handshake::handshake-state-tls13-handshake-read-seq hs-state))
-                   (return (values ct plaintext))))))))))
+                   (return (values ct plaintext)))
+                  ((cl-ssl.handshake::
+                    handshake-state-tls13-early-data-skip hs-state)
+                   ;; The server rejected 0-RTT; these records are encrypted
+                   ;; with keys it did not accept. Drop them until the first
+                   ;; handshake-key record.
+                   nil)
+                  (t
+                   (error "TLS 1.3 record decryption failed (bad auth tag) seq=~A suite=#x~4,'0X key=~{~2,'0X~} iv=~{~2,'0X~}"
+                          seq-num
+                          (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
+                          (coerce key 'list) (coerce iv 'list))))))))))))
+
+(defun tls13-read-client-early-data (stream hs-state ctx)
+  "Read 0-RTT records until the client's EndOfEarlyData message.
+Returns when EndOfEarlyData has been appended to the transcript."
+  (unless (cl-ssl.handshake::handshake-state-tls13-early-data-read-key hs-state)
+    (tls13-derive-early-read-keys hs-state))
+  (loop
+    (let ((record (cl-ssl.record::decode-record stream)))
+      (unless record (cl-ssl::peer-closed "TLS 1.3 early data"))
+      (unless (= (cl-ssl.record::tls-record-content-type record)
+                 cl-ssl.record::+content-change-cipher-spec+)
+        (let* ((payload (cl-ssl.record::tls-record-payload record))
+               (aead (tls13-suite-aead
+                      (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
+               (early-key
+                 (cl-ssl.handshake::handshake-state-tls13-early-data-read-key
+                  hs-state))
+               (early-iv
+                 (cl-ssl.handshake::handshake-state-tls13-early-data-read-iv
+                  hs-state))
+               (early-seq
+                 (cl-ssl.handshake::handshake-state-tls13-early-data-read-seq
+                  hs-state)))
+          (multiple-value-bind (early-type early-plain)
+              (cl-ssl.crypto:tls13-record-decrypt
+               early-key early-iv early-seq payload aead)
+            (if early-type
+                (progn
+                  (incf (cl-ssl.handshake::handshake-state-tls13-early-data-read-seq
+                         hs-state))
+                  (unless (= early-type cl-ssl.record::+content-application-data+)
+                    (error "Unexpected early-data content type ~D" early-type))
+                  (let ((total (+ (reduce #'+ (tls-context-early-data-received ctx)
+                                          :key #'length :initial-value 0)
+                                  (length early-plain))))
+                    (when (> total
+                             (or (cl-ssl.handshake::handshake-state-tls13-early-data-max
+                                  hs-state)
+                                 0))
+                      (error "Early data exceeds the ticket's limit")))
+                  (setf (tls-context-early-data-received ctx)
+                        (nconc (tls-context-early-data-received ctx)
+                               (list early-plain))))
+                (multiple-value-bind (handshake-key handshake-iv)
+                    (tls13-read-keys hs-state :handshake)
+                  (let ((handshake-seq
+                          (cl-ssl.handshake::handshake-state-tls13-handshake-read-seq
+                           hs-state)))
+                    (multiple-value-bind (type plain)
+                        (cl-ssl.crypto:tls13-record-decrypt
+                         handshake-key handshake-iv handshake-seq payload aead)
+                      (unless type
+                        (error "No early-data or handshake key matched the record"))
+                      (unless (and (= type cl-ssl.record::+content-handshake+)
+                                   (>= (length plain) 4)
+                                   (= (aref plain 0)
+                                      cl-ssl.handshake::+handshake-end-of-early-data+))
+                        (error "Expected EndOfEarlyData after 0-RTT data"))
+                      (incf (cl-ssl.handshake::handshake-state-tls13-handshake-read-seq
+                             hs-state))
+                      (cl-ssl.handshake:append-handshake-message hs-state plain)
+                      (tls13-recompute-transcript hs-state)
+                      (return)))))))))))
 
 (defun tls13-send-handshake-message (stream hs-state message-bytes &optional (phase :handshake))
   "Append full handshake message to transcript, recompute hash, send encrypted."
@@ -2109,6 +2288,36 @@ The pre_shared_key extension is included iff a PSK binder was accepted."
                  :version #x0303))
 )
 
+(defun tls13-derive-early-read-keys (hs-state)
+  "Derive the client's 0-RTT traffic keys from the accepted PSK."
+  (let* ((psk (cl-ssl.handshake::handshake-state-tls13-psk hs-state))
+         (hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
+         (suite (cl-ssl.handshake::handshake-state-cipher-suite hs-state))
+         (messages (cl-ssl.handshake::handshake-state-handshake-messages hs-state))
+         (ch-len (+ 4 (logior (ash (aref messages 1) 16)
+                              (ash (aref messages 2) 8)
+                              (aref messages 3))))
+         (ch (subseq messages 0 ch-len))
+         (hash-len (ecase hash-type (:sha256 32) (:sha384 48)))
+         (zeros (make-array hash-len :element-type '(unsigned-byte 8)
+                            :initial-element 0))
+         (transcript (ecase hash-type
+                       (:sha256 (cl-ssl.crypto:sha256 ch))
+                       (:sha384 (cl-ssl.crypto:sha384 ch))))
+         (early-secret (cl-ssl.crypto:tls13-extract-secret zeros psk hash-type))
+         (secret (cl-ssl.crypto:tls13-derive-traffic-secret
+                  early-secret "c e traffic" transcript hash-type))
+         (key (cl-ssl.crypto:tls13-derive-traffic-key
+               secret hash-type
+               (tls13-suite-key-length suite hash-type)))
+         (iv (cl-ssl.crypto:tls13-derive-traffic-iv secret hash-type)))
+    (setf (cl-ssl.handshake::handshake-state-tls13-early-data-read-key hs-state)
+          key
+          (cl-ssl.handshake::handshake-state-tls13-early-data-read-iv hs-state)
+          iv
+          (cl-ssl.handshake::handshake-state-tls13-early-data-read-seq hs-state)
+          0)))
+
 (defun tls13-send-encrypted-extensions (stream hs-state ctx)
   "EncryptedExtensions carrying the ALPN selection, if one was negotiated.
 An OCSP response we hold is recorded for the staple in the Certificate, not
@@ -2125,6 +2334,10 @@ emitted here: some deployed stacks reject status_request in EE."
     (when (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state)
       (push (encode-alpn-extension-for-server-hello
              (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state))
+            ee-parts))
+    (when (cl-ssl.handshake::handshake-state-tls13-early-data-accepted hs-state)
+      (push (cl-ssl.handshake::encode-extension
+             cl-ssl.handshake::+ext-early-data+ #())
             ee-parts))
     ;; A client that offered ECH but was not decrypted gets the current
     ;; configurations so it can retry on a fresh connection.
@@ -2517,8 +2730,21 @@ that can simply keeps calling it."
         (:server-flight
          (setf (tls-server-progress-after-finished-hash progress)
                (tls13-send-server-flight stream hs-state ctx))
-         (setf (tls-server-progress-phase progress) :client-flight
+         (setf (tls-server-progress-phase progress)
+               (if (cl-ssl.handshake::handshake-state-tls13-early-data-accepted
+                    hs-state)
+                   :early-data
+                   :client-flight)
                (tls-server-progress-client-step progress) 0))
+        (:early-data
+         (let ((cl-ssl.record::*record-reader* (connection-record-reader ctx)))
+           (handler-case
+               (progn
+                 (tls13-read-client-early-data stream hs-state ctx)
+                 (setf (tls-server-progress-phase progress) :client-flight
+                       (tls-server-progress-client-step progress) 0))
+             (cl-ssl::tls-need-more-input () (return :starved))
+             (cl-ssl::tls-peer-closed () (return :peer-gone)))))
         (:client-flight
          (ecase (tls13-one-client-message (tls-server-progress-client-step progress)
                                           stream hs-state ctx)
@@ -2705,10 +2931,20 @@ a later ClientHello offering this ticket can resume the session."
                (cl-ssl.handshake::handshake-state-tls13-master-secret hs-state)
                (cl-ssl.handshake::handshake-state-tls13-th-after-server-fin hs-state)
                hash-type))
-         (psk (cl-ssl.crypto:tls13-resumption-psk rms nonce hash-type)))
+         (psk (cl-ssl.crypto:tls13-resumption-psk rms nonce hash-type))
+         (max-early-data (tls-context-max-early-data ctx))
+         (extensions
+           (when (and max-early-data (plusp max-early-data))
+             (cl-ssl.handshake::encode-extension
+              cl-ssl.handshake::+ext-early-data+
+              (vector (ldb (byte 8 24) max-early-data)
+                      (ldb (byte 8 16) max-early-data)
+                      (ldb (byte 8 8) max-early-data)
+                      (ldb (byte 8 0) max-early-data))))))
     (tls13-send-record
      (tls-context-stream ctx) hs-state cl-ssl.record::+content-handshake+
-     (cl-ssl.handshake::encode-new-session-ticket ticket lifetime age-add nonce)
+     (cl-ssl.handshake::encode-new-session-ticket
+      ticket lifetime age-add nonce extensions)
      :application)
     ;; Server-side session storage for later resumption
     (let ((cache (tls-context-session-cache ctx)))
@@ -2724,6 +2960,8 @@ a later ClientHello offering this ticket can resume the session."
                     ;; path checks it: a ticket with no stamp here is
                     ;; unexpirable, which is how replays lived forever.
                     :issue-time (get-universal-time)
+                    :max-early-data max-early-data
+                    :early-data-used nil
                     :cipher-suite
                     (cl-ssl.handshake::handshake-state-cipher-suite hs-state))))))
     ticket))
@@ -2754,6 +2992,7 @@ The same entry shape the server caches, so both sides read one record."
                     :nonce (getf nst :nonce)
                     :psk psk
                     :issue-time (get-universal-time)
+                    :max-early-data (getf nst :early-data-max)
                     :cipher-suite
                     (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))))))
 
@@ -2807,6 +3046,7 @@ Returns CTX. Signals an error if no valid such ticket is cached."
                 :ticket-hex ticket-hex
                 :age-add (getf entry :age-add)
                 :issue-time (getf entry :issue-time)
+                :max-early-data (getf entry :max-early-data)
                 :cipher-suite (getf entry :cipher-suite)))
     ctx))
 
@@ -2896,6 +3136,18 @@ ECH rejection, the server's retry configurations."
                 (first (getf exts :alpn)))
           (setf (tls-context-negotiated-alpn ctx)
                 (first (getf exts :alpn))))
+        (when (cl-ssl.handshake::handshake-state-tls13-early-data-offered
+               hs-state)
+          (if (getf exts :early-data)
+              (progn
+                (setf (cl-ssl.handshake::handshake-state-tls13-early-data-accepted
+                       hs-state)
+                      t
+                      (tls-context-early-data-status ctx) 2))
+              (setf (cl-ssl.handshake::handshake-state-tls13-early-data-accepted
+                     hs-state)
+                    nil
+                    (tls-context-early-data-status ctx) 1)))
         (tls13-note-ech-retry-configs hs-state ee-payload)))))
 
 (defun tls13-client-maybe-read-cert-request (stream hs-state)

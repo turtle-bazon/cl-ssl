@@ -191,6 +191,10 @@
            #:tls-ech-status
            #:tls-ech-retry-config
            #:tls-context-max-early-data
+           #:tls13-early-data-status
+           #:tls13-early-data-available-p
+           #:tls13-read-early-data
+           #:tls13-write-early-data
            #:tls-ech-rejected
            #:tls-ech-rejected-public-name
            #:tls-ech-rejected-retry-configs))

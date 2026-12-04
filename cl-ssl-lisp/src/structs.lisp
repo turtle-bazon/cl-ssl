@@ -60,6 +60,9 @@
   ech-status        ; OpenSSL-style ECH status for the last handshake
   ech-retry-config-list ; raw ECHConfigList bytes from a rejecting server
   max-early-data    ; TLS 1.3 0-RTT limit in bytes; NIL/0 disables
+  early-data        ; client: bytes queued for 0-RTT before the handshake
+  early-data-status ; OpenSSL-style SSL_EARLY_DATA_* status
+  early-data-received ; server: 0-RTT chunks read from the peer
   session-cache     ; session cache for resumption
   (session-cache-lock (bordeaux-threads:make-lock "session-cache"))
   ;; When true, a session ticket may be resumed only once: the server burns the
