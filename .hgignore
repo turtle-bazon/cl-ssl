@@ -1,0 +1,10 @@
+syntax: glob
+*.fasl
+*.so
+*.dx64fsl
+*.lx64fsl
+_build/**
+*.orig
+*.swp
+*~
+system-index.txt

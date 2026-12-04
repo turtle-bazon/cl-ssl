@@ -1,9 +1,9 @@
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (when (find-package "CL-SSL") (pushnew :cl-ssl *features*)))
-;;; Enable ironclad's SBCL x86-64 assembly (AES-NI / PCLMULQDQ) when
-;;; ironclad gets (re)compiled after this file is read. Safe on every CPU:
-;;; ironclad checks hardware support at runtime and falls back to portable
-;;; code. If ironclad was already compiled without the feature, wipe its
+;;; Enable ironclad-unsafe's SBCL x86-64 assembly (AES-NI / PCLMULQDQ) when
+;;; it gets (re)compiled after this file is read. Safe on every CPU:
+;;; ironclad-unsafe checks hardware support at runtime and falls back to
+;;; portable code. If it was already compiled without the feature, wipe its
 ;;; fasl cache once to pick this up.
 
 

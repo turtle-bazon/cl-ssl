@@ -1,0 +1,99 @@
+# cl-ssl
+
+Common Lisp TLS 1.0–1.3, with two interchangeable backends and one unified
+dispatcher.
+
+This repository is the standalone home of the TLS stack. System names and
+package names are stable, so consumers can depend on it directly.
+
+## Layout
+
+| Directory | Systems | What it is |
+|---|---|---|
+| `cl-ssl` | `cl-ssl`, `cl-ssl-tests` | Unified dispatcher; selects one backend at compile time |
+| `cl-ssl-conditions` | `cl-ssl-conditions` | Shared TLS error conditions, loaded before either backend |
+| `cl-ssl-lisp` | `cl-ssl-lisp-core`, `cl-ssl-lisp`, `cl-ssl-lisp-tests` | Pure Common Lisp TLS, crypto, X.509 and record layer |
+| `cl-ssl-ffi` | `cl-ssl-ffi`, `cl-ssl-ffi/test` | CFFI bindings to libssl/libcrypto |
+
+Dependency shape:
+
+```text
+cl-ssl-conditions
+   ├── cl-ssl-lisp-core ── cl-ssl-lisp
+   └── cl-ssl-ffi
+cl-ssl (dispatcher) → conditions + lisp-core + cl-cht
+                       + cl-ssl-lisp or cl-ssl-ffi
+```
+
+## Backend selection
+
+The backend is a **compile-time** choice:
+
+```common-lisp
+;; Default: pure Common Lisp
+(ql:quickload "cl-ssl")          ; *ssl-backend* = :lisp
+
+;; OpenSSL
+(pushnew :ssl-backend-ffi *features*)
+(ql:quickload "cl-ssl")          ; *ssl-backend* = :ffi
+```
+
+The selected backend must be fixed before the first load. A FASL set compiled
+for one backend is not interchangeable with the other, so keep separate ASDF
+output caches when switching (the `Makefile` below does this).
+
+The pure-Lisp backend needs no C library. The FFI backend loads `libssl` and
+`libcrypto` at runtime; OpenSSL 3.x is what this tree is tested against.
+
+## Quick start
+
+```common-lisp
+;; Client
+(defparameter *ctx* (cl-ssl:make-tls-context))
+(setf (cl-ssl:tls-context-hostname *ctx*) "example.com")
+(cl-ssl:tls-handshake *ctx* stream :client)
+(cl-ssl:tls-send-application-data *ctx* octets)
+(let ((reply (cl-ssl:tls-receive-application-data *ctx*)))
+  ...)
+(cl-ssl:tls-close *ctx*)
+
+;; Server
+(defparameter *sctx*
+  (cl-ssl:make-tls-context :certificate "cert.pem"
+                           :private-key "key.pem"))
+(cl-ssl:tls-handshake *sctx* client-stream :server)
+```
+
+See `cl-ssl/README.md` for the unified API and backend notes, and
+`cl-ssl-lisp/README.md` for the pure-Lisp feature set.
+
+## Tests
+
+The suites are offline; they use in-memory stream pairs and need no ports.
+
+```sh
+make test              # pure-Lisp, FFI, and dispatcher smoke tests
+make test-lisp         # cl-ssl-lisp-tests
+make test-ffi          # cl-ssl-ffi/test
+make test-dispatcher   # one image per backend
+```
+
+Each target uses its own FASL cache under `_build/fasl`; `make clean` removes
+the whole build directory.
+
+The `cl-ssl-tests` cross-backend suite is currently not part of `make test`.
+Its `with-ssl-backend` loop runs both keyword values inside one image, but the
+dispatcher fixes the implementation at load time. Treat it as a per-backend
+suite until it is rewritten; do not count it as two-backend coverage.
+
+## Dependencies
+
+- `ironclad-unsafe` systems for the cryptographic primitives
+- `flexi-streams`, `bordeaux-threads`, `cl-base64`, `trivial-gray-streams`
+- `cffi` for the OpenSSL backend
+- `cl-cht` for the dispatcher and OpenSSL backend caches
+- `fiveam` for the tests
+
+## License
+
+GPL-3.0-or-later. See `LICENSE`.

@@ -5,12 +5,12 @@
 ;;;
 ;;; This file documents the unified API that both backends must implement.
 ;;; It also defines the feature-conditional *SSL-BACKEND* variable and the
-;;; WITH-SSL-BACKEND macro mirroring cl-pnet's WITH-BACKEND.
+;;; WITH-SSL-BACKEND macro for selecting a backend at runtime.
 ;;;
 ;;; Backend selection:
 ;;;   (pushnew :ssl-backend-ffi *features*)  ; before (ql:quickload "cl-ssl")
 ;;;   -> uses cl-ssl-ffi (OpenSSL)
-;;;   default (no feature) -> uses cl-ssl-lisp (pure CL, ironclad)
+;;;   default (no feature) -> uses cl-ssl-lisp (pure CL, ironclad-unsafe)
 ;;;
 ;;; Unified API surface:
 ;;;
@@ -38,7 +38,7 @@
 ;;;
 ;;;  Handshake / record layer:
 ;;;    (tls-handshake ctx stream &optional (role :server)) -> ctx or error
-;;;      stream is a binary Gray stream (e.g., cl-pnet:fd-stream or in-memory
+;;;      stream is a binary Gray stream (e.g., a socket-backed stream or an in-memory
 ;;;      duplex). role is :client or :server.
 ;;;    (tls-close ctx) -> nil
 ;;;    (tls-get-alpn ctx) -> string or nil

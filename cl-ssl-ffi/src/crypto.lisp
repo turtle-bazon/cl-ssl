@@ -3,7 +3,7 @@
 ;;;; When :ssl-backend-ffi is selected, QUIC packet crypto (AES-128-GCM)
 ;;;; should use OpenSSL's EVP instead of the pure-Lisp path in
 ;;;; cl-ssl-lisp.  This file overrides cl-ssl.crypto:aes-128-gcm-* when
-;;;; loaded, so cl-pnet-quic (which calls cl-ssl.crypto directly) gets the fast
+;;;; loaded, so a QUIC stack that calls cl-ssl.crypto directly gets the fast
 ;;;; path automatically.
 
 (in-package #:cl-ssl-ffi)

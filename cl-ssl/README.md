@@ -1,6 +1,6 @@
 # cl-ssl -- Unified TLS dispatcher
 
-Selects `cl-ssl-lisp` (pure CL, ironclad) or `cl-ssl-ffi` (OpenSSL) at **compile time** via feature `:ssl-backend-ffi`, mirroring `cl-pnet`'s `pnet-backend-libuv` selection.
+Selects `cl-ssl-lisp` (pure CL, ironclad-unsafe) or `cl-ssl-ffi` (OpenSSL) at **compile time** via feature `:ssl-backend-ffi`.
 
 ```
 ;; default: pure CL
@@ -38,11 +38,13 @@ Low-level packages remain accessible:
 
 Existing code using `cl-ssl-lisp` directly should change its ASDF dependency from `cl-ssl-lisp` to `cl-ssl`. Internal slot access via `cl-ssl::tls-context-*` should be migrated to the exported accessors (`cl-ssl:tls-context-*`).
 
-`pesekey` now depends on `cl-ssl` instead of `cl-ssl-lisp`; at build time the desired backend is chosen via the feature.
+This repository is the standalone home of the stack. `cl-ssl` is consumed as
+an ordinary ASDF dependency; at build time the desired backend is chosen via
+the feature.
 
 ## Backend notes
 
-* **:lisp** (default): `cl-ssl:tls-context` is the `cl-ssl-lisp` defstruct; handshake operates over any Gray stream (including `cl-pnet:fd-stream` and in-memory duplex streams used in tests).
+* **:lisp** (default): `cl-ssl:tls-context` is the `cl-ssl-lisp` defstruct; handshake operates over any Gray stream, including in-memory duplex streams used in tests.
 * **:ffi**: `cl-ssl:tls-context` is a new defstruct holding a `cl-ssl-ffi:ssl-context`/`ssl-connection`; handshake uses `SSL_set_fd` for `fd-stream` or a custom BIO (`lisp-bio-read`/`lisp-bio-write`) for generic Gray streams. ALPN, SNI, and cipher-suite selection are forwarded to OpenSSL.
 
 ## TODO (API unification)
@@ -53,4 +55,4 @@ Existing code using `cl-ssl-lisp` directly should change its ASDF dependency fro
 * [done] Complete `tls-stream` Gray methods for the FFI backend (currently minimal).
 * [done] X.509 certificate creation (finding 2): RSA, ECDSA (P-256/P-384/P-521), Ed25519 self-signed cert generator implemented.
 * [done] Signing asymmetry (finding 3): Ed25519 OID + verify added; ECDSA sign available (secp256r1/384/521).
-* [done] Add `cl-ssl/tests` cross-backend suite: context creation, TLS 1.2/1.3 handshake + data exchange, hostname verification, and version negotiation helpers run under both backends via `with-ssl-backend`.
+* [open] `cl-ssl/tests` has context, TLS 1.2/1.3 handshake, hostname-verification and version-negotiation cases, but its `with-ssl-backend` loop does not switch implementations: the backend is fixed at load time. Split it into one image per backend before counting it as cross-backend coverage.

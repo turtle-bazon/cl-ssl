@@ -67,7 +67,7 @@ This is the whole integration: the read callback calls it, then runs the
 handshake, which consumes what it can and signals when it wants more."
   (let ((stream-buffer (tls-buffered-stream-buffer stream))
         (position (tls-buffered-stream-position stream))
-        ;; Copy: the caller (cl-pnet) reuses its read buffer across reads,
+        ;; Copy: the caller reuses its read buffer across reads,
         ;; so retaining DATA directly would let the next read overwrite bytes
         ;; the handshake has not consumed yet.
         (bytes (copy-seq (tls-octets data))))

@@ -1,6 +1,7 @@
-# cl-ssl
+# cl-ssl-lisp
 
-A pure Common Lisp TLS 1.0–1.3 implementation over binary streams.
+The pure Common Lisp backend of the `cl-ssl` dispatcher: TLS 1.0–1.3 over
+binary streams, with no FFI or external TLS library.
 
 ## Features
 
@@ -18,15 +19,16 @@ A pure Common Lisp TLS 1.0–1.3 implementation over binary streams.
 
 ## Dependencies
 
-- [ironclad](https://github.com/sharplispers/ironclad)
+- `ironclad-unsafe` systems for the cryptographic primitives
 - [flexi-streams](https://github.com/edicl/flexi-streams)
 - [bordeaux-threads](https://github.com/sionescu/bordeaux-threads)
 - [cl-base64](https://github.com/gwkkwg/cl-base64)
+- [trivial-gray-streams](https://github.com/trivial-gray-streams/trivial-gray-streams)
 
 ## Quick start
 
 ```common-lisp
-(asdf:load-system :cl-ssl)
+(asdf:load-system :cl-ssl-lisp)
 
 ;; --- Client ---
 (defparameter *ctx* (cl-ssl:make-tls-context))
@@ -87,14 +89,14 @@ See `src/packages.lisp` for the complete exported symbol list.
 
 ## Testing
 
-The test suite runs entirely in-process using paired in-memory streams:
+The test suite runs entirely in-process using paired in-memory streams. From
+the repository root:
 
 ```bash
-sbcl --noinform --non-interactive \
-  --eval '(require :asdf)' \
-  --eval '(push #p"cl-ssl/" asdf:*central-registry*)' \
-  --eval '(asdf:test-system :cl-ssl)'
+make test-lisp
 ```
+
+Equivalently, load `cl-ssl-lisp-tests` and call `cl-ssl-lisp-tests::run-tests`.
 
 Interop against real OpenSSL has been verified for both client and server
 roles across all supported versions.

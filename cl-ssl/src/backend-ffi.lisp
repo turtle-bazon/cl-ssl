@@ -221,7 +221,7 @@ are paths, so a concurrent table covers the sharing without a global lock.")
     (setf (tls-context-private-key ctx) path)
     (when (tls-context-ffi-ctx ctx)
       (cl-ssl-ffi:context-set-private-key-file (tls-context-ffi-ctx ctx) path))
-    ;; Populate the parsed key plist used by cl-pnet-quic's RSA-PSS / TLS 1.3
+    ;; Populate the parsed key plist used by QUIC RSA-PSS / TLS 1.3
     ;; certificate-verify helpers, mirroring the pure-CL backend.
     (ignore-errors
       (let* ((pkg (find-package :cl-ssl.x509))
@@ -528,7 +528,7 @@ it reports for the handshake state."
 ;;; OpenSSL incremental backend
 ;;;
 ;;; The lisp backend has a buffered TLS stream and a stepped handshake, and
-;;; cl-pnet-tls is built on that API. The FFI backend is not behind here:
+;;; Stream-oriented TLS consumers build on that API. The FFI backend is not behind here:
 ;;; the same stepped shape is what OpenSSL wants from a nonblocking loop.
 ;;; ---------------------------------------------------------------------------
 

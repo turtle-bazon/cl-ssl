@@ -1,0 +1,60 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # Cold-compiling the TLS tree needs more than the test image does.
+      SBCL_DYNAMIC_SPACE: 4096
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Roswell and SBCL
+        env:
+          LISP: sbcl-bin
+        run: |
+          curl -L https://raw.githubusercontent.com/roswell/roswell/master/scripts/install-for-ci.sh | sh -x
+          echo "$HOME/.roswell/bin" >> "$GITHUB_PATH"
+
+      - name: Install Quicklisp
+        run: |
+          curl -fsSL https://beta.quicklisp.org/quicklisp.lisp -o /tmp/quicklisp.lisp
+          ros run sbcl -- --non-interactive --load /tmp/quicklisp.lisp \
+            --eval '(quicklisp-quickstart:install)'
+
+      # cl-cht and ironclad-unsafe are supplied by a Quicklisp dist. Set the
+      # QL_DIST_URL repository variable to its subscription URL; the URL is
+      # intentionally not hard-coded here.
+      - name: Install dependency dist
+        if: ${{ vars.QL_DIST_URL != '' }}
+        env:
+          QL_DIST_URL: ${{ vars.QL_DIST_URL }}
+        run: |
+          ros run sbcl -- --non-interactive --load "$HOME/quicklisp/setup.lisp" \
+            --eval "(ql-dist:install-dist \"$QL_DIST_URL\" :prompt nil)"
+
+      - name: Check dependency configuration
+        if: ${{ vars.QL_DIST_URL == '' }}
+        run: echo "::warning::QL_DIST_URL is not set; the runner must already provide cl-cht and ironclad-unsafe."
+
+      - name: Pure-Lisp tests
+        run: make test-lisp LISP='ros run sbcl --'
+
+      - name: FFI tests
+        run: make test-ffi LISP='ros run sbcl --'
+
+      - name: Dispatcher tests
+        run: make test-dispatcher LISP='ros run sbcl --'

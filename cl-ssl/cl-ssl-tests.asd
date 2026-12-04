@@ -1,7 +1,7 @@
 (defsystem "cl-ssl-tests"
   :description "Tests for cl-ssl"
   :version "0.0.1.0"
-  :author "pesekey"
+  :author "cl-ssl contributors"
   :license "GPL-3.0-or-later"
   :depends-on ("cl-ssl" "fiveam")
   :serial t
