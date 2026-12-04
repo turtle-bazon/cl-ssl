@@ -95,9 +95,14 @@ DNS HTTPS record. The library never performs DNS itself:
 
 The outer hello carries the configuration's `public_name`; the inner hello
 carries the real SNI and is HPKE-encrypted. `cl-ssl.ech:parse-ech-config-list`
-is available if you want to inspect the configuration first. A rejected ECH
-signals `cl-ssl:tls-ech-rejected`; retry with a fresh configuration rather
-than treating the outer connection as authenticated for the origin.
+is available if you want to inspect the configuration first.
+
+A rejected ECH completes the outer handshake, authenticates the certificate
+against `public_name`, sends `ech_required`, and signals
+`cl-ssl:tls-ech-rejected`. Read `tls-ech-rejected-retry-configs` for the
+server's parsed retry configs, or retry with `:ech-enabled nil` when there are
+none. A rejection carried by a `HelloRetryRequest` is reported immediately
+and does not collect retry configs.
 
 ## API overview
 

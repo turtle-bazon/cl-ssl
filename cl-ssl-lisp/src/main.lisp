@@ -1,6 +1,8 @@
 (in-package #:cl-ssl)
 
 (defconstant +tls-max-record-size+ 16384)
+;; RFC 9849 Section 11.2.
+(defconstant +alert-ech-required+ 121)
 
 (defun tls-handshake (ctx stream &optional (role :server))
   "Perform TLS handshake. Returns context on success, signals error on failure."
@@ -767,6 +769,44 @@ MODIFIED-PAYLOAD.  RAW-PAYLOAD is what is currently at the end."
         (:sha256 (cl-ssl.crypto:sha256 transcript))
         (:sha384 (cl-ssl.crypto:sha384 transcript))))))
 
+(defun tls-client-ech-switch-to-outer (hs-state payload ctx)
+  "Continue an ECH-rejected handshake with ClientHelloOuter.
+RFC 9849 Section 6.1.6 makes the client authenticate the public name before
+it may trust retry configurations.  The outer hello is already on the state;
+replace the inner hello at the front of the transcript with it.  The final
+transcript is recomputed when TLS 1.3 keys are derived, so the selected hash
+is known by then."
+  (declare (ignore payload))
+  (let ((inner (cl-ssl.handshake::handshake-state-ech-inner-message hs-state))
+        (outer (cl-ssl.handshake::handshake-state-ech-outer-message hs-state))
+        (messages (cl-ssl.handshake::handshake-state-handshake-messages
+                   hs-state)))
+    (unless (and inner outer)
+      (error "ECH: rejected without a saved ClientHelloOuter"))
+    (unless (and (>= (length messages) (length inner))
+                 (equalp (subseq messages 0 (length inner)) inner))
+      (error "ECH: transcript does not start with ClientHelloInner"))
+    (let* ((tail (subseq messages (length inner)))
+           (rebuilt (make-array (+ (length outer) (length tail))
+                                :element-type '(unsigned-byte 8)
+                                :adjustable t
+                                :fill-pointer (length outer))))
+      (replace rebuilt outer)
+      (loop for octet across tail
+            do (vector-push-extend octet rebuilt))
+      (setf (cl-ssl.handshake::handshake-state-handshake-messages hs-state)
+            rebuilt
+            ;; The outer hello has its own random; TLS 1.2 key derivation
+            ;; reads it directly, and TLS 1.3 reads it through the transcript.
+            (cl-ssl.handshake::handshake-state-client-random hs-state)
+            (subseq outer 6 38)
+            (cl-ssl.handshake::handshake-state-hostname hs-state)
+            (cl-ssl.handshake::handshake-state-ech-public-name hs-state)
+            (cl-ssl.handshake::handshake-state-ech-rejected-p hs-state) t
+            (cl-ssl.handshake::handshake-state-ech-accepted hs-state) nil
+            (tls-context-ech-accepted ctx) nil)
+      t)))
+
 (defun tls-client-check-ech-server-hello (hs-state payload sh-data ctx)
   "Check RFC 9849 Section 7.2 acceptance for a final ServerHello."
   (when (and (cl-ssl.handshake::handshake-state-ech-config hs-state)
@@ -789,10 +829,15 @@ MODIFIED-PAYLOAD.  RAW-PAYLOAD is what is currently at the end."
               (setf (cl-ssl.handshake::handshake-state-ech-accepted hs-state) t
                     (tls-context-ech-accepted ctx) t)
               t)
-            (error 'tls-ech-rejected
-                   :public-name
-                   (cl-ssl.handshake::handshake-state-ech-public-name
-                    hs-state)))))))
+            (if (cl-ssl.handshake::handshake-state-ech-accepted hs-state)
+                ;; The HRR already confirmed acceptance; a final ServerHello
+                ;; that does not confirm it is a protocol violation, not a
+                ;; reason to fall back to ClientHelloOuter.
+                (error "ECH: ServerHello did not confirm the accepted HRR")
+                ;; Rejection is not an error yet: authenticate the public
+                ;; name first, then report the retry configurations.  The
+                ;; condition is signalled once the handshake has completed.
+                (tls-client-ech-switch-to-outer hs-state payload ctx)))))))
 
 (defun tls-client-check-ech-hrr (hs-state payload sh-data ctx)
   "Check RFC 9849 Section 7.2.1 acceptance for a HelloRetryRequest."
@@ -929,8 +974,11 @@ safer than advertising a real identity in the clear."
         (cl-ssl.handshake::handshake-state-ech-hpke-context hs-state) nil
         (cl-ssl.handshake::handshake-state-ech-enc hs-state) nil
         (cl-ssl.handshake::handshake-state-ech-inner-message hs-state) nil
+        (cl-ssl.handshake::handshake-state-ech-outer-message hs-state) nil
         (cl-ssl.handshake::handshake-state-ech-inner-random hs-state) nil
         (cl-ssl.handshake::handshake-state-ech-offered-p hs-state) nil
+        (cl-ssl.handshake::handshake-state-ech-rejected-p hs-state) nil
+        (cl-ssl.handshake::handshake-state-ech-retry-configs hs-state) nil
         (cl-ssl.handshake::handshake-state-ech-accepted hs-state) nil
         (cl-ssl.handshake::handshake-state-ech-public-name hs-state) nil)
   (when (and (tls-context-ech-enabled ctx)
@@ -1168,6 +1216,29 @@ time, after our own Finished had already moved the transcript."
           (tls-context-read-state ctx) :tls13)
     :done))
 
+(defun tls-client-usable-ech-retry-configs (hs-state)
+  "The retry configurations this client can actually use, or NIL."
+  (let ((configs
+          (cl-ssl.handshake::handshake-state-ech-retry-configs hs-state)))
+    (when configs
+      (multiple-value-bind (config suite)
+          (cl-ssl.ech:select-ech-config configs)
+        (declare (ignore suite))
+        (when config configs)))))
+
+(defun tls-client-finish-ech (ctx hs-state)
+  "Report a rejected ECH offer after the public name is authenticated.
+The connection must not be used for application data; the condition carries
+the server's retry configurations when it supplied usable ones.  RFC 9849
+asks the client to send the ech_required alert before it gives up."
+  (when (cl-ssl.handshake::handshake-state-ech-rejected-p hs-state)
+    (ignore-errors (%tls-send-alert ctx 2 +alert-ech-required+))
+    (error 'tls-ech-rejected
+           :public-name
+           (cl-ssl.handshake::handshake-state-ech-public-name hs-state)
+           :retry-configs
+           (tls-client-usable-ech-retry-configs hs-state))))
+
 (defun %client-step-tls13 (phase ctx stream)
   "The TLS 1.3 client messages, in the order RFC 8446 has them.
 
@@ -1204,7 +1275,8 @@ transcript twice."
        (tls13-client-verify-server-finished stream hs-state)
        :tls13-client-finished)
       (:tls13-client-finished
-       (%client-tls13-finish ctx stream hs-state))
+       (prog1 (%client-tls13-finish ctx stream hs-state)
+         (tls-client-finish-ech ctx hs-state)))
       (t (error "Unknown TLS 1.3 client phase ~S" phase)))))
 
 (defun %client-tls12-secret (ctx stream hs-state)
@@ -1276,8 +1348,9 @@ the Finished after it needs, and on an event loop those are two turns apart."
        ;; pre-application keys - quietly, and as garbage.
        :tls12-server-finished)
       (:tls12-server-finished
-       (read-server-changespec-and-finished
-        stream hs-state ctx (tls-client-progress-master-secret progress))
+       (prog1 (read-server-changespec-and-finished
+               stream hs-state ctx (tls-client-progress-master-secret progress))
+         (tls-client-finish-ech ctx hs-state))
        :done)
       (t (error "Unknown TLS 1.2 client phase ~S" phase)))))
 
@@ -2533,8 +2606,47 @@ selected. Fails if the server picked a group we offered no share for."
                (tls13-group-keyword selected)))))
 )
 
+(defun tls13-find-extension-value (payload type)
+  "The value of extension TYPE in an EncryptedExtensions body, or NIL."
+  (when (>= (length payload) 2)
+    (let* ((end (min (+ 2 (cl-ssl.handshake::%be16 payload 0))
+                     (length payload)))
+           (pos 2))
+      (loop while (< pos end)
+            do (when (> (+ pos 4) end)
+                 (return nil))
+               (let ((ext-type (cl-ssl.handshake::%be16 payload pos))
+                     (len (cl-ssl.handshake::%be16 payload (+ pos 2))))
+                 (when (= ext-type type)
+                   (return-from tls13-find-extension-value
+                     (subseq payload (+ pos 4)
+                             (min (+ pos 4 len) end))))
+                 (incf pos (+ 4 len))))
+      nil)))
+
+(defun tls13-note-ech-retry-configs (hs-state ee-payload)
+  "Record retry configurations from an EncryptedExtensions body, or reject
+an ECH extension the server was not allowed to send."
+  (let ((ech-data (tls13-find-extension-value
+                   ee-payload
+                   cl-ssl.handshake::+ext-encrypted-client-hello+)))
+    (cond
+      ((and ech-data
+            (cl-ssl.handshake::handshake-state-ech-rejected-p hs-state))
+       ;; Parse now, but do not act on these until the certificate has
+       ;; authenticated the public name.  The completion step puts them on
+       ;; TLS-ECH-REJECTED.
+       (setf (cl-ssl.handshake::handshake-state-ech-retry-configs hs-state)
+             (cl-ssl.ech:parse-ech-config-list ech-data)))
+      ((and ech-data
+            (cl-ssl.handshake::handshake-state-ech-offered-p hs-state))
+       ;; RFC 9849 Section 5: retry_configs is valid only when the server
+       ;; used ClientHelloOuter.
+       (error "ECH: retry_configs in an accepted handshake")))))
+
 (defun tls13-client-read-encrypted-extensions (stream hs-state ctx)
-  "EncryptedExtensions, which may carry the ALPN selection."
+  "EncryptedExtensions, which may carry the ALPN selection and, after an
+ECH rejection, the server's retry configurations."
   (let ((ee-payload (tls13-recv-handshake-message stream hs-state
                                                   cl-ssl.handshake::+handshake-encrypted-extensions+)))
     ;; EE body: extensions_length(2) + extension TLVs; parse-tls13-extensions
@@ -2545,8 +2657,8 @@ selected. Fails if the server picked a group we offered no share for."
           (setf (cl-ssl.handshake::handshake-state-negotiated-alpn hs-state)
                 (first (getf exts :alpn)))
           (setf (tls-context-negotiated-alpn ctx)
-                (first (getf exts :alpn)))))))
-)
+                (first (getf exts :alpn))))
+        (tls13-note-ech-retry-configs hs-state ee-payload)))))
 
 (defun tls13-client-maybe-read-cert-request (stream hs-state)
   "Read an optional CertificateRequest. It arrives right after
@@ -2969,13 +3081,13 @@ read keys yet (pre-keys passthrough, with the outer type)."
               (values (cl-ssl.record::tls-record-payload record)
                       (cl-ssl.record::tls-record-content-type record)))))))
 
-(defun tls-close (ctx)
-  "Close TLS connection by sending close_notify alert."
+(defun %tls-send-alert (ctx level description)
+  "Send one alert at LEVEL (1 warning, 2 fatal) with DESCRIPTION."
   (let* ((hs-state (tls-context-handshake-state ctx))
          (version (if hs-state
                       (cl-ssl.handshake::handshake-state-version hs-state)
                       #x0303))
-         (alert (vector #x01 #x00)))  ; warning + close_notify
+         (alert (vector level description)))
     (cond
       ;; TLS 1.3: alert must be encrypted with application traffic keys
       ((and hs-state (= version #x0304)
@@ -2994,11 +3106,15 @@ read keys yet (pre-keys passthrough, with the outer type)."
              (send-record (tls-context-stream ctx) encrypted
                           :content-type cl-ssl.record::+content-application-data+
                           :version #x0303)))))
-      ;; Plaintext close for pre-TLS 1.3 or unencrypted state
+      ;; Plaintext alert for pre-TLS 1.3 or unencrypted state
       (t
        (send-record (tls-context-stream ctx) alert
                     :content-type cl-ssl.record::+content-alert+
                     :version version)))))
+
+(defun tls-close (ctx)
+  "Close TLS connection by sending close_notify alert."
+  (%tls-send-alert ctx 1 0))
 
 (defun tls-get-alpn (ctx)
   "Get negotiated ALPN protocol."

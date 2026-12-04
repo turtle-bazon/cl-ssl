@@ -14,7 +14,7 @@
                              (:file "record-test")
                              (:file "handshake-test")
                              (:file "tls13-test")
-                             (:file "ech-test")
                              (:file "e2e-test")
+                             (:file "ech-test")
                              (:file "version-test")
                              (:file "run-tests")))))

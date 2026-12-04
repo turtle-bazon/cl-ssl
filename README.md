@@ -90,11 +90,19 @@ The padding follows RFC 9849 Section 6.1.3, and acceptance is checked against
 `ServerHello.random` or the `HelloRetryRequest` confirmation extension. The
 transcript uses the inner hello, and a retry after HRR reuses the HPKE context.
 
-If the server rejects ECH, the handshake signals `tls-ech-rejected` rather
-than silently falling back to the outer hello. ECH configurations are
-caller-supplied, so a stale configuration can be replaced by fetching a fresh
-HTTPS record and retrying. The OpenSSL FFI backend accepts the same
-`:ech-configs` keyword for API parity but does not implement ECH.
+If the server rejects ECH, the client does not silently accept the outer
+hello. It completes the outer handshake, authenticates the certificate
+against the configuration's `public_name`, sends the `ech_required` alert and
+signals `tls-ech-rejected`. When the server supplied retry configurations in
+`EncryptedExtensions`, the condition's `retry-configs` slot carries them as
+parsed configs; serialize them with `cl-ssl.ech:serialize-ech-config-list`
+for the next connection. With no usable retry config, retry with
+`:ech-enabled nil`. A rejection delivered in a `HelloRetryRequest` is
+reported immediately and does not harvest retry configs.
+
+ECH configurations are caller-supplied, so a stale configuration can also be
+replaced by fetching a fresh HTTPS record. The OpenSSL FFI backend accepts the
+same `:ech-configs` keyword for API parity but does not implement ECH.
 
 Interop was verified against `crypto.cloudflare.com`: TLS 1.3 completed with
 peer verification and the server accepted ECH.

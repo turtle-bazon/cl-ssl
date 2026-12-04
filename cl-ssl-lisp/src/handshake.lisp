@@ -154,8 +154,11 @@
   ech-hpke-context              ; HPKE context reused across a retry
   ech-enc                       ; encapsulated key sent in CH1
   ech-inner-message             ; serialized ClientHelloInner as a handshake message
+  ech-outer-message             ; serialized ClientHelloOuter as a handshake message
   ech-inner-random              ; inner ClientHello random
   ech-offered-p                 ; T once an outer ECH extension has been sent
+  ech-rejected-p                ; T when the server rejected ECH
+  ech-retry-configs             ; retry ECHConfigs from EncryptedExtensions
   ech-accepted                  ; T when the server confirmed ECH acceptance
   ech-public-name)              ; public_name from the selected config
 
@@ -677,17 +680,18 @@ Returns (VALUES OUTER-MESSAGE INNER-MESSAGE T)."
             (error "ECH: HPKE produced ~D bytes, expected ~D"
                    (length ciphertext) payload-length))
           (replace outer-body ciphertext :start1 payload-start)
-          ;; State the confirmation step and tests need.
-          (setf (handshake-state-ech-hpke-context state) context
-                (handshake-state-ech-enc state) enc
-                (handshake-state-ech-inner-message state) inner-message
-                (handshake-state-ech-inner-random state)
-                (subseq inner-message 6 38)
-                (handshake-state-ech-public-name state) public-name
-                (handshake-state-ech-offered-p state) t)
-          (values (encode-handshake +handshake-client-hello+ outer-body)
-                  inner-message
-                  t))))))
+          (let ((outer-message
+                  (encode-handshake +handshake-client-hello+ outer-body)))
+            ;; State the confirmation step and a retry need.
+            (setf (handshake-state-ech-hpke-context state) context
+                  (handshake-state-ech-enc state) enc
+                  (handshake-state-ech-inner-message state) inner-message
+                  (handshake-state-ech-outer-message state) outer-message
+                  (handshake-state-ech-inner-random state)
+                  (subseq inner-message 6 38)
+                  (handshake-state-ech-public-name state) public-name
+                  (handshake-state-ech-offered-p state) t)
+            (values outer-message inner-message t)))))))
 
 (defun encode-client-hello (state)
   "Encode ClientHello message. Includes SNI if hostname is set.
