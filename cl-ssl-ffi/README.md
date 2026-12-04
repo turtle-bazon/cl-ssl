@@ -33,6 +33,14 @@ the unified `CL-SSL` API:
 
 The native `CL-SSL-FFI` package remains available for lower-level work.
 
+## Early data
+
+`make-tls-context :max-early-data N` calls `SSL_CTX_set_max_early_data` for
+that context; the old `cl-ssl:*max-early-data*` remains as a default when the
+keyword is absent. The unified `tls13-write-early-data`,
+`tls13-read-early-data`, `tls13-early-data-status` and
+`tls13-early-data-available-p` map directly to the OpenSSL calls.
+
 ## Groups and signature algorithms
 
 `make-ssl-context` and the unified `cl-ssl:make-tls-context` accept `:groups`

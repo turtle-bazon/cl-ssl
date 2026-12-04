@@ -133,6 +133,24 @@ OpenSSL build without the ECH API, asking for ECH is a hard error.
 Interop was verified against `crypto.cloudflare.com`: TLS 1.3 completed with
 peer verification and the server accepted ECH.
 
+## Early data
+
+TLS 1.3 0-RTT is implemented in both backends. Enable it per context and
+queue data before the handshake:
+
+```common-lisp
+(setf (cl-ssl:tls-context-max-early-data ctx) 16384)
+(cl-ssl:tls13-write-early-data ctx payload)
+;; resume with a ticket that advertised max_early_data
+(cl-ssl:tls-handshake ctx stream :client)
+(cl-ssl:tls13-early-data-status ctx)   ; 2 accepted, 1 rejected, 0 not sent
+```
+
+A server reads accepted data with `tls13-read-early-data`. The ticket's own
+limit and a per-ticket replay flag decide acceptance, and a rejected offer
+still completes the full handshake; the application must resend its payload
+as 1-RTT data when the status is `1`.
+
 ## Revocation
 
 The pure-Lisp backend supports OCSP stapling and CRL checking. Parse one or

@@ -24,6 +24,8 @@ binary streams, with no FFI or external TLS library.
 - **CRL checking**: parse and verify CRLs during chain validation, including
   distribution-point fetching through a caller-installed fetcher
 - **Session resumption** for both TLS 1.2 (session ID) and TLS 1.3 (tickets)
+- **TLS 1.3 0-RTT**: early-data keys, `EndOfEarlyData`, ticket limits and
+  per-ticket replay rejection
 - Pure Common Lisp — no FFI or external TLS library required
 - Operates over any binary input/output stream pair
 
@@ -132,6 +134,23 @@ against `public_name`, sends `ech_required`, and signals
 server's parsed retry configs, or retry with `:ech-enabled nil` when there are
 none. A `HelloRetryRequest` rejection is handled the same way: the client
 resends `ClientHelloOuter` and still collects retry configs.
+
+## Early data
+
+TLS 1.3 0-RTT is off until a context sets `:max-early-data` (or
+`tls-context-max-early-data`). A client queues bytes before the handshake:
+
+```common-lisp
+(setf (cl-ssl:tls-context-max-early-data ctx) 16384)
+(cl-ssl:tls13-write-early-data ctx payload)
+(cl-ssl:tls-handshake ctx stream :client)
+(cl-ssl:tls13-early-data-status ctx)   ; 2 accepted, 1 rejected
+```
+
+The server reads accepted data with `tls13-read-early-data` after its
+handshake. Acceptance is bounded by the ticket's `max_early_data` and a
+per-ticket replay flag; a rejected offer completes as a full handshake and
+the application resends the payload as 1-RTT data.
 
 ## API overview
 
