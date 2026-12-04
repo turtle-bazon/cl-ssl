@@ -15,6 +15,8 @@ binary streams, with no FFI or external TLS library.
 - **ALPN** protocol negotiation
 - **Post-quantum hybrid key exchange**: X25519MLKEM768 (RFC 10024) offered by
   default in TLS 1.3, with X25519/P-256/P-384 fallback
+- **Post-quantum authentication**: ML-DSA-65 certificates and
+  `CertificateVerify`, including PKCS#8 seed loading
 - **Session resumption** for both TLS 1.2 (session ID) and TLS 1.3 (tickets)
 - Pure Common Lisp — no FFI or external TLS library required
 - Operates over any binary input/output stream pair

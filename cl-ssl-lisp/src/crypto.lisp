@@ -1709,6 +1709,8 @@ tls13-derive-secret, which would hash it a second time."
 
 (defconstant +tls13-sig-algo-ecdsa-secp256r1-sha256+ #x0403)
 (defconstant +tls13-sig-algo-rsa-pss-rsae-sha256+    #x0804)
+;; RFC-ietf-tls-mldsa-06: ML-DSA-65 for TLS 1.3 CertificateVerify.
+(defconstant +tls13-sig-algo-ml-dsa-65+             #x0905)
 
 (defparameter +tls13-cert-verify-context-server+
   "TLS 1.3, server CertificateVerify")
@@ -1746,6 +1748,12 @@ Algorithm is ecdsa_secp256r1_sha256 (#x0403) or rsa_pss_rsae_sha256 (#x0804)."
            (sign-ecdsa (getf private-key-plist :private-key-x) content)
          (values +tls13-sig-algo-ecdsa-secp256r1-sha256+
                  (encode-ecdsa-signature r s))))
+      (:ml-dsa-65
+       ;; FIPS 204 with the empty context, as TLS requires.
+       (let ((key (getf private-key-plist :key)))
+         (values +tls13-sig-algo-ml-dsa-65+
+                 (coerce (ironclad-unsafe:sign-message key content)
+                         '(vector (unsigned-byte 8))))))
       (t (error "Unsupported key type for CertificateVerify: ~A" key-type)))))
 
 (defun rsa-pss-mgf1 (digest-name seed length)
@@ -1870,6 +1878,12 @@ Returns T if valid, NIL otherwise."
            (multiple-value-bind (r s)
                (decode-ecdsa-signature signature)
              (verify-ecdsa public-key content r s))
+         (error () nil)))
+      ((= algorithm +tls13-sig-algo-ml-dsa-65+)
+       (handler-case
+           (let ((pub (ironclad-unsafe:make-public-key :ml-dsa-65
+                                                       :bytes public-key)))
+             (ironclad-unsafe:verify-signature pub content signature))
          (error () nil)))
       (t nil))))
 

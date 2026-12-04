@@ -44,7 +44,7 @@ the feature.
 
 ## Backend notes
 
-* **:lisp** (default): `cl-ssl:tls-context` is the `cl-ssl-lisp` defstruct; handshake operates over any Gray stream, including in-memory duplex streams used in tests. TLS 1.3 offers the hybrid X25519MLKEM768 post-quantum group by default.
+* **:lisp** (default): `cl-ssl:tls-context` is the `cl-ssl-lisp` defstruct; handshake operates over any Gray stream, including in-memory duplex streams used in tests. TLS 1.3 offers the hybrid X25519MLKEM768 post-quantum group by default, and supports ML-DSA-65 certificates and CertificateVerify.
 * **:ffi**: `cl-ssl:tls-context` is a new defstruct holding a `cl-ssl-ffi:ssl-context`/`ssl-connection`; handshake uses `SSL_set_fd` for `fd-stream` or a custom BIO (`lisp-bio-read`/`lisp-bio-write`) for generic Gray streams. ALPN, SNI, and cipher-suite selection are forwarded to OpenSSL. Post-quantum groups depend on the loaded OpenSSL build and are not yet exposed as an explicit option.
 
 ## License

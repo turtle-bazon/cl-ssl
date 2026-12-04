@@ -85,6 +85,10 @@ after it."
 (defvar *ecdsa-with-sha256-oid* '(1 2 840 10045 4 3 2))
 (defvar *ecdsa-with-sha384-oid* '(1 2 840 10045 4 3 3))
 (defvar *ecdsa-with-sha512-oid* '(1 2 840 10045 4 3 4))
+;; RFC 9881 / FIPS 204. The same OID names the key type and the signature.
+(defvar *ml-dsa-44-oid* '(2 16 840 1 101 3 4 3 17))
+(defvar *ml-dsa-65-oid* '(2 16 840 1 101 3 4 3 18))
+(defvar *ml-dsa-87-oid* '(2 16 840 1 101 3 4 3 19))
 
 ;;; Named curves
 (defvar *nist-p256-oid* '(1 2 840 10045 3 1 7))
@@ -281,6 +285,9 @@ failed on the DER header bytes rather than on a date."
     ((equal alg-oid *ecdsa-with-sha384-oid*) :ecdsa-sha384)
     ((equal alg-oid *ecdsa-with-sha512-oid*) :ecdsa-sha512)
     ((equal alg-oid *ed25519-oid*) :ed25519)
+    ((equal alg-oid *ml-dsa-44-oid*) :ml-dsa-44)
+    ((equal alg-oid *ml-dsa-65-oid*) :ml-dsa-65)
+    ((equal alg-oid *ml-dsa-87-oid*) :ml-dsa-87)
     (t :unknown)))
 
 ;;; X.509 Extensions parsing (SAN, CN for hostname verification)
@@ -532,6 +539,23 @@ ECPrivateKey, and PEM-wrapped formats."
              (or (parse-ec-private-key-sec1 (getf pkcs8 :private-key-bytes))
                  (list :type :ec :private-key-bytes
                        (getf pkcs8 :private-key-bytes))))
+            ((:ml-dsa-44 :ml-dsa-65 :ml-dsa-87)
+             ;; RFC 9881 carries the 32-byte FIPS 204 seed. Ironclad's
+             ;; expanded private key is what SIGN-MESSAGE consumes, so expand
+             ;; it here. A non-seed length is accepted as an already-expanded
+             ;; key for callers that generated one in memory.
+             (let* ((kind (getf pkcs8 :algorithm))
+                    (bytes (getf pkcs8 :private-key-bytes)))
+               (if (= (length bytes) 32)
+                   (let ((dp (ironclad-unsafe::ml-dsa-params-for-kind kind)))
+                     (multiple-value-bind (pk sk)
+                         (ironclad-unsafe::ml-dsa-keygen-from-coins bytes dp)
+                       (declare (ignore pk))
+                       (list :type kind
+                             :key (ironclad-unsafe:make-private-key kind
+                                                                    :bytes sk))))
+                   (list :type kind
+                         :key (ironclad-unsafe:make-private-key kind :bytes bytes)))))
             (otherwise
              (let ((inner (parse-rsa-private-key (getf pkcs8 :private-key-bytes))))
                (when inner
@@ -563,6 +587,9 @@ Returns :rsa, :ecdsa, or :unknown."
         ((equal oid *rsa-encryption-oid*) :rsa)
         ((equal oid *ec-public-key-oid*) :ecdsa)
         ((equal oid *ed25519-oid*) :ed25519)
+        ((equal oid *ml-dsa-44-oid*) :ml-dsa-44)
+        ((equal oid *ml-dsa-65-oid*) :ml-dsa-65)
+        ((equal oid *ml-dsa-87-oid*) :ml-dsa-87)
         (t :unknown)))))
 
 (defun parse-rsa-public-key (der-or-pem-bytes)
@@ -639,6 +666,9 @@ RSAPublicKey DER (the BIT STRING content). Returns plist with :n :e or NIL."
            (equal algo *ecdsa-with-sha512-oid*))
        :ecdsa)
       ((equal algo *ed25519-oid*) :ed25519)
+      ((equal algo *ml-dsa-44-oid*) :ml-dsa-44)
+      ((equal algo *ml-dsa-65-oid*) :ml-dsa-65)
+      ((equal algo *ml-dsa-87-oid*) :ml-dsa-87)
       (t nil))))
 
 (defun verify-rsa-certificate-signature (issuer-pub hash-type tbs-bytes sig-bytes)
@@ -718,6 +748,17 @@ does not verify against the SHA-256/P-256 pair VERIFY-ECDSA assumes."
            (when (and pub-bytes (= (length pub-bytes) 32))
              (let ((pub-key (ironclad-unsafe:make-public-key :ed25519 :y pub-bytes)))
                (ironclad-unsafe:verify-signature pub-key tbs-bytes sig-bytes)))))
+        ((:ml-dsa-44 :ml-dsa-65 :ml-dsa-87)
+         (let* ((kind (ecase sig-type
+                        (:ml-dsa-44 :ml-dsa-44)
+                        (:ml-dsa-65 :ml-dsa-65)
+                        (:ml-dsa-87 :ml-dsa-87)))
+                (pub-bytes (if (listp issuer-pub)
+                               (getf issuer-pub :key-bytes)
+                               issuer-pub)))
+           (and pub-bytes
+                (let ((pub-key (ironclad-unsafe:make-public-key kind :bytes pub-bytes)))
+                  (ironclad-unsafe:verify-signature pub-key tbs-bytes sig-bytes)))))
         (t nil)))))
 
 ;;; Validity checking

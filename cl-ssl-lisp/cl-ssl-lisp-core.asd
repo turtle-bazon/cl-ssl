@@ -12,7 +12,8 @@
                "ironclad-unsafe/public-key/rsa" "ironclad-unsafe/public-key/curve25519"
                "ironclad-unsafe/public-key/secp256r1" "ironclad-unsafe/public-key/secp384r1" "ironclad-unsafe/public-key/secp521r1"
                "ironclad-unsafe/public-key/ed25519"
-               "ironclad-unsafe/public-key/ml-kem")
+               "ironclad-unsafe/public-key/ml-kem"
+               "ironclad-unsafe/public-key/ml-dsa")
   :serial t
   :components ((:module "src"
                 :serial t

@@ -202,7 +202,9 @@ Returns the client body result; signals if either side failed."
        (lambda ()
          (unwind-protect
               (handler-case
-                  (let ((sctx (make-server-context)))
+                  (let ((sctx (if (getf client-setup :server-context-fn)
+                                  (funcall (getf client-setup :server-context-fn))
+                                  (make-server-context))))
                     (when (getf client-setup :server-protocols)
                       (setf (cl-ssl:tls-context-protocols sctx)
                             (getf client-setup :server-protocols)))
@@ -220,7 +222,9 @@ Returns the client body result; signals if either side failed."
            (ignore-errors (close server-stream))
            (bordeaux-threads:signal-semaphore server-done))))
       ;; Client side
-      (let ((cctx (make-client-context :hostname "localhost")))
+      (let ((cctx (if (getf client-setup :client-context-fn)
+                      (funcall (getf client-setup :client-context-fn))
+                      (make-client-context :hostname "localhost"))))
         (when (getf client-setup :client-protocols)
           (setf (cl-ssl:tls-context-protocols cctx)
                 (getf client-setup :client-protocols)))
@@ -319,12 +323,103 @@ Returns the client body result; signals if either side failed."
                                                 (utf8 "echo:") plain))
                plain))))
 
+(defun make-mldsa-server-context (cert-der private-key)
+  (let ((ctx (cl-ssl:make-default-context)))
+    (setf (cl-ssl::tls-context-certificate ctx) cert-der
+          (cl-ssl::tls-context-certificate-chain ctx) (list cert-der)
+          (cl-ssl::tls-context-private-key-plist ctx)
+          (list :type :ml-dsa-65 :key private-key))
+    ctx))
+
+(defun make-mldsa-client-context (pem-path)
+  (let ((ctx (cl-ssl:make-default-context)))
+    (cl-ssl::tls-context-set-hostname ctx "localhost")
+    (cl-ssl::tls-context-set-verify-mode ctx :peer)
+    (let ((store (cl-ssl.x509:make-ca-store)))
+      (cl-ssl.x509:ca-store-load-pem store pem-path)
+      (setf (cl-ssl::tls-context-ca-certificates ctx) store))
+    ctx))
+
+(defun e2e-tls13-mldsa-exchange ()
+  (let* ((seed (make-array 32 :element-type '(unsigned-byte 8)
+                           :initial-element 29))
+         (kind :ml-dsa-65)
+         (dp (ironclad-unsafe::ml-dsa-params-for-kind kind)))
+    (multiple-value-bind (pk sk)
+        (ironclad-unsafe::ml-dsa-keygen-from-coins seed dp)
+      (let* ((priv (ironclad-unsafe:make-private-key kind :bytes sk))
+             (pub (ironclad-unsafe:make-public-key kind :bytes pk))
+             (cert (cl-ssl:make-self-signed-certificate
+                    priv '(("CN" . "localhost")) :public-key pub))
+             (pem-path (merge-pathnames "cl-ssl-mldsa-test.pem"
+                                        (uiop:temporary-directory))))
+        (with-open-file (out pem-path :direction :output
+                             :if-exists :supersede
+                             :element-type '(unsigned-byte 8))
+          (write-sequence (flexi-streams:string-to-octets
+                           (cl-ssl:der-to-pem cert) :external-format :ascii)
+                          out))
+        (e2e-run (list :server-context-fn
+                       (lambda () (make-mldsa-server-context cert priv))
+                       :client-context-fn
+                       (lambda () (make-mldsa-client-context pem-path)))
+                 (lambda (stream cctx)
+                   (let* ((hs (cl-ssl:tls-context-handshake-state cctx))
+                          (leaf (cl-ssl.handshake::handshake-state-server-certificate hs))
+                          (sig-type
+                            (cl-ssl.x509::signature-algorithm-type
+                             (cl-ssl.x509::x509-certificate-signature-algorithm leaf))))
+                     (unless (eq sig-type :ml-dsa-65)
+                       (error "Expected an ML-DSA-65 certificate, got ~A" sig-type))
+                     (cl-ssl:tls-encrypt cctx (utf8 "mldsa ping"))
+                     (equalp (recv-records stream cctx 1) (utf8 "echo:mldsa ping"))))
+                 (lambda (stream sctx)
+                   (let* ((record (cl-ssl.record::decode-record stream))
+                          (plain (cl-ssl:tls-decrypt sctx record)))
+                     (cl-ssl:tls-encrypt sctx
+                                         (concatenate '(vector (unsigned-byte 8))
+                                                      (utf8 "echo:") plain))
+                     plain)))))))
+
+(defun mldsa-pkcs8-check (check)
+  (funcall check "ML-DSA-65 PKCS#8 seed loads and signs"
+           (lambda ()
+             (let* ((seed (make-array 32 :element-type '(unsigned-byte 8)
+                                      :initial-element 31))
+                    (kind :ml-dsa-65)
+                    (dp (ironclad-unsafe::ml-dsa-params-for-kind kind)))
+               (multiple-value-bind (pk sk)
+                   (ironclad-unsafe::ml-dsa-keygen-from-coins seed dp)
+                 (declare (ignore sk))
+                 (let* ((alg (cl-ssl::der-encode-algorithm-identifier
+                              cl-ssl.x509::*ml-dsa-65-oid*))
+                        (pkcs8 (cl-ssl::der-encode-sequence
+                                (list (cl-ssl::der-encode-integer 0)
+                                      alg
+                                      (cl-ssl::der-encode-octet-string seed))))
+                        (pem (cl-ssl:der-to-pem pkcs8 "PRIVATE KEY"))
+                        (parsed (cl-ssl.x509::parse-private-key
+                                 (flexi-streams:string-to-octets
+                                  pem :external-format :ascii))))
+                   (and (eq (getf parsed :type) :ml-dsa-65)
+                        (let* ((key (getf parsed :key))
+                               (message (flexi-streams:string-to-octets
+                                         "mldsa pkcs8" :external-format :ascii))
+                               (signature (ironclad-unsafe:sign-message key message))
+                               (public (ironclad-unsafe:make-public-key
+                                        kind :bytes pk)))
+                          (ironclad-unsafe:verify-signature
+                           public message signature)))))))))
+
 (defun run-pq-tests (check)
   (pq-key-agreement-check check)
+  (mldsa-pkcs8-check check)
   (funcall check "TLS 1.3 X25519MLKEM768 handshake and data exchange"
            (lambda () (e2e-tls13-pq-exchange)))
   (funcall check "TLS 1.3 PQ fallback via HelloRetryRequest to X25519"
-           (lambda () (e2e-tls13-pq-fallback))))
+           (lambda () (e2e-tls13-pq-fallback)))
+  (funcall check "TLS 1.3 ML-DSA-65 certificate and CertificateVerify"
+           (lambda () (e2e-tls13-mldsa-exchange))))
 
 (defun e2e-tls12-exchange ()
   (e2e-run '(:client-protocols (:tls-1.2) :server-protocols (:tls-1.2))

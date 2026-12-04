@@ -421,6 +421,7 @@ payload is built, because the binders hash the message that precedes them."
                           (encode-signature-algorithms-extension
                            (list +sig-algo-ecdsa-secp256r1-sha256+
                                  +sig-algo-rsa-pss-rsae-sha256+
+                                 cl-ssl.crypto:+tls13-sig-algo-ml-dsa-65+
                                  #x0401            ; rsa_pkcs1_sha256
                                  #x0201))          ; rsa_pkcs1_sha1, CBC/SHA
                           ;; RFC 6066 8: CertificateStatusRequest is a

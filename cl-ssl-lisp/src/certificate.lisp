@@ -22,7 +22,10 @@
                  content)))
 
 (defun der-encode-oid (oid)
-  (let ((bytes (list (logior (* (first oid) 40) (second oid)))))
+  ;; The first subidentifier is 40*first + second. It is arithmetic, not a
+  ;; bitwise OR: 2.16 is 96, and (logior 80 16) is still 80 because 80
+  ;; already has bit 16 set.
+  (let ((bytes (list (+ (* (first oid) 40) (second oid)))))
     (dolist (component (cddr oid))
       (if (< component 128)
           (setf bytes (append bytes (list component)))
@@ -129,6 +132,12 @@
         (pub-key (der-encode-bit-string point-bytes)))
     (der-encode-sequence (list algo pub-key))))
 
+(defun der-encode-spki-ml-dsa (oid pub-bytes)
+  "SubjectPublicKeyInfo for an ML-DSA key. Parameters are absent (RFC 9881)."
+  (der-encode-sequence
+   (list (der-encode-algorithm-identifier oid)
+         (der-encode-bit-string pub-bytes))))
+
 (defun der-encode-tbs-certificate (serial issuer subject not-before not-after spki)
   (let ((version (der-encode-context-tag 0 (der-encode-integer 2)))
         (serial-enc (der-encode-integer serial))
@@ -150,6 +159,21 @@
         (subject-enc (der-encode-name subject)))
     (der-encode-sequence
      (remove nil (list version serial-enc sig-alg issuer-enc validity subject-enc spki)))))
+
+(defun der-encode-tbs-certificate-ml-dsa (serial issuer subject not-before
+                                          not-after spki sig-oid)
+  "TBSCertificate for an ML-DSA signature. RFC 9881 says the AlgorithmIdentifier
+parameters are absent, not NULL."
+  (let ((version (der-encode-context-tag 0 (der-encode-integer 2)))
+        (serial-enc (der-encode-integer serial))
+        (sig-alg (der-encode-algorithm-identifier sig-oid))
+        (issuer-enc (der-encode-name issuer))
+        (validity (der-encode-sequence (list (der-encode-utc-time not-before)
+                                             (der-encode-utc-time not-after))))
+        (subject-enc (der-encode-name subject)))
+    (der-encode-sequence
+     (remove nil (list version serial-enc sig-alg issuer-enc validity
+                       subject-enc spki)))))
 
 (defun der-encode-certificate (tbs-bytes sig-alg-oid sig-bytes)
   (der-encode-sequence
@@ -203,8 +227,12 @@
 (defun make-self-signed-certificate (private-key subject &key
                                      (not-before (get-universal-time))
                                      (validity-days 365)
-                                     (serial 1))
-  "Create a self-signed X.509 certificate. Supports RSA, ECDSA, Ed25519."
+                                     (serial 1)
+                                     public-key)
+  "Create a self-signed X.509 certificate.
+Supports RSA, ECDSA, Ed25519 and ML-DSA. ML-DSA needs PUBLIC-KEY, the matching
+public key object or its raw bytes, because the private key does not carry the
+expanded public key."
   (cond
     ((typep private-key 'ironclad-unsafe:rsa-private-key)
      (let* ((rsa-key private-key)
@@ -256,6 +284,33 @@
             (raw-sig (ironclad-unsafe:sign-message private-key tbs-bytes))
             (sig (coerce raw-sig '(vector (unsigned-byte 8)))))
        (der-encode-certificate tbs-bytes sig-oid sig)))
+    ((or (typep private-key 'ironclad-unsafe::ml-dsa-44-private-key)
+         (typep private-key 'ironclad-unsafe::ml-dsa-65-private-key)
+         (typep private-key 'ironclad-unsafe::ml-dsa-87-private-key))
+     (let* ((kind (cond ((typep private-key 'ironclad-unsafe::ml-dsa-44-private-key)
+                         :ml-dsa-44)
+                        ((typep private-key 'ironclad-unsafe::ml-dsa-87-private-key)
+                         :ml-dsa-87)
+                        (t :ml-dsa-65)))
+            (oid (ecase kind
+                   (:ml-dsa-44 cl-ssl.x509::*ml-dsa-44-oid*)
+                   (:ml-dsa-65 cl-ssl.x509::*ml-dsa-65-oid*)
+                   (:ml-dsa-87 cl-ssl.x509::*ml-dsa-87-oid*)))
+            (pub-bytes
+              (cond ((null public-key)
+                     (error "ML-DSA certificate needs :PUBLIC-KEY"))
+                    ((vectorp public-key) public-key)
+                    (t (ironclad-unsafe:ml-dsa-key-bytes public-key))))
+            (spki (der-encode-spki-ml-dsa oid pub-bytes))
+            (not-after (+ not-before (* validity-days 86400)))
+            (subject-dn (normalize-dn subject))
+            (issuer-dn subject-dn)
+            (tbs (der-encode-tbs-certificate-ml-dsa
+                  serial issuer-dn subject-dn not-before not-after spki oid))
+            (tbs-bytes (coerce tbs '(vector (unsigned-byte 8))))
+            (sig (coerce (ironclad-unsafe:sign-message private-key tbs-bytes)
+                         '(vector (unsigned-byte 8)))))
+       (der-encode-certificate tbs-bytes oid sig)))
     (t (error "Unsupported key type: ~A" (type-of private-key)))))
 
 (defun der-to-pem (der-bytes &optional (label "CERTIFICATE"))

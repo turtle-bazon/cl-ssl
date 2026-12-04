@@ -153,10 +153,19 @@
   (let ((value (asn1-element-value element))
         (oids nil))
     (when (> (length value) 0)
-      ;; First byte encodes 40*X + Y
+      ;; First byte encodes 40*X + Y. X is 0, 1 or 2; for X=2 the second
+      ;; component can be larger than 39, so floor/mod is wrong (2.16 is 96,
+      ;; not 2.0).
       (let ((first-byte (aref value 0)))
-        (push (floor first-byte 40) oids)
-        (push (mod first-byte 40) oids))
+        (cond ((< first-byte 40)
+               (push 0 oids)
+               (push first-byte oids))
+              ((< first-byte 80)
+               (push 1 oids)
+               (push (- first-byte 40) oids))
+              (t
+               (push 2 oids)
+               (push (- first-byte 80) oids))))
       ;; Remaining bytes use standard variable-length encoding
       (let ((current 0))
         (loop for i from 1 below (length value)
