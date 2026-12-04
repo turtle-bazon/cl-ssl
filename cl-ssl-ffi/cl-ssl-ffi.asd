@@ -37,4 +37,6 @@
                              (:file "test-init")
                              (:file "test-context")
                              (:file "test-ssl")
-                             (:file "test-streams")))))
+                             (:file "test-streams"))))
+  :perform (test-op (op c)
+             (uiop:symbol-call :fiveam :run! :cl-ssl-ffi)))
