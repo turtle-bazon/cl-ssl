@@ -69,6 +69,15 @@ Interop was verified against Cloudflare and Google for X25519MLKEM768, and
 against an OpenSSL 4.0.0 server for X25519MLKEM768 with an ML-DSA-65
 certificate and `CertificateVerify` under peer verification.
 
+## Revocation
+
+The pure-Lisp backend supports OCSP stapling and CRL checking. Parse one or
+more CRLs with `cl-ssl.x509:parse-crl`, then pass them to
+`verify-certificate-chain` with `:crls` and `:check-revocation t` (or
+`:require` to reject a certificate with no matching CRL). CRLs are parsed,
+signature-checked and checked against their validity window locally; fetching
+them is the caller's responsibility.
+
 ## Quick start
 
 ```common-lisp

@@ -75,6 +75,16 @@ after it."
   raw-der             ; full DER-encoded certificate
   extensions)         ; list of parsed extension elements
 
+(defstruct x509-crl
+  version
+  signature-algorithm
+  issuer
+  this-update
+  next-update
+  revoked              ; list of (serial . universal-time)
+  raw-tbs
+  signature-bytes)
+
 ;;; Algorithm OIDs
 (defvar *rsa-encryption-oid* '(1 2 840 113549 1 1 1))
 (defvar *sha256-with-rsa-encryption-oid* '(1 2 840 113549 1 1 11))
@@ -761,6 +771,98 @@ does not verify against the SHA-256/P-256 pair VERIFY-ECDSA assumes."
                   (ironclad-unsafe:verify-signature pub-key tbs-bytes sig-bytes)))))
         (t nil)))))
 
+;;; Certificate Revocation Lists (RFC 5280 section 5)
+
+(defun %crl-time-element-p (element)
+  (member (cl-ssl.asn1:asn1-tag-number
+           (cl-ssl.asn1:asn1-element-tag element))
+          '(23 24)))
+
+(defun %crl-sequence-element-p (element)
+  (and (eql 0 (cl-ssl.asn1:asn1-tag-class
+               (cl-ssl.asn1:asn1-element-tag element)))
+       (= 16 (cl-ssl.asn1:asn1-tag-number
+              (cl-ssl.asn1:asn1-element-tag element)))))
+
+(defun parse-crl (der-or-pem-bytes)
+  "Parse an X.509 CRL from DER or PEM bytes into an X509-CRL."
+  (let* ((der-bytes (pem-decode der-or-pem-bytes))
+         (outer (cl-ssl.asn1:parse-asn1-sequence der-bytes 0)))
+    (unless outer
+      (error "Invalid CRL: cannot parse outer sequence"))
+    (let* ((children (cl-ssl.asn1:asn1-sequence outer))
+           (tbs-element (first children))
+           (tbs-children (cl-ssl.asn1:asn1-sequence tbs-element))
+           (crl (make-x509-crl)))
+      (unless (>= (length children) 3)
+        (error "Invalid CRL: expected tbs, algorithm and signature"))
+      (setf (x509-crl-raw-tbs crl)
+            (der-sequence-element
+             (cl-ssl.asn1:asn1-element-value tbs-element)))
+      (setf (x509-crl-signature-algorithm crl)
+            (parse-algorithm-identifier (second children)))
+      (multiple-value-bind (signature unused-bits)
+          (cl-ssl.asn1:asn1-bit-string (third children))
+        (declare (ignore unused-bits))
+        (setf (x509-crl-signature-bytes crl) signature))
+      (let ((remaining tbs-children))
+        ;; CRL version is a plain INTEGER OPTIONAL (v1 has none, v2 is 1).
+        ;; Unlike TBSCertificate it is not wrapped in [0].
+        (when (and remaining
+                   (eql 0 (cl-ssl.asn1:asn1-tag-class
+                           (cl-ssl.asn1:asn1-element-tag (first remaining))))
+                   (= 2 (cl-ssl.asn1:asn1-tag-number
+                         (cl-ssl.asn1:asn1-element-tag (first remaining)))))
+          (setf (x509-crl-version crl)
+                (1+ (cl-ssl.asn1:asn1-integer (first remaining))))
+          (pop remaining))
+        ;; signature AlgorithmIdentifier (the outer copy is authoritative)
+        (when remaining (pop remaining))
+        ;; issuer
+        (when remaining
+          (setf (x509-crl-issuer crl) (parse-name (first remaining)))
+          (pop remaining))
+        ;; thisUpdate
+        (when remaining
+          (setf (x509-crl-this-update crl) (parse-time (first remaining)))
+          (pop remaining))
+        ;; nextUpdate OPTIONAL
+        (when (and remaining (%crl-time-element-p (first remaining)))
+          (setf (x509-crl-next-update crl) (parse-time (first remaining)))
+          (pop remaining))
+        ;; revokedCertificates OPTIONAL: SEQUENCE OF SEQUENCE { serial, date, ... }
+        (when (and remaining (%crl-sequence-element-p (first remaining)))
+          (dolist (entry (cl-ssl.asn1:asn1-sequence (first remaining)))
+            (let* ((fields (cl-ssl.asn1:asn1-sequence entry))
+                   (serial (and fields
+                                (cl-ssl.asn1:asn1-integer (first fields))))
+                   (date (and (second fields) (parse-time (second fields)))))
+              (when serial
+                (push (cons serial date) (x509-crl-revoked crl)))))
+          (pop remaining))
+        ;; crlExtensions [0] OPTIONAL are not needed for revocation checks.
+        crl))))
+
+(defun crl-valid-p (crl &optional (now (get-universal-time)))
+  "T when CRL's thisUpdate/nextUpdate bracket NOW. A missing nextUpdate is
+allowed by RFC 5280 but means the CRL never expires on its own."
+  (and (or (null (x509-crl-this-update crl))
+           (<= (x509-crl-this-update crl) now))
+       (or (null (x509-crl-next-update crl))
+           (<= now (x509-crl-next-update crl)))))
+
+(defun crl-revoked-p (crl serial)
+  "T when SERIAL appears in CRL's revokedCertificates."
+  (not (null (assoc serial (x509-crl-revoked crl) :test #'=))))
+
+(defun verify-crl-signature (crl issuer-cert)
+  "Verify CRL's signature with ISSUER-CERT's public key."
+  (let ((fake (make-x509-certificate
+               :signature-algorithm (x509-crl-signature-algorithm crl)
+               :raw-tbs (x509-crl-raw-tbs crl)
+               :signature-bytes (x509-crl-signature-bytes crl))))
+    (verify-certificate-signature fake issuer-cert)))
+
 ;;; Validity checking
 
 (defun check-certificate-validity (cert &optional (time (get-universal-time)))
@@ -1023,43 +1125,73 @@ names one, otherwise the trust store."
       (ca-store-find-issuer ca-store current)))
 
 (defun verify-certificate-chain (certs ca-store &key (verify-hostname t) hostname
+                                 crls check-revocation
                                  &allow-other-keys)
   "Verify certificate chain.
 CERTS is list of x509-certificate objects (leaf first).
 CA-STORE is a hash table of trusted CA certificates.
+CRLS is a CRL or list of CRLs. When CHECK-REVOCATION is non-NIL, a matching
+CRL is signature-checked, its validity window is checked, and the certificate
+serial is looked up. :REQUIRE makes a missing CRL an error; T (or
+:IF-AVAILABLE) checks only certificates that have a CRL.
 Returns T on success, signals error on failure."
   (unless certs
     (error "No certificates to verify"))
   (let ((leaf (first certs))
-        (now (get-universal-time)))
-    (verify-leaf-certificate leaf hostname verify-hostname now)
-    ;; Walk the chain
-    (let ((current leaf)
-          (remaining (rest certs)))
-      (loop
-        ;; If self-signed and in CA store, we're done
-        (when (and (self-signed-p current)
-                   (ca-store-find-issuer ca-store current))
-          (return-from verify-certificate-chain t))
-        ;; If self-signed but NOT in store, fail
-        (when (self-signed-p current)
-          (error "Self-signed certificate not in trusted store"))
-        ;; A cross-signed copy of a trusted root anchors the chain: the
-        ;; signature below it was checked with this same key, and the store
-        ;; vouches for the subject and key.
-        (when (ca-store-find-anchor ca-store current)
-          (return-from verify-certificate-chain t))
-        (let ((next (find-next-issuer current remaining ca-store)))
-          (unless next
-            (error "Could not find issuer for certificate"))
-          ;; SHA-1 signed certificates are rejected implicitly:
-          ;; signature-algorithm-hash returns NIL for SHA-1 OIDs and
-          ;; verify-certificate-signature fails on unknown hashes.
-          (unless (verify-certificate-signature current next)
-            (error "Certificate signature verification failed"))
-          (verify-issuer-certificate next now)
-          (setf current next
-                remaining (remove next remaining :key #'identity)))))))
+        (now (get-universal-time))
+        (crls (cond ((null crls) nil)
+                    ((typep crls 'x509-crl) (list crls))
+                    (t crls))))
+    (labels ((check-certificate-revocation (cert issuer)
+               (when check-revocation
+                 (let ((crl (and crls
+                                 (find (x509-certificate-issuer cert) crls
+                                       :key #'x509-crl-issuer
+                                       :test #'equal))))
+                   (cond
+                     ((null crl)
+                      (when (eq check-revocation :require)
+                        (error "No CRL for certificate serial ~A"
+                               (x509-certificate-serial-number cert))))
+                     ((not (verify-crl-signature crl issuer))
+                      (error "CRL signature verification failed"))
+                     ((not (crl-valid-p crl now))
+                      (error "CRL is not currently valid"))
+                     ((crl-revoked-p crl (x509-certificate-serial-number cert))
+                      (error "Certificate serial ~A is revoked"
+                             (x509-certificate-serial-number cert))))))))
+      (verify-leaf-certificate leaf hostname verify-hostname now)
+      ;; Walk the chain
+      (let ((current leaf)
+            (remaining (rest certs)))
+        (loop
+          ;; If self-signed and in CA store, we're done
+          (when (and (self-signed-p current)
+                     (ca-store-find-issuer ca-store current))
+            (check-certificate-revocation current current)
+            (return-from verify-certificate-chain t))
+          ;; If self-signed but NOT in store, fail
+          (when (self-signed-p current)
+            (error "Self-signed certificate not in trusted store"))
+          ;; A cross-signed copy of a trusted root anchors the chain: the
+          ;; signature below it was checked with this same key, and the store
+          ;; vouches for the subject and key.
+          (let ((anchor (ca-store-find-anchor ca-store current)))
+            (when anchor
+              (check-certificate-revocation current anchor)
+              (return-from verify-certificate-chain t)))
+          (let ((next (find-next-issuer current remaining ca-store)))
+            (unless next
+              (error "Could not find issuer for certificate"))
+            ;; SHA-1 signed certificates are rejected implicitly:
+            ;; signature-algorithm-hash returns NIL for SHA-1 OIDs and
+            ;; verify-certificate-signature fails on unknown hashes.
+            (unless (verify-certificate-signature current next)
+              (error "Certificate signature verification failed"))
+            (check-certificate-revocation current next)
+            (verify-issuer-certificate next now)
+            (setf current next
+                  remaining (remove next remaining :key #'identity))))))))
 
 (defun verify-certificate-hostname (cert hostname)
   "Verify hostname against certificate. Returns T if valid."

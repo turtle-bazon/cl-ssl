@@ -180,3 +180,56 @@
                :hostname "cross.example.test")
               nil)
           (error () t))))))
+
+(defun run-crl-tests (check)
+  (let* ((ca (load-test-cert "ca-cert.pem"))
+         (good (load-test-cert "good-cert.pem"))
+         (revoked (load-test-cert "revoked-cert.pem"))
+         (crl (cl-ssl.x509:parse-crl
+               (read-test-octets (ip-san-cert-file "crl.pem"))))
+         (store (cl-ssl.x509:make-ca-store)))
+    (cl-ssl.x509:ca-store-add-cert store ca)
+    (funcall check "CRL parses its issuer and revoked serial"
+      (lambda ()
+        (and (equal (cl-ssl.x509:x509-crl-issuer crl)
+                    (cl-ssl.x509:x509-certificate-subject ca))
+             (cl-ssl.x509:crl-revoked-p
+              crl (cl-ssl.x509:x509-certificate-serial-number revoked))
+             (not (cl-ssl.x509:crl-revoked-p
+                   crl (cl-ssl.x509:x509-certificate-serial-number good))))))
+    (funcall check "CRL signature verifies with its issuer"
+      (lambda () (cl-ssl.x509:verify-crl-signature crl ca)))
+    (funcall check "A good certificate passes CRL checking"
+      (lambda ()
+        (handler-case
+            (progn
+              (cl-ssl.x509:verify-certificate-chain
+               (list good ca) store :verify-hostname nil
+               :crls (list crl) :check-revocation t)
+              t)
+          (error () nil))))
+    (funcall check "A revoked certificate fails CRL checking"
+      (lambda ()
+        (handler-case
+            (progn
+              (cl-ssl.x509:verify-certificate-chain
+               (list revoked ca) store :verify-hostname nil
+               :crls (list crl) :check-revocation t)
+              nil)
+          (error () t))))
+    (funcall check "A missing CRL fails only when required"
+      (lambda ()
+        (and (handler-case
+                 (progn
+                   (cl-ssl.x509:verify-certificate-chain
+                    (list good ca) store :verify-hostname nil
+                    :crls nil :check-revocation t)
+                   t)
+               (error () nil))
+             (handler-case
+                 (progn
+                   (cl-ssl.x509:verify-certificate-chain
+                    (list good ca) store :verify-hostname nil
+                    :crls nil :check-revocation :require)
+                   nil)
+               (error () t)))))))

@@ -252,7 +252,21 @@
             #:has-key-usage-p
             #:extended-key-usages
             #:rsa-public-key-size
-            #:hostname-matches-p))
+            #:hostname-matches-p
+            ;; CRLs
+            #:x509-crl
+            #:x509-crl-version
+            #:x509-crl-signature-algorithm
+            #:x509-crl-issuer
+            #:x509-crl-this-update
+            #:x509-crl-next-update
+            #:x509-crl-revoked
+            #:x509-crl-raw-tbs
+            #:x509-crl-signature-bytes
+            #:parse-crl
+            #:crl-valid-p
+            #:crl-revoked-p
+            #:verify-crl-signature))
 
 (defpackage #:cl-ssl.crypto
   (:use #:cl)
