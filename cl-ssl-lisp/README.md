@@ -112,3 +112,7 @@ server's stapled response (TLS 1.3).
 ## Known limitations
 
 - No DHE (finite-field) key exchange; ECDHE only
+
+## License
+
+GPL-3.0-or-later. See `LICENSE`.

@@ -56,3 +56,7 @@ the feature.
 * [done] X.509 certificate creation (finding 2): RSA, ECDSA (P-256/P-384/P-521), Ed25519 self-signed cert generator implemented.
 * [done] Signing asymmetry (finding 3): Ed25519 OID + verify added; ECDSA sign available (secp256r1/384/521).
 * [open] `cl-ssl/tests` has context, TLS 1.2/1.3 handshake, hostname-verification and version-negotiation cases, but its `with-ssl-backend` loop does not switch implementations: the backend is fixed at load time. Split it into one image per backend before counting it as cross-backend coverage.
+
+## License
+
+GPL-3.0-or-later. See `LICENSE`.
