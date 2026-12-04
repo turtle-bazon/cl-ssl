@@ -27,6 +27,7 @@
                               verify-mode ca-certificates session-cache
                               single-use-tickets servername-provider
                               ech-configs ech-server-configs ech-grease
+                              ech-key-files max-early-data
                               (ech-enabled t))
   "Create a TLS context with optional PEM certificate/key paths,
 allowed protocol versions, cipher suites, ALPN protocols, and hostname.
@@ -66,8 +67,23 @@ SINGLE-USE-TICKETS makes a session ticket resumable once only."
       (setf (tls-context-servername-provider ctx) servername-provider))
     (when ech-configs
       (setf (tls-context-ech-configs ctx) ech-configs))
-    (when ech-server-configs
-      (setf (tls-context-ech-server-configs ctx) ech-server-configs))
+    (let ((server-configs (copy-list ech-server-configs)))
+      (dolist (file (cond ((null ech-key-files) nil)
+                          ((or (stringp ech-key-files)
+                               (pathnamep ech-key-files))
+                           (list ech-key-files))
+                          (t ech-key-files)))
+        (multiple-value-bind (config private-key)
+            (cl-ssl.ech:parse-ech-key-file file)
+          (unless config
+            (error "No ECHConfig in ECH key file ~A" file))
+          (push (list :config config :private-key private-key)
+                server-configs)))
+      (when server-configs
+        (setf (tls-context-ech-server-configs ctx)
+              (nreverse server-configs))))
+    (when max-early-data
+      (setf (tls-context-max-early-data ctx) max-early-data))
     (setf (tls-context-ech-enabled ctx) ech-enabled
           (tls-context-ech-grease ctx) ech-grease)
     ctx))
@@ -201,6 +217,14 @@ If PATH is already a CA store object, use it directly."
   "Set certificate verification mode. MODE is :none, :peer, or :fail-if-no-peer-cert."
   (setf (tls-context-verify-mode ctx) mode)
   ctx)
+
+(defun tls-ech-status (ctx)
+  "The OpenSSL-style ECH status of CTX's last handshake."
+  (tls-context-ech-status ctx))
+
+(defun tls-ech-retry-config (ctx)
+  "Raw ECHConfigList bytes from a rejecting server, or NIL."
+  (tls-context-ech-retry-config-list ctx))
 
 (defun tls-ech-accepted-p (ctx)
   "T when the last client handshake on CTX used ECH and the server accepted

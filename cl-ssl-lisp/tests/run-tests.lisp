@@ -372,6 +372,7 @@ hands CAR the record, which is not a list."
     (run-ech-server-tests check)
     (run-ech-reconstruction-tests check)
     (run-ech-grease-tests check)
+    (run-ech-key-file-tests check)
     (format t "~%--- Post-Quantum Tests ---~%")
     (run-pq-tests check)
     (format t "~%--- Resumable Handshake Tests ---~%")

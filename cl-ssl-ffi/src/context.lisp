@@ -19,6 +19,11 @@
     :initform :client
     :accessor ssl-context-method
     :documentation "The SSL method (:client, :server, or :generic).")
+   (ech-config-list
+    :initarg :ech-config-list
+    :initform nil
+    :accessor ssl-context-ech-config-list
+    :documentation "Raw ECHConfigList applied to each client connection.")
    (freed-p
     :initform nil
     :accessor ssl-context-freed-p
@@ -47,7 +52,10 @@
                                ca-path
                                alpn-protocols
                                groups
-                               sigalgs)
+                               sigalgs
+                               ech-config-list
+                               ech-key-files
+                               ech-grease)
   "Create and return a new SSL context.
 METHOD is one of :CLIENT, :SERVER, or :GENERIC.
 MIN-VERSION and MAX-VERSION are protocol version constants (e.g., +TLS1-2-VERSION+).
@@ -69,7 +77,8 @@ unsupported name is an error."
              :error-message "Failed to create SSL context"))
     (let ((result (make-instance 'ssl-context
                                 :pointer ctx
-                                :method method)))
+                                :method method
+                                :ech-config-list ech-config-list)))
       (handler-bind ((error (lambda (c)
                               (declare (ignore c))
                               (unless (ssl-context-freed-p result)
@@ -114,6 +123,21 @@ unsupported name is an error."
                      :error-message
                      (format nil "Failed to set TLS signature algorithms: ~A"
                              sigalgs))))
+
+          ;; ECH.  A caller that asked for it on a build without the API gets
+          ;; a hard error, just as an unsupported PQ group name does.  Client
+          ;; ECHConfigList is applied per connection; server ECH keys live in
+          ;; an ECHSTORE on the shared SSL_CTX.
+          (when (and (or ech-config-list ech-grease)
+                     (not (ech-supported-p)))
+            (error 'ssl-context-error
+                   :error-message
+                   "This OpenSSL build does not provide the ECH API (OpenSSL 4 or later is required)"))
+          (when ech-key-files
+            (context-set-ech-key-files (ssl-context-pointer result)
+                                       ech-key-files))
+          (when ech-grease
+            (context-set-ech-grease (ssl-context-pointer result)))
 
           result)))))
 

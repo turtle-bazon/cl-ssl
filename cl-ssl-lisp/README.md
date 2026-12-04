@@ -110,9 +110,21 @@ For a server, generate a configuration and private key and install them:
         (list (list :config config :private-key private-key))))
 ```
 
+The same server configuration can come from an OpenSSL ECH PEM file, so the
+keyword is backend-neutral:
+
+```common-lisp
+(cl-ssl:make-tls-context :ech-key-files '("/etc/ssl/ech.pem"))
+```
+
+`cl-ssl.ech:write-ech-key-pem` writes that format, and
+`cl-ssl.ech:parse-ech-key-file` reads it.
+
 The server decrypts `ClientHelloOuter`, reconstructs `ClientHelloInner`
 (including `ech_outer_extensions`), confirms acceptance, and sends its
-configured retry list when it cannot decrypt the extension.
+configured retry list when it cannot decrypt the extension. Both backends
+report the same `tls-ech-status` values, and `tls-ech-retry-config` returns
+the raw retry `ECHConfigList`.
 
 A rejected ECH completes the outer handshake, authenticates the certificate
 against `public_name`, sends `ech_required`, and signals

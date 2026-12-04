@@ -57,6 +57,9 @@
   (ech-enabled t)
   ech-grease        ; T to send a GREASE ECH extension when no config is used
   ech-accepted      ; T when the handshake confirmed ECH acceptance
+  ech-status        ; OpenSSL-style ECH status for the last handshake
+  ech-retry-config-list ; raw ECHConfigList bytes from a rejecting server
+  max-early-data    ; TLS 1.3 0-RTT limit in bytes; NIL/0 disables
   session-cache     ; session cache for resumption
   (session-cache-lock (bordeaux-threads:make-lock "session-cache"))
   ;; When true, a session ticket may be resumed only once: the server burns the

@@ -185,7 +185,12 @@
            #:tls-context-ech-enabled
            #:tls-context-ech-grease
            #:tls-context-ech-accepted
+           #:tls-context-ech-status
+           #:tls-context-ech-retry-config-list
            #:tls-ech-accepted-p
+           #:tls-ech-status
+           #:tls-ech-retry-config
+           #:tls-context-max-early-data
            #:tls-ech-rejected
            #:tls-ech-rejected-public-name
            #:tls-ech-rejected-retry-configs))
@@ -450,4 +455,7 @@
            #:ech-accept-confirmation
            #:ech-hrr-accept-confirmation
            #:ech-config-info
-           #:generate-ech-config))
+           #:generate-ech-config
+           #:parse-ech-key-pem
+           #:parse-ech-key-file
+           #:write-ech-key-pem))

@@ -42,3 +42,14 @@
 (defun peer-closed (what)
   "Signal TLS-PEER-CLOSED."
   (error 'tls-peer-closed :what what))
+
+;;; Encrypted Client Hello status values.  Both backends report these, so
+;;; callers can switch without changing their ECH logic.
+(defconstant +tls-ech-status-success+ 1)
+(defconstant +tls-ech-status-grease+ 2)
+(defconstant +tls-ech-status-grease-ech+ 3)
+(defconstant +tls-ech-status-backend+ 4)
+(defconstant +tls-ech-status-failed+ 0)
+(defconstant +tls-ech-status-not-tried+ -101)
+(defconstant +tls-ech-status-bad-name+ -102)
+(defconstant +tls-ech-status-not-configured+ -103)

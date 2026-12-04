@@ -124,6 +124,16 @@
            #:tls13-write-early-data
            #:tls13-early-data-available-p
            #:tls13-early-data-status
+           ;; ECH status/retry queries
+           #:tls-ech-accepted-p
+           #:tls-ech-status
+           #:tls-ech-retry-config
+           #:tls-context-ech-configs
+           #:tls-context-ech-server-configs
+           #:tls-context-ech-enabled
+           #:tls-context-ech-grease
+           #:tls-context-ech-accepted
+           #:tls-context-max-early-data
            #:tls-context-preferred-group
            #:tls12-lookup-session
            #:tls-client-progress-of

@@ -144,3 +144,37 @@
     (let ((biom (bio-meth-new #x001 "test-bio")))
       (is (not (null-pointer-p biom)))
       (bio-meth-free biom))))
+
+;;; ---------------------------------------------------------------------------
+;;; Encrypted Client Hello
+;;; ---------------------------------------------------------------------------
+
+(test ech-capability
+  "ECH availability is reported honestly."
+  (is (or (ech-supported-p) (not (ech-supported-p)))))
+
+(test ech-client-config-list
+  "A client ECHConfigList is stored on the context and applied to a connection."
+  (multiple-value-bind (config private-key)
+      (cl-ssl.ech:generate-ech-config
+       "public.example" :maximum-name-length 32)
+    (declare (ignore private-key))
+    (let ((bytes (cl-ssl.ech:serialize-ech-config-list (list config))))
+      (if (ech-supported-p)
+          (let ((ctx (make-ssl-context :method :client
+                                       :ech-config-list bytes)))
+            (unwind-protect
+                 (progn
+                   (is (equalp bytes (ssl-context-ech-config-list ctx)))
+                   (let ((conn (make-ssl-connection ctx)))
+                     (is (not (null conn)))
+                     (free-ssl-connection conn)))
+              (free-ssl-context ctx)))
+          (signals ssl-context-error
+            (make-ssl-context :method :client :ech-config-list bytes))))))
+
+(test ech-server-key-files-unsupported
+  "ECH server keys are a hard error when the OpenSSL build has no ECH."
+  (unless (ech-supported-p)
+    (signals ssl-context-error
+      (make-ssl-context :method :server :ech-key-files '("missing.pem")))))

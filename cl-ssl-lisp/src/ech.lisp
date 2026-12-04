@@ -581,3 +581,103 @@ ClientHelloInner body.  SERVER-NAME-LENGTH is zero when no SNI was sent."
     (cl-ssl.crypto:tls13-expand-secret
      prk "hrr ech accept confirmation" transcript-hash hash-type
      +ech-accept-confirmation-length+)))
+
+;;; ---------------------------------------------------------------------------
+;;; OpenSSL ECH PEM files
+;;;
+;;; "openssl ech" writes a PKCS#8 X25519 private key and an ECHConfig in one
+;;; PEM file.  The pure-Lisp backend reads the same files as the FFI backend
+;;; so server configuration is backend-neutral.
+
+(defun %pem-blocks (bytes)
+  "Return (LABEL . DER) for every PEM block in BYTES."
+  (let ((text (flexi-streams:octets-to-string bytes :external-format :utf-8))
+        (position 0)
+        (blocks nil))
+    (loop
+      (let ((begin (search "-----BEGIN " text :start2 position)))
+        (unless begin (return (nreverse blocks)))
+        (let* ((label-start (+ begin 11))
+               (label-end (search "-----" text :start2 label-start)))
+          (unless label-end (return (nreverse blocks)))
+          (let* ((label (subseq text label-start label-end))
+                 (body-start (position #\Newline text :start label-end))
+                 (end-marker (format nil "-----END ~A-----" label))
+                 (body-end (and body-start
+                                (search end-marker text :start2 body-start))))
+            (unless (and body-start body-end)
+              (return (nreverse blocks)))
+            (let ((base64 (remove-if
+                           (lambda (c)
+                             (member c '(#\Space #\Tab #\Newline #\Return)))
+                           (subseq text (1+ body-start) body-end))))
+              (push (cons label
+                          (cl-base64:base64-string-to-usb8-array base64))
+                    blocks)
+              (setf position (+ body-end (length end-marker))))))))))
+
+(defun parse-ech-key-pem (bytes)
+  "Parse an OpenSSL ECH PEM file.
+Returns (VALUES ECH-CONFIG X25519-PRIVATE-KEY), or NIL when either block is
+missing."
+  (let ((config nil)
+        (private-key nil))
+    (dolist (block (%pem-blocks bytes))
+      (cond
+        ((string= (car block) "ECHCONFIG")
+         (let ((configs (parse-ech-config-list (cdr block))))
+           (when configs
+             (setf config (first configs)))))
+        ((string= (car block) "PRIVATE KEY")
+         (let* ((parsed (cl-ssl.x509:parse-pkcs8-private-key (cdr block)))
+                (key (getf parsed :private-key-bytes)))
+           (when key
+             ;; RFC 8410 wraps the 32-byte X25519 scalar in an OCTET STRING.
+             (setf private-key
+                   (cond ((and (= (length key) 34)
+                               (= (aref key 0) 4)
+                               (= (aref key 1) 32))
+                          (subseq key 2 34))
+                         ((= (length key) 32) key)
+                         (t nil))))))))
+    (when (and config private-key)
+      (values config private-key))))
+
+(defun parse-ech-key-file (path)
+  "Read PATH as an OpenSSL ECH PEM file.
+Returns (VALUES ECH-CONFIG X25519-PRIVATE-KEY)."
+  (with-open-file (stream path :element-type '(unsigned-byte 8))
+    (let ((bytes (make-array (file-length stream)
+                             :element-type '(unsigned-byte 8))))
+      (read-sequence bytes stream)
+      (parse-ech-key-pem bytes))))
+
+(defun %write-pem-block (stream label bytes)
+  (let ((b64 (cl-base64:usb8-array-to-base64-string bytes)))
+    (format stream "-----BEGIN ~A-----~%" label)
+    (loop for start from 0 below (length b64) by 64
+          do (format stream "~A~%" (subseq b64 start (min (+ start 64)
+                                                          (length b64)))))
+    (format stream "-----END ~A-----~%" label)))
+
+(defun write-ech-key-pem (config private-key path)
+  "Write CONFIG and its 32-byte X25519 PRIVATE-KEY as an OpenSSL ECH PEM."
+  (unless (= (length private-key) +hpke-x25519-secret-length+)
+    (error "ECH private key is ~D bytes, expected 32" (length private-key)))
+  (let ((pkcs8 (concatenate
+                '(vector (unsigned-byte 8))
+                (vector #x30 #x2e #x02 #x01 #x00
+                        #x30 #x05 #x06 #x03 #x2b #x65 #x6e
+                        #x04 #x22 #x04 #x20)
+                private-key)))
+    (with-open-file (stream path :direction :output
+                                 :if-exists :supersede
+                                 :element-type '(unsigned-byte 8))
+      (let ((text (with-output-to-string (out)
+                    (%write-pem-block out "PRIVATE KEY" pkcs8)
+                    (%write-pem-block out "ECHCONFIG"
+                                      (serialize-ech-config-list
+                                       (list config))))))
+        (write-sequence (flexi-streams:string-to-octets
+                         text :external-format :ascii)
+                        stream)))))

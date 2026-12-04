@@ -695,3 +695,71 @@ BIO_meth_set-write-ex."
 (defcfun ("BN_bn2bin" bn-bn2bin) :int
   (bn :pointer)
   (to :pointer))
+
+;;; ---------------------------------------------------------------------------
+;;; Encrypted Client Hello (OpenSSL 4+)
+;;;
+;;; These symbols are absent from OpenSSL 3, so every call is late-bound and
+;;; only made after ECH-SUPPORTED-P has found the symbols.
+;;; ---------------------------------------------------------------------------
+
+(defcfun-late-bound ("OSSL_ECHSTORE_new" ossl-echstore-new) :pointer
+  (libctx :pointer)
+  (propq :pointer))
+
+(defcfun-late-bound ("OSSL_ECHSTORE_free" ossl-echstore-free) :void
+  (store :pointer))
+
+(defcfun-late-bound ("OSSL_ECHSTORE_read_echconfiglist"
+                     ossl-echstore-read-echconfiglist) :int
+  (store :pointer)
+  (input :pointer))
+
+(defcfun-late-bound ("OSSL_ECHSTORE_read_pem" ossl-echstore-read-pem) :int
+  (store :pointer)
+  (input :pointer)
+  (for-retry :int))
+
+(defcfun-late-bound ("SSL_CTX_set1_echstore" ssl-ctx-set1-echstore) :int
+  (ctx :pointer)
+  (store :pointer))
+
+(defcfun-late-bound ("SSL_ech_get1_status" ssl-ech-get1-status) :int
+  (ssl :pointer)
+  (inner-sni :pointer)
+  (outer-sni :pointer))
+
+(defcfun-late-bound ("SSL_ech_get1_retry_config"
+                     ssl-ech-get1-retry-config) :int
+  (ssl :pointer)
+  (retry-config :pointer)
+  (retry-config-len :pointer))
+
+(defcfun ("CRYPTO_free" crypto-free) :void
+  (ptr :pointer)
+  (file :pointer)
+  (line :int))
+
+(defcfun ("BIO_new_file" bio-new-file) bio
+  (filename :string)
+  (mode :string))
+
+(defcfun ("SSL_CTX_set_options" ssl-ctx-set-options-raw) :uint64
+  (ctx ssl-ctx)
+  (options :uint64))
+
+(defcfun-late-bound ("SSL_set1_ech_config_list" ssl-set1-ech-config-list) :int
+  (ssl :pointer)
+  (config-list :pointer)
+  (config-list-len :size))
+
+(defcfun ("SSL_set1_host" ssl-set1-host-raw) :int
+  (ssl ssl-pointer)
+  (hostname :string))
+
+(defcfun-late-bound ("SSL_get1_echstore" ssl-get1-echstore) :pointer
+  (ssl :pointer))
+
+(defcfun-late-bound ("OSSL_ECHSTORE_num_entries" ossl-echstore-num-entries) :int
+  (store :pointer)
+  (numentries :pointer))

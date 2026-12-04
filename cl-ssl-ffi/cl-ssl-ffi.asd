@@ -20,6 +20,7 @@
                              (:file "ffi")
                              (:file "init")
                              (:file "bio")
+                             (:file "ech")
                              (:file "context")
                              (:file "ssl")
                              (:file "streams")

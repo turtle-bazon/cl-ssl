@@ -54,10 +54,19 @@ algorithm; on 3.0.22 those names are rejected as expected.
 
 ## Encrypted Client Hello
 
-The unified `cl-ssl:make-tls-context` accepts `:ech-configs`,
-`:ech-server-configs`, `:ech-grease` and `:ech-enabled` for API parity, but the
-OpenSSL backend currently ignores them; ECH is implemented by the pure-Lisp
-backend only. `tls-ech-accepted-p` returns NIL here.
+ECH needs OpenSSL 4 or a build with the ECH API. The unified
+`cl-ssl:make-tls-context` accepts:
+
+- `:ech-configs` — client `ECHConfigList` bytes;
+- `:ech-key-files` — server ECH PEM files, the same files `openssl s_server
+  -ech_key` reads;
+- `:ech-grease` — set `SSL_OP_ECH_GREASE`.
+
+`tls-ech-status` returns OpenSSL's `SSL_ech_get1_status` value,
+`tls-ech-retry-config` returns the raw retry `ECHConfigList`, and
+`tls-ech-accepted-p` maps success/backend/bad-name to T. Asking for ECH on a
+build without the API is a hard error. `:ech-server-configs` is the
+pure-Lisp-native form; use `:ech-key-files` with this backend.
 
 ## Tests
 

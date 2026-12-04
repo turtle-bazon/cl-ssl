@@ -41,6 +41,8 @@ CTX should be an ssl-context object."
     (when (null-pointer-p ssl)
       (error 'ssl-connection-error
              :error-message "Failed to create SSL connection"))
+    (when (ssl-context-ech-config-list ctx)
+      (ssl-set-ech-config-list ssl (ssl-context-ech-config-list ctx)))
     (make-instance 'ssl-connection
                    :pointer ssl
                    :context ctx)))
@@ -361,10 +363,16 @@ client that leaves it out gets whatever the listener's default is.  Returns
 T when OpenSSL accepted the name."
   (when (and conn hostname (plusp (length hostname)))
     (cffi:with-foreign-string (name hostname)
-      (= 1 (ssl-ctrl (ssl-connection-pointer conn)
-                     +ssl-ctrl-set-tlsext-hostname+
-                     +tlsext-nametype-host-name+
-                     name)))))
+      (let ((sni (= 1 (ssl-ctrl (ssl-connection-pointer conn)
+                                +ssl-ctrl-set-tlsext-hostname+
+                                +tlsext-nametype-host-name+
+                                name))))
+        ;; ECH needs the expected name on the verification parameters too:
+        ;; the inner ClientHello's SNI alone is not the name OpenSSL compares
+        ;; the certificate against.
+        (ignore-errors
+          (ssl-set1-host-raw (ssl-connection-pointer conn) hostname))
+        sni))))
 
 (defvar *servername-providers* (cl-cht:make-cht :test 'eql :size 64 :mode :auto)
   "SNI provider per SSL_CTX pointer, so one process can serve several names.

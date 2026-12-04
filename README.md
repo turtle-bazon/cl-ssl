@@ -124,8 +124,11 @@ for the next connection. With no usable retry config, retry with
 reports the server's retry configs.
 
 ECH configurations are caller-supplied, so a stale configuration can also be
-replaced by fetching a fresh HTTPS record. The OpenSSL FFI backend accepts the
-same `:ech-configs` keyword for API parity but does not implement ECH.
+replaced by fetching a fresh HTTPS record. On OpenSSL 4 the FFI backend also
+implements ECH: `:ech-configs` takes the same raw `ECHConfigList`, server
+keys are loaded from OpenSSL ECH PEM files with `:ech-key-files`, and
+`tls-ech-status` / `tls-ech-retry-config` report the OpenSSL result. On an
+OpenSSL build without the ECH API, asking for ECH is a hard error.
 
 Interop was verified against `crypto.cloudflare.com`: TLS 1.3 completed with
 peer verification and the server accepted ECH.

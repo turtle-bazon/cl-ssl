@@ -16,6 +16,14 @@
   cipher-suites
   groups
   sigalgs
+  ech-config-list
+  ech-key-files
+  ech-grease
+  (ech-enabled t)
+  ech-status
+  ech-accepted
+  ech-retry-config
+  max-early-data
   alpn-protocols
   negotiated-alpn
   verify-mode
@@ -44,6 +52,13 @@
    :verify-mode :none
    :session-cache (make-hash-table :test (quote equal))))
 
+(defun %ffi-ech-config-bytes (configs)
+  "Normalize an ECHConfigList or a list of parsed configs to raw bytes."
+  (cond ((null configs) nil)
+        ((typep configs '(vector (unsigned-byte 8))) configs)
+        ((listp configs) (cl-ssl.ech:serialize-ech-config-list configs))
+        (t configs)))
+
 (defun make-tls-context (&key certificate private-key
                               protocols
                               min-version max-version
@@ -53,12 +68,24 @@
                               servername-provider
                               session-cache method
                               ech-configs ech-server-configs ech-grease
-                              ech-enabled)
-  ;; The OpenSSL backend does not expose ECH yet.  Accept the keywords so a
-  ;; caller can share its context-building code with the pure-Lisp backend.
-  (declare (ignore method ech-configs ech-server-configs ech-grease
-                   ech-enabled))
-  (let* ((protocols (or (when (or min-version max-version)
+                              ech-key-files max-early-data (ech-enabled t))
+  (declare (ignore method))
+  (when (and ech-server-configs (not ech-key-files))
+    (error 'tls-error
+           :message
+           "The OpenSSL backend loads ECH server keys from PEM files; use :ECH-KEY-FILES"))
+  (when (and ech-enabled
+             (or ech-configs ech-key-files ech-grease)
+             (not (cl-ssl-ffi:ech-supported-p)))
+    (error 'tls-error
+           :message
+           "This OpenSSL build does not provide the ECH API; OpenSSL 4 or later is required"))
+  (let* ((ech-key-files
+           (cond ((null ech-key-files) nil)
+                 ((or (stringp ech-key-files) (pathnamep ech-key-files))
+                  (list ech-key-files))
+                 (t ech-key-files)))
+         (protocols (or (when (or min-version max-version)
                           (let ((mn (cond ((keywordp min-version)
                                            (case min-version (:tls-1.0 #x0301) (:tls-1.1 #x0302)
                                                              (:tls-1.2 #x0303) (:tls-1.3 #x0304) (t #x0303)))
@@ -77,6 +104,12 @@
               :cipher-suites (when cipher-suites (copy-list cipher-suites))
               :groups groups
               :sigalgs sigalgs
+              :ech-config-list (when ech-enabled
+                                 (%ffi-ech-config-bytes ech-configs))
+              :ech-key-files (when ech-enabled ech-key-files)
+              :ech-grease (and ech-enabled ech-grease)
+              :ech-enabled ech-enabled
+              :max-early-data max-early-data
               :alpn-protocols (when alpn-protocols (copy-list alpn-protocols))
               :hostname hostname
               :verify-mode (or verify-mode :none)
@@ -113,6 +146,14 @@ points at the shared SSL_CTX."
               :cipher-suites (copy-list (tls-context-cipher-suites template))
               :groups (tls-context-groups template)
               :sigalgs (tls-context-sigalgs template)
+              :ech-config-list (tls-context-ech-config-list template)
+              :ech-key-files (tls-context-ech-key-files template)
+              :ech-grease (tls-context-ech-grease template)
+              :ech-enabled (tls-context-ech-enabled template)
+              :ech-status (tls-context-ech-status template)
+              :ech-accepted (tls-context-ech-accepted template)
+              :ech-retry-config (tls-context-ech-retry-config template)
+              :max-early-data (tls-context-max-early-data template)
               :alpn-protocols (copy-list (tls-context-alpn-protocols template))
               :verify-mode (tls-context-verify-mode template)
               :ca-certificates (tls-context-ca-certificates template)
@@ -152,6 +193,9 @@ points at the shared SSL_CTX."
                      :alpn-protocols (tls-context-alpn-protocols ctx)
                      :groups (tls-context-groups ctx)
                      :sigalgs (tls-context-sigalgs ctx)
+                     :ech-config-list (tls-context-ech-config-list ctx)
+                     :ech-key-files (tls-context-ech-key-files ctx)
+                     :ech-grease (tls-context-ech-grease ctx)
                      :ca-file ca-file
                      :ca-path ca-path)))
       (setf (tls-context-ffi-ctx ctx) ffi-ctx)
@@ -186,9 +230,14 @@ points at the shared SSL_CTX."
       (when (tls-context-protocols ctx)
         (multiple-value-bind (min max) (protocols->min-max-version (tls-context-protocols ctx))
           (ignore-errors (cl-ssl-ffi:context-set-min-version ffi-ctx min))
-          (when (and *max-early-data* (plusp *max-early-data*))
-            (ignore-errors (cl-ssl-ffi:ssl-ctx-set-max-early-data ffi-ctx *max-early-data*)))
           (ignore-errors (cl-ssl-ffi:context-set-max-version ffi-ctx max))))
+      ;; Per-context early-data limit, with the old global as a default for
+      ;; callers that have not moved to the keyword yet.
+      (let ((max-early-data (or (tls-context-max-early-data ctx)
+                                *max-early-data*)))
+        (when (and max-early-data (plusp max-early-data))
+          (ignore-errors
+            (cl-ssl-ffi:ssl-ctx-set-max-early-data ffi-ctx max-early-data))))
       ;; Apply cipher suites (best effort; ffi may not expose setter for TLS1.3 ciphersuites)
       (when (tls-context-cipher-suites ctx)
         (let ((str (cipher-suites->openssl-string (tls-context-cipher-suites ctx))))
@@ -297,6 +346,33 @@ are paths, so a concurrent table covers the sharing without a global lock.")
             ((and acc (fboundp acc) cls (typep stream cls)) (funcall acc stream))
             (t nil)))))))
 
+(defun %note-ech (ctx)
+  "Record OpenSSL's ECH result on CTX."
+  (when (cl-ssl-ffi:ech-supported-p)
+    (let ((conn (tls-context-ffi-conn ctx)))
+      (when conn
+        (let ((status (cl-ssl-ffi:ssl-ech-status conn)))
+          (setf (tls-context-ech-status ctx) status
+                (tls-context-ech-accepted ctx)
+                (not (null (cl-ssl-ffi:ssl-ech-accepted-p conn)))
+                (tls-context-ech-retry-config ctx)
+                (cl-ssl-ffi:ssl-ech-retry-config conn)))))))
+
+(defun %maybe-signal-ech-rejected (ctx role)
+  "Signal TLS-ECH-REJECTED after a client handshake OpenSSL marks rejected."
+  (when (and (eq role :client)
+             (tls-context-ech-config-list ctx)
+             (member (tls-context-ech-status ctx)
+                     (list cl-ssl:+tls-ech-status-failed+
+                           cl-ssl:+tls-ech-status-not-tried+)))
+    (let ((raw (tls-context-ech-retry-config ctx)))
+      (error 'tls-ech-rejected
+             :public-name nil
+             :retry-configs
+             (when raw
+               (ignore-errors
+                 (cl-ssl.ech:parse-ech-config-list raw)))))))
+
 (defun tls-handshake (ctx stream &optional (role :server))
   (setf (tls-context-stream ctx) stream)
   (let* ((method (if (eq role :server) :server :client))
@@ -335,6 +411,8 @@ are paths, so a concurrent table covers the sharing without a global lock.")
     (let ((cipher-str (cl-ssl-ffi:ssl-get-cipher conn)))
       (setf (tls-context-negotiated-cipher ctx)
             (or (cipher-suite-id cipher-str) cipher-str)))
+    (%note-ech ctx)
+    (%maybe-signal-ech-rejected ctx role)
     ctx))
 
 (defun tls-close (ctx)
@@ -825,6 +903,8 @@ the buffered stream around each step, which keeps the SSL cursor in OpenSSL."
         (cond
           ((= result 1)
            (%note-negotiated ctx)
+           (%note-ech ctx)
+           (%maybe-signal-ech-rejected ctx role)
            (finish :done))
           ((zerop result)
            (error 'tls-handshake-error :message "TLS handshake failed"))
@@ -1036,28 +1116,20 @@ well as the leaf."
                       ((= rc -1) :want-write)
                       (t :error)))))))
 
-;;; ECH API parity.  The pure-Lisp backend can offer ECH; the OpenSSL backend
-;;; ignores the configuration and never reports acceptance.
+;;; ECH API parity.  The OpenSSL backend stores the client ECHConfigList or
+;;; the server ECH PEM key files and reports OpenSSL's ECH status.
 (defun tls-context-ech-configs (ctx)
-  (declare (ignore ctx))
-  nil)
+  (tls-context-ech-config-list ctx))
 
 (defun tls-context-ech-server-configs (ctx)
   (declare (ignore ctx))
   nil)
 
-(defun tls-context-ech-enabled (ctx)
-  (declare (ignore ctx))
-  nil)
+(defun tls-ech-status (ctx)
+  (tls-context-ech-status ctx))
 
-(defun tls-context-ech-grease (ctx)
-  (declare (ignore ctx))
-  nil)
-
-(defun tls-context-ech-accepted (ctx)
-  (declare (ignore ctx))
-  nil)
+(defun tls-ech-retry-config (ctx)
+  (tls-context-ech-retry-config ctx))
 
 (defun tls-ech-accepted-p (ctx)
-  (declare (ignore ctx))
-  nil)
+  (not (null (tls-context-ech-accepted ctx))))

@@ -37,6 +37,7 @@
            #:ssl-context-pointer
            #:ssl-context-freed-p
            #:ssl-context-method
+           #:ssl-context-ech-config-list
            #:with-ssl-context
 
            ;; Context options
@@ -110,6 +111,25 @@
            #:ssl-ctx-set-max-early-data
            #:ssl-read-early-data
            #:ssl-write-early-data)
+
+  ;; Encrypted Client Hello
+  (:export #:ech-supported-p
+           #:context-set-ech-config-list
+           #:ssl-set-ech-config-list
+           #:context-set-ech-key-files
+           #:context-set-ech-grease
+           #:ssl-ech-status
+           #:ssl-ech-retry-config
+           #:ssl-ech-accepted-p
+           #:+ssl-op-ech-grease+
+           #:+ssl-ech-status-success+
+           #:+ssl-ech-status-grease+
+           #:+ssl-ech-status-grease-ech+
+           #:+ssl-ech-status-backend+
+           #:+ssl-ech-status-failed+
+           #:+ssl-ech-status-not-tried+
+           #:+ssl-ech-status-bad-name+
+           #:+ssl-ech-status-not-configured+)
 
   ;; BIO (for custom I/O)
   (:export #:bio-new

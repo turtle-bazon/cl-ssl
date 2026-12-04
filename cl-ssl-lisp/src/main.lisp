@@ -611,7 +611,9 @@ and the decoded hello, and is the part of READ-CLIENT-HELLO that does not read,
 so a caller that assembles the hello itself can use it too."
   ;; A server context may serve more than one connection; ECH state from the
   ;; previous ClientHello must not leak into this one.
-  (setf (cl-ssl.handshake::handshake-state-ech-config hs-state) nil
+  (setf (tls-context-ech-status ctx) +tls-ech-status-not-configured+
+        (tls-context-ech-retry-config-list ctx) nil
+        (cl-ssl.handshake::handshake-state-ech-config hs-state) nil
         (cl-ssl.handshake::handshake-state-ech-hpke-context hs-state) nil
         (cl-ssl.handshake::handshake-state-ech-inner-message hs-state) nil
         (cl-ssl.handshake::handshake-state-ech-inner-random hs-state) nil
@@ -641,13 +643,15 @@ so a caller that assembles the hello itself can use it too."
                   (cl-ssl.handshake::handshake-state-ech-offered-p hs-state) t
                   (cl-ssl.handshake::handshake-state-ech-rejected-p hs-state)
                   nil
+                  (tls-context-ech-status ctx) +tls-ech-status-success+
                   (cl-ssl.handshake::handshake-state-ech-public-name hs-state)
                   (cl-ssl.ech:ech-config-contents-public-name
                    (cl-ssl.ech:ech-config-contents (getf ech :config)))))
           (when (getf client-hello :ech-outer)
             (setf (cl-ssl.handshake::handshake-state-ech-offered-p hs-state) t
                   (cl-ssl.handshake::handshake-state-ech-rejected-p hs-state)
-                  t)))
+                  t
+                  (tls-context-ech-status ctx) +tls-ech-status-failed+)))
     (cl-ssl.handshake:append-handshake-message hs-state payload)
     ;; SNI is read from the ClientHello before the certificate is chosen.
     ;; The provider answers with the material for this name; a NIL answer
@@ -906,7 +910,8 @@ is known by then."
             (cl-ssl.handshake::handshake-state-ech-public-name hs-state)
             (cl-ssl.handshake::handshake-state-ech-rejected-p hs-state) t
             (cl-ssl.handshake::handshake-state-ech-accepted hs-state) nil
-            (tls-context-ech-accepted ctx) nil)
+            (tls-context-ech-accepted ctx) nil
+            (tls-context-ech-status ctx) +tls-ech-status-failed+)
       t)))
 
 (defun tls-client-check-ech-server-hello (hs-state payload sh-data ctx)
@@ -929,7 +934,8 @@ is known by then."
                  (cl-ssl.crypto::constant-time-equalp actual expected))
             (progn
               (setf (cl-ssl.handshake::handshake-state-ech-accepted hs-state) t
-                    (tls-context-ech-accepted ctx) t)
+                    (tls-context-ech-accepted ctx) t
+                    (tls-context-ech-status ctx) +tls-ech-status-success+)
               t)
             (if (cl-ssl.handshake::handshake-state-ech-accepted hs-state)
                 ;; The HRR already confirmed acceptance; a final ServerHello
@@ -947,7 +953,8 @@ The first outer hello is already on the state; put it in the transcript and
 build the second hello without ECH, because the client-facing server has
 already said it will not decrypt the extension."
   (tls-client-ech-switch-to-outer hs-state payload ctx)
-  (setf (cl-ssl.handshake::handshake-state-ech-config hs-state) nil)
+  (setf (cl-ssl.handshake::handshake-state-ech-config hs-state) nil
+        (tls-context-ech-status ctx) +tls-ech-status-failed+)
   nil)
 
 (defun tls-client-check-ech-hrr (hs-state payload sh-data ctx)
@@ -1085,6 +1092,8 @@ an already parsed list.  This implementation deliberately disables PSK when
 ECH is active: the outer ClientHello needs GREASE PSK, and a full handshake is
 safer than advertising a real identity in the clear."
   (setf (tls-context-ech-accepted ctx) nil
+        (tls-context-ech-status ctx) +tls-ech-status-not-configured+
+        (tls-context-ech-retry-config-list ctx) nil
         (cl-ssl.handshake::handshake-state-ech-config hs-state) nil
         (cl-ssl.handshake::handshake-state-ech-cipher-suite hs-state) nil
         (cl-ssl.handshake::handshake-state-ech-hpke-context hs-state) nil
@@ -1108,7 +1117,8 @@ safer than advertising a real identity in the clear."
       (multiple-value-bind (config suite)
           (cl-ssl.ech:select-ech-config configs)
         (if config
-            (setf (cl-ssl.handshake::handshake-state-ech-config hs-state)
+            (setf (tls-context-ech-status ctx) +tls-ech-status-not-tried+
+                  (cl-ssl.handshake::handshake-state-ech-config hs-state)
                   config
                   (cl-ssl.handshake::handshake-state-ech-cipher-suite hs-state)
                   suite
@@ -1120,8 +1130,9 @@ safer than advertising a real identity in the clear."
                   (cl-ssl.handshake::handshake-state-tls13-psk-offered hs-state)
                   nil)
             (when (tls-context-ech-grease ctx)
-              (setf (cl-ssl.handshake::handshake-state-ech-grease hs-state)
-                    t)))))))
+              (setf (cl-ssl.handshake::handshake-state-ech-grease hs-state) t
+                    (tls-context-ech-status ctx)
+                    +tls-ech-status-grease+)))))))
 
 (defun apply-hrr-transcript-fixup (hs-state)
   "Replace ClientHello1 in the transcript with the synthetic message_hash
@@ -1353,11 +1364,15 @@ the server's retry configurations when it supplied usable ones.  RFC 9849
 asks the client to send the ech_required alert before it gives up."
   (when (cl-ssl.handshake::handshake-state-ech-rejected-p hs-state)
     (ignore-errors (%tls-send-alert ctx 2 +alert-ech-required+))
-    (error 'tls-ech-rejected
-           :public-name
-           (cl-ssl.handshake::handshake-state-ech-public-name hs-state)
-           :retry-configs
-           (tls-client-usable-ech-retry-configs hs-state))))
+    (let ((configs (tls-client-usable-ech-retry-configs hs-state)))
+      (setf (tls-context-ech-status ctx) +tls-ech-status-failed+
+            (tls-context-ech-retry-config-list ctx)
+            (when configs
+              (cl-ssl.ech:serialize-ech-config-list configs)))
+      (error 'tls-ech-rejected
+             :public-name
+             (cl-ssl.handshake::handshake-state-ech-public-name hs-state)
+             :retry-configs configs))))
 
 (defun %client-step-tls13 (phase ctx stream)
   "The TLS 1.3 client messages, in the order RFC 8446 has them.

@@ -36,6 +36,7 @@
                               servername-provider
                               session-cache method
                               ech-configs ech-server-configs ech-grease
+                              ech-key-files max-early-data
                               (ech-enabled t))
   "Unified make-tls-context for lisp backend. Accepts superset of keys
 from both backends; extra keys (ca-file, ca-path, groups, sigalgs, method)
@@ -71,6 +72,8 @@ range; when given, they override PROTOCOLS."
               :ech-configs ech-configs
               :ech-server-configs ech-server-configs
               :ech-grease ech-grease
+              :ech-key-files ech-key-files
+              :max-early-data max-early-data
               :ech-enabled ech-enabled)))
     ;; FFI compat: ca-file / ca-path as additional CA locations
     (when ca-file

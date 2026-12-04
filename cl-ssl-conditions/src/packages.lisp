@@ -10,4 +10,13 @@
    #:tls-need-more-input
    #:tls-need-more-input-stream
    #:tls-peer-closed
-   #:tls-peer-closed-what))
+   #:tls-peer-closed-what
+   ;; Shared ECH status values, matching OpenSSL's SSL_ech_get1_status.
+   #:+tls-ech-status-success+
+   #:+tls-ech-status-grease+
+   #:+tls-ech-status-grease-ech+
+   #:+tls-ech-status-backend+
+   #:+tls-ech-status-failed+
+   #:+tls-ech-status-not-tried+
+   #:+tls-ech-status-bad-name+
+   #:+tls-ech-status-not-configured+))

@@ -62,6 +62,18 @@
           (list (list :config config :private-key private-key)))
     ctx))
 
+(defun test-ech-server-context-from-file (config private-key)
+  (let ((path (merge-pathnames "cl-ssl-ech-server-test.pem"
+                               (uiop:temporary-directory))))
+    (unwind-protect
+         (progn
+           (cl-ssl.ech:write-ech-key-pem config private-key path)
+           (cl-ssl:make-tls-context
+            :certificate (namestring (cert-file "server-cert.pem"))
+            :private-key (namestring (cert-file "server-key.pem"))
+            :ech-key-files (list path)))
+      (ignore-errors (delete-file path)))))
+
 (defun test-ech-client-context (config hostname)
   (let ((ctx (make-client-context :hostname hostname :verify t)))
     (setf (cl-ssl:tls-context-ech-configs ctx) (list config))
@@ -344,7 +356,9 @@ Returns a plist describing what the test saw."
                       (cl-ssl:tls-ech-rejected-public-name condition)
                       "localhost")
                      (null (cl-ssl:tls-ech-rejected-retry-configs condition))
-                     (not (cl-ssl:tls-ech-accepted-p client-ctx))))))))))
+                     (not (cl-ssl:tls-ech-accepted-p client-ctx))
+                     (eql (cl-ssl:tls-ech-status client-ctx)
+                          cl-ssl:+tls-ech-status-failed+)))))))))
 
   (funcall check "ECH rejection authenticates the public name before reporting"
     (lambda ()
@@ -379,7 +393,9 @@ Returns a plist describing what the test saw."
                       (cl-ssl:tls-ech-rejected-public-name condition)
                       "localhost")
                      (null (cl-ssl:tls-ech-rejected-retry-configs condition))
-                     (not (cl-ssl:tls-ech-accepted-p client-ctx)))))))))))
+                     (not (cl-ssl:tls-ech-accepted-p client-ctx))
+                     (eql (cl-ssl:tls-ech-status client-ctx)
+                          cl-ssl:+tls-ech-status-failed+))))))))))
 
 (defun run-ech-server-tests (check)
   (funcall check "ECH server accepts a decryptable ClientHelloOuter"
@@ -395,7 +411,34 @@ Returns a plist describing what the test saw."
                  (lambda () (test-ech-client-context config "localhost")))
            (lambda (stream ctx)
              (declare (ignore stream))
-             (setf accepted (cl-ssl:tls-ech-accepted-p ctx))
+             (setf accepted
+                   (and (cl-ssl:tls-ech-accepted-p ctx)
+                        (eql (cl-ssl:tls-ech-status ctx)
+                             cl-ssl:+tls-ech-status-success+)))
+             accepted)
+           (lambda (stream ctx)
+             (declare (ignore stream ctx))
+             nil))
+          accepted))))
+
+  (funcall check "ECH server accepts from an OpenSSL ECH PEM key file"
+    (lambda ()
+      (multiple-value-bind (config private-key)
+          (cl-ssl.ech:generate-ech-config
+           "public.example" :maximum-name-length 32)
+        (let ((accepted nil))
+          (e2e-run
+           (list :server-context-fn
+                 (lambda ()
+                   (test-ech-server-context-from-file config private-key))
+                 :client-context-fn
+                 (lambda () (test-ech-client-context config "localhost")))
+           (lambda (stream ctx)
+             (declare (ignore stream))
+             (setf accepted
+                   (and (cl-ssl:tls-ech-accepted-p ctx)
+                        (eql (cl-ssl:tls-ech-status ctx)
+                             cl-ssl:+tls-ech-status-success+)))
              accepted)
            (lambda (stream ctx)
              (declare (ignore stream ctx))
@@ -416,7 +459,10 @@ Returns a plist describing what the test saw."
                  (lambda () (test-ech-client-context config "localhost")))
            (lambda (stream ctx)
              (declare (ignore stream))
-             (setf accepted (cl-ssl:tls-ech-accepted-p ctx))
+             (setf accepted
+                   (and (cl-ssl:tls-ech-accepted-p ctx)
+                        (eql (cl-ssl:tls-ech-status ctx)
+                             cl-ssl:+tls-ech-status-success+)))
              accepted)
            (lambda (stream ctx)
              (declare (ignore stream ctx))
@@ -463,7 +509,9 @@ Returns a plist describing what the test saw."
                         (cl-ssl.ech:ech-config-contents-public-name
                          (cl-ssl.ech:ech-config-contents (first retry)))
                         "public.example")
-                       (not (cl-ssl:tls-ech-accepted-p client-ctx)))))))))))
+                       (not (cl-ssl:tls-ech-accepted-p client-ctx))
+                     (eql (cl-ssl:tls-ech-status client-ctx)
+                          cl-ssl:+tls-ech-status-failed+))))))))))
 
   (funcall check "ECH server rejection over HRR returns retry configs"
     (lambda ()
@@ -506,7 +554,9 @@ Returns a plist describing what the test saw."
                         (cl-ssl.ech:ech-config-contents-public-name
                          (cl-ssl.ech:ech-config-contents (first retry)))
                         "public.example")
-                       (not (cl-ssl:tls-ech-accepted-p client-ctx))))))))))))
+                       (not (cl-ssl:tls-ech-accepted-p client-ctx))
+                     (eql (cl-ssl:tls-ech-status client-ctx)
+                          cl-ssl:+tls-ech-status-failed+)))))))))))
 
 (defun test-hello-body (session-id random extensions)
   (let ((state (cl-ssl.handshake::make-handshake-state
@@ -608,7 +658,9 @@ Returns a plist describing what the test saw."
                       (<= 128 (length (getf decoded :payload)) 255)
                       (not (cl-ssl.handshake::handshake-state-ech-offered-p
                             state))
-                      (not (cl-ssl:tls-ech-accepted-p ctx)))))))))
+                      (not (cl-ssl:tls-ech-accepted-p ctx))
+                      (eql (cl-ssl:tls-ech-status ctx)
+                           cl-ssl:+tls-ech-status-grease+))))))))
 
   (funcall check "GREASE ECH does not disturb a normal handshake"
     (lambda ()
@@ -629,3 +681,27 @@ Returns a plist describing what the test saw."
            (declare (ignore stream ctx))
            nil))
         (not accepted)))))
+
+(defun run-ech-key-file-tests (check)
+  (funcall check "OpenSSL ECH PEM key files round-trip through the pure backend"
+    (lambda ()
+      (multiple-value-bind (config private-key)
+          (cl-ssl.ech:generate-ech-config
+           "public.example" :maximum-name-length 32)
+        (let ((path (merge-pathnames "cl-ssl-ech-test.pem"
+                                     (uiop:temporary-directory))))
+          (unwind-protect
+               (progn
+                 (cl-ssl.ech:write-ech-key-pem config private-key path)
+                 (multiple-value-bind (parsed-config parsed-key)
+                     (cl-ssl.ech:parse-ech-key-file path)
+                   (and parsed-config
+                        (equalp (cl-ssl.ech:serialize-ech-config parsed-config)
+                                (cl-ssl.ech:serialize-ech-config config))
+                        (equalp parsed-key private-key)
+                        (let ((ctx (cl-ssl:make-tls-context
+                                    :ech-key-files (list path))))
+                          (= (length
+                              (cl-ssl:tls-context-ech-server-configs ctx))
+                             1)))))
+            (ignore-errors (delete-file path))))))))
