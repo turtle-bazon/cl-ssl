@@ -14,6 +14,8 @@
   private-key-plist
   protocols
   cipher-suites
+  groups
+  sigalgs
   alpn-protocols
   negotiated-alpn
   verify-mode
@@ -45,7 +47,8 @@
 (defun make-tls-context (&key certificate private-key
                               protocols
                               min-version max-version
-                              cipher-suites alpn-protocols hostname
+                              cipher-suites groups sigalgs
+                              alpn-protocols hostname
                               verify-mode ca-certificates ca-file ca-path
                               servername-provider
                               session-cache method)
@@ -67,6 +70,8 @@
          (ctx (%make-tls-context-ffi
               :protocols (copy-list protocols)
               :cipher-suites (when cipher-suites (copy-list cipher-suites))
+              :groups groups
+              :sigalgs sigalgs
               :alpn-protocols (when alpn-protocols (copy-list alpn-protocols))
               :hostname hostname
               :verify-mode (or verify-mode :none)
@@ -101,6 +106,8 @@ points at the shared SSL_CTX."
   (let ((ctx (%make-tls-context-ffi
               :protocols (copy-list (tls-context-protocols template))
               :cipher-suites (copy-list (tls-context-cipher-suites template))
+              :groups (tls-context-groups template)
+              :sigalgs (tls-context-sigalgs template)
               :alpn-protocols (copy-list (tls-context-alpn-protocols template))
               :verify-mode (tls-context-verify-mode template)
               :ca-certificates (tls-context-ca-certificates template)
@@ -138,6 +145,8 @@ points at the shared SSL_CTX."
                      :method method
                      :verify-mode verify
                      :alpn-protocols (tls-context-alpn-protocols ctx)
+                     :groups (tls-context-groups ctx)
+                     :sigalgs (tls-context-sigalgs ctx)
                      :ca-file ca-file
                      :ca-path ca-path)))
       (setf (tls-context-ffi-ctx ctx) ffi-ctx)

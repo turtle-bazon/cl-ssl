@@ -59,9 +59,10 @@ certificates and `CertificateVerify` signatures. PKCS#8 private keys carrying
 the 32-byte FIPS 204 seed are expanded on load, and the certificate generator
 can create self-signed ML-DSA-65 certificates from a key pair.
 
-The OpenSSL FFI backend inherits whatever post-quantum groups and signatures
-the loaded OpenSSL build provides; its current API does not expose explicit
-group or signature-scheme selection.
+The OpenSSL FFI backend accepts explicit `:groups` and `:sigalgs` lists, so a
+deployment can require X25519MLKEM768, ML-DSA-65 or a classical fallback. The
+names and their availability depend on the loaded OpenSSL build; OpenSSL 3.5/4
+provides the PQ names, and a misspelled or unsupported name is a hard error.
 
 ## Quick start
 

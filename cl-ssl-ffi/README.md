@@ -33,6 +33,21 @@ the unified `CL-SSL` API:
 
 The native `CL-SSL-FFI` package remains available for lower-level work.
 
+## Groups and signature algorithms
+
+`make-ssl-context` and the unified `cl-ssl:make-tls-context` accept `:groups`
+and `:sigalgs`. Values are OpenSSL colon-separated lists or Lisp lists:
+
+```common-lisp
+(cl-ssl:make-tls-context
+  :groups "X25519MLKEM768:X25519:P-256"
+  :sigalgs "mldsa65:ECDSA+SHA256:rsa_pss_rsae_sha256")
+```
+
+The names are OpenSSL's, so availability depends on the loaded build:
+OpenSSL 3.5/4 knows the ML-KEM and ML-DSA names; older builds reject them.
+A misspelled or unsupported name is a hard error, not a silent fallback.
+
 ## Tests
 
 From the repository root, with no network access required:

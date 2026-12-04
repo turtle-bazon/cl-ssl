@@ -30,17 +30,21 @@
 (defun %unified-make-tls-context (&key certificate private-key
                               protocols
                               min-version max-version
-                              cipher-suites alpn-protocols hostname
+                              cipher-suites groups sigalgs
+                              alpn-protocols hostname
                               verify-mode ca-certificates ca-file ca-path
                               servername-provider
                               session-cache method)
   "Unified make-tls-context for lisp backend. Accepts superset of keys
-from both backends; extra keys (ca-file, ca-path, method) are mapped.
+from both backends; extra keys (ca-file, ca-path, groups, sigalgs, method)
+are accepted for API parity. The pure-Lisp backend always offers
+X25519MLKEM768 plus the classical groups; GROUPS/SIGALGS are FFI-only
+controls.
 
 PROTOCOLS is a list of keywords (:tls-1.2 :tls-1.3). Alternatively,
 MIN-VERSION and MAX-VERSION (keywords or version integers) select the
 range; when given, they override PROTOCOLS."
-  (declare (ignore method))
+  (declare (ignore method groups sigalgs))
   (let* ((protocols (or (when (or min-version max-version)
                           (let ((mn (cond ((keywordp min-version)
                                            (case min-version (:tls-1.0 #x0301) (:tls-1.1 #x0302)

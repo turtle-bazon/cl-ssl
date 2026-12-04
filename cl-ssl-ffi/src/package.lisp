@@ -49,6 +49,8 @@
            #:context-set-certificate-chain-file
            #:context-set-private-key-file
            #:context-set-alpn-protocols
+           #:context-set-groups
+           #:context-set-sigalgs
            #:context-set-servername-provider
 
             ;; Version constants

@@ -446,6 +446,10 @@ BIO_meth_set-write-ex."
   (protos :pointer)
   (protoslen :unsigned-int))
 
+;; SSL_CTX_set1_groups_list and SSL_CTX_set1_sigalgs_list are C macros over
+;; SSL_CTX_ctrl (commands 92 and 98), not exported symbols. CONTEXT.LISP
+;; calls SSL-CTX-CTRL directly so this works on every OpenSSL 1.1.1+ build.
+
 ;; SSL_CTX_set_tlsext_servername_callback is a macro over this function:
 ;; its third argument is a plain function pointer, so a CFFI :pointer is the
 ;; right type.  The callback runs while the ClientHello is parsed, before

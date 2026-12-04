@@ -95,6 +95,44 @@
     (context-set-alpn-protocols ctx '("h2" "http/1.1"))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Post-quantum group and signature controls
+;;; ---------------------------------------------------------------------------
+
+(test context-set-groups
+  "Set known TLS groups and reject an unknown name."
+  (with-ssl-context (ctx :method :client)
+    (is (context-set-groups ctx "X25519"))
+    (is (context-set-groups ctx "P-256"))
+    (is (context-set-groups ctx '("X25519" "P-256")))
+    (is (not (context-set-groups ctx "definitely-not-a-group")))))
+
+(test context-set-sigalgs
+  "Set known signature algorithms and reject an unknown name."
+  (with-ssl-context (ctx :method :client)
+    (is (context-set-sigalgs ctx "ECDSA+SHA256"))
+    (is (context-set-sigalgs ctx "rsa_pss_rsae_sha256"))
+    (is (not (context-set-sigalgs ctx "definitely-not-a-sigalg")))))
+
+(test make-context-with-groups-and-sigalgs
+  "Context creation applies the group and signature-algorithm lists."
+  (let ((ctx (make-ssl-context :method :client
+                               :groups "X25519:P-256"
+                               :sigalgs "ECDSA+SHA256")))
+    (is (not (null ctx)))
+    (free-ssl-context ctx)))
+
+(test make-context-with-invalid-group-signals
+  "A misspelled group is a hard error, not a silent fallback."
+  (signals ssl-context-error
+    (make-ssl-context :method :client :groups "definitely-not-a-group")))
+
+(test context-set-pq-group
+  "X25519MLKEM768 is accepted on an OpenSSL that knows the name."
+  (with-ssl-context (ctx :method :client)
+    (when (>= (openssl-version-num) #x30500000)
+      (is (context-set-groups ctx "X25519MLKEM768")))))
+
+;;; ---------------------------------------------------------------------------
 ;;; BIO on 1.1.0+
 ;;; ---------------------------------------------------------------------------
 

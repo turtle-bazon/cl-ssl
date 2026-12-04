@@ -45,14 +45,18 @@
                                private-key-file
                                ca-file
                                ca-path
-                               alpn-protocols)
+                               alpn-protocols
+                               groups
+                               sigalgs)
   "Create and return a new SSL context.
 METHOD is one of :CLIENT, :SERVER, or :GENERIC.
 MIN-VERSION and MAX-VERSION are protocol version constants (e.g., +TLS1-2-VERSION+).
 VERIFY-NAME is the verification mode (e.g., +VERIFY-PEER+).
 CERTIFICATE-FILE and PRIVATE-KEY-FILE are paths to the certificate and key files.
 CA-FILE and CA-PATH specify CA certificate locations.
-ALPN-PROTOCOLS is a list of protocol strings (e.g., (\"h2\" \"http/1.1\"))."
+ALPN-PROTOCOLS is a list of protocol strings (e.g., (\"h2\" \"http/1.1\")).
+GROUPS and SIGALGS are OpenSSL colon-separated lists (or Lisp lists); an
+unsupported name is an error."
   (ensure-initialized)
   (let* ((ssl-method (case method
                        (:client (tls-client-method))
@@ -94,6 +98,22 @@ ALPN-PROTOCOLS is a list of protocol strings (e.g., (\"h2\" \"http/1.1\"))."
           ;; Set ALPN protocols
           (when alpn-protocols
             (context-set-alpn-protocols result alpn-protocols))
+
+          ;; Set the TLS group and signature-algorithm lists. A name the
+          ;; loaded OpenSSL does not know is a hard error, not a silent
+          ;; fallback: a deployment that asked for PQ must not end up with
+          ;; X25519 because of a typo.
+          (when groups
+            (unless (context-set-groups result groups)
+              (error 'ssl-context-error
+                     :error-message
+                     (format nil "Failed to set TLS groups: ~A" groups))))
+          (when sigalgs
+            (unless (context-set-sigalgs result sigalgs)
+              (error 'ssl-context-error
+                     :error-message
+                     (format nil "Failed to set TLS signature algorithms: ~A"
+                             sigalgs))))
 
           result)))))
 
@@ -198,6 +218,37 @@ OpenSSL returns 1 on success, 0 on failure."
       (error 'ssl-context-error
              :error-message (format nil "Failed to load verify locations: ~A ~A"
                                     ca-file ca-path)))))
+
+(defconstant +ssl-ctrl-set-groups-list+ 92
+  "SSL_CTRL_SET_GROUPS_LIST in OpenSSL's ssl.h.")
+(defconstant +ssl-ctrl-set-sigalgs-list+ 98
+  "SSL_CTRL_SET_SIGALGS_LIST in OpenSSL's ssl.h.")
+
+(defun %colon-list (value)
+  "VALUE as an OpenSSL colon-separated list string.
+VALUE may already be a string, or a list of strings/keywords."
+  (cond ((stringp value) value)
+        ((listp value) (format nil "~{~A~^:~}" value))
+        (t (princ-to-string value))))
+
+(defun %context-set-string-list (ctx command value)
+  "Apply VALUE as a NUL-terminated list to CTX with SSL_CTX_ctrl COMMAND."
+  (cffi:with-foreign-string (string (%colon-list value))
+    (= 1 (ssl-ctx-ctrl (ssl-context-pointer ctx) command 0 string))))
+
+(defun context-set-groups (ctx groups)
+  "Set the TLS group list for CTX.
+GROUPS is a colon-separated string or a list of names, for example
+\"X25519MLKEM768:X25519:P-256\" or '(\"X25519MLKEM768\" \"X25519\" \"P-256\").
+Returns T on success, NIL when the loaded OpenSSL rejects a name."
+  (%context-set-string-list ctx +ssl-ctrl-set-groups-list+ groups))
+
+(defun context-set-sigalgs (ctx sigalgs)
+  "Set the TLS signature-algorithm list for CTX.
+SIGALGS is a colon-separated string or a list of OpenSSL names, for example
+\"mldsa65:ECDSA+SHA256:rsa_pss_rsae_sha256\".
+Returns T on success, NIL when the loaded OpenSSL rejects a name."
+  (%context-set-string-list ctx +ssl-ctrl-set-sigalgs-list+ sigalgs))
 
 (defun context-set-alpn-protocols (ctx protocols)
   "Set ALPN protocols for CTX.
