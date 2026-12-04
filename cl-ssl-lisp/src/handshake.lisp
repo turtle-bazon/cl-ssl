@@ -159,6 +159,7 @@
   ech-offered-p                 ; T once an outer ECH extension has been sent
   ech-rejected-p                ; T when the server rejected ECH
   ech-retry-configs             ; retry ECHConfigs from EncryptedExtensions
+  ech-grease                    ; T to send a GREASE ECH extension
   ech-accepted                  ; T when the server confirmed ECH acceptance
   ech-hrr-confirmation          ; server: 8-byte HRR confirmation to emit
   ech-public-name)              ; public_name from the selected config
@@ -694,6 +695,23 @@ Returns (VALUES OUTER-MESSAGE INNER-MESSAGE T)."
                   (handshake-state-ech-offered-p state) t)
             (values outer-message inner-message t)))))))
 
+(defun encode-grease-ech-extension ()
+  "A GREASE encrypted_client_hello extension (RFC 9849 Section 6.2.1).
+The fields are random, but the shape and enc are plausible so that a client
+without a configuration does not stand out from one that has ECH."
+  (let* ((suite (cl-ssl.ech:make-ech-hpke-cipher-suite
+                 :kdf-id cl-ssl.ech:+hpke-kdf-hkdf-sha256+
+                 :aead-id cl-ssl.ech:+hpke-aead-aes-128-gcm+))
+         (config-id (aref (cl-ssl.crypto:generate-random-bytes 1) 0))
+         (enc (nth-value 1 (cl-ssl.crypto:ecdh-generate-key :x25519)))
+         (payload (cl-ssl.crypto:generate-random-bytes
+                   (+ 128 (mod (aref (cl-ssl.crypto:generate-random-bytes 1) 0)
+                               128)))))
+    (encode-extension
+     +ext-encrypted-client-hello+
+     (cl-ssl.ech:encode-ech-outer-extension-data
+      suite config-id enc payload))))
+
 (defun encode-client-hello (state)
   "Encode ClientHello message. Includes SNI if hostname is set.
 For TLS 1.3 offers, legacy_version is always #x0303 and the real versions
@@ -730,6 +748,10 @@ sends OUTER but puts INNER in the transcript."
                                (client-hello-tls13-extensions state tls13-p)))
             (push ext extensions)
             (incf ext-len (length ext)))
+          (when (handshake-state-ech-grease state)
+            (let ((ext (encode-grease-ech-extension)))
+              (push ext extensions)
+              (incf ext-len (length ext))))
           (if (and tls13-p (handshake-state-tls13-psk state))
               (encode-client-hello-psk state cipher-suites compression
                                        extensions ext-len)

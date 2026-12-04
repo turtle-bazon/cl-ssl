@@ -1095,29 +1095,33 @@ safer than advertising a real identity in the clear."
         (cl-ssl.handshake::handshake-state-ech-offered-p hs-state) nil
         (cl-ssl.handshake::handshake-state-ech-rejected-p hs-state) nil
         (cl-ssl.handshake::handshake-state-ech-retry-configs hs-state) nil
+        (cl-ssl.handshake::handshake-state-ech-grease hs-state) nil
         (cl-ssl.handshake::handshake-state-ech-accepted hs-state) nil
         (cl-ssl.handshake::handshake-state-ech-public-name hs-state) nil)
   (when (and (tls-context-ech-enabled ctx)
-             (tls-context-ech-configs ctx)
-             (>= (cl-ssl.handshake::handshake-state-version hs-state)
-                 #x0304))
+             (>= (cl-ssl.handshake::handshake-state-version hs-state) #x0304))
     (let* ((raw (tls-context-ech-configs ctx))
-           (configs (if (typep raw '(vector (unsigned-byte 8)))
-                        (cl-ssl.ech:parse-ech-config-list raw)
-                        raw)))
+           (configs (cond ((null raw) nil)
+                          ((typep raw '(vector (unsigned-byte 8)))
+                           (cl-ssl.ech:parse-ech-config-list raw))
+                          (t raw))))
       (multiple-value-bind (config suite)
           (cl-ssl.ech:select-ech-config configs)
-        (when config
-          (setf (cl-ssl.handshake::handshake-state-ech-config hs-state) config
-                (cl-ssl.handshake::handshake-state-ech-cipher-suite hs-state)
-                suite
-                (cl-ssl.handshake::handshake-state-ech-hpke-context hs-state)
-                nil
-                (cl-ssl.handshake::handshake-state-ech-enc hs-state) nil
-                (cl-ssl.handshake::handshake-state-ech-accepted hs-state) nil
-                (cl-ssl.handshake::handshake-state-tls13-psk hs-state) nil
-                (cl-ssl.handshake::handshake-state-tls13-psk-offered hs-state)
-                nil))))))
+        (if config
+            (setf (cl-ssl.handshake::handshake-state-ech-config hs-state)
+                  config
+                  (cl-ssl.handshake::handshake-state-ech-cipher-suite hs-state)
+                  suite
+                  (cl-ssl.handshake::handshake-state-ech-hpke-context hs-state)
+                  nil
+                  (cl-ssl.handshake::handshake-state-ech-enc hs-state) nil
+                  (cl-ssl.handshake::handshake-state-ech-accepted hs-state) nil
+                  (cl-ssl.handshake::handshake-state-tls13-psk hs-state) nil
+                  (cl-ssl.handshake::handshake-state-tls13-psk-offered hs-state)
+                  nil)
+            (when (tls-context-ech-grease ctx)
+              (setf (cl-ssl.handshake::handshake-state-ech-grease hs-state)
+                    t)))))))
 
 (defun apply-hrr-transcript-fixup (hs-state)
   "Replace ClientHello1 in the transcript with the synthetic message_hash

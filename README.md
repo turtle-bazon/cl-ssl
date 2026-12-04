@@ -102,6 +102,9 @@ including `ech_outer_extensions`, and confirms acceptance in
 decrypt an offered ECH extension, it proceeds with `ClientHelloOuter` and
 advertises its configured retry list in `EncryptedExtensions`.
 
+With no configuration, `:ech-grease t` sends a GREASE ECH extension so the
+ClientHello has the same shape as one that offers real ECH.
+
 The client builds a `ClientHelloInner` with the real SNI, encrypts it with
 HPKE (X25519, HKDF-SHA256/SHA-384, AES-128/256-GCM or ChaCha20-Poly1305) and
 sends a `ClientHelloOuter` whose SNI is the configuration's `public_name`.

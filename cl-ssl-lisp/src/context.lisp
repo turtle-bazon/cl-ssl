@@ -26,7 +26,7 @@
                               cipher-suites alpn-protocols hostname
                               verify-mode ca-certificates session-cache
                               single-use-tickets servername-provider
-                              ech-configs ech-server-configs
+                              ech-configs ech-server-configs ech-grease
                               (ech-enabled t))
   "Create a TLS context with optional PEM certificate/key paths,
 allowed protocol versions, cipher suites, ALPN protocols, and hostname.
@@ -68,7 +68,8 @@ SINGLE-USE-TICKETS makes a session ticket resumable once only."
       (setf (tls-context-ech-configs ctx) ech-configs))
     (when ech-server-configs
       (setf (tls-context-ech-server-configs ctx) ech-server-configs))
-    (setf (tls-context-ech-enabled ctx) ech-enabled)
+    (setf (tls-context-ech-enabled ctx) ech-enabled
+          (tls-context-ech-grease ctx) ech-grease)
     ctx))
 
 (defun tls-context-add-protocol (ctx protocol)

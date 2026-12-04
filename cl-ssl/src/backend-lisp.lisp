@@ -34,7 +34,9 @@
                               alpn-protocols hostname
                               verify-mode ca-certificates ca-file ca-path
                               servername-provider
-                              session-cache method)
+                              session-cache method
+                              ech-configs ech-server-configs ech-grease
+                              (ech-enabled t))
   "Unified make-tls-context for lisp backend. Accepts superset of keys
 from both backends; extra keys (ca-file, ca-path, groups, sigalgs, method)
 are accepted for API parity. The pure-Lisp backend always offers
@@ -65,7 +67,11 @@ range; when given, they override PROTOCOLS."
               :alpn-protocols alpn-protocols :hostname hostname
               :verify-mode verify-mode :ca-certificates ca-certificates
               :servername-provider servername-provider
-              :session-cache session-cache)))
+              :session-cache session-cache
+              :ech-configs ech-configs
+              :ech-server-configs ech-server-configs
+              :ech-grease ech-grease
+              :ech-enabled ech-enabled)))
     ;; FFI compat: ca-file / ca-path as additional CA locations
     (when ca-file
       (when (probe-file ca-file)

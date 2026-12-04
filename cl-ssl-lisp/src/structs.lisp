@@ -55,6 +55,7 @@
   ;; Server side: ((:config <ech-config> :private-key <32-byte X25519 scalar>) ...)
   ech-server-configs
   (ech-enabled t)
+  ech-grease        ; T to send a GREASE ECH extension when no config is used
   ech-accepted      ; T when the handshake confirmed ECH acceptance
   session-cache     ; session cache for resumption
   (session-cache-lock (bordeaux-threads:make-lock "session-cache"))

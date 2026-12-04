@@ -54,10 +54,10 @@ algorithm; on 3.0.22 those names are rejected as expected.
 
 ## Encrypted Client Hello
 
-The unified `cl-ssl:make-tls-context` accepts `:ech-configs` and
-`:ech-enabled` for API parity, but the OpenSSL backend currently ignores
-them; ECH is implemented by the pure-Lisp backend only. `tls-ech-accepted-p`
-returns NIL here.
+The unified `cl-ssl:make-tls-context` accepts `:ech-configs`,
+`:ech-server-configs`, `:ech-grease` and `:ech-enabled` for API parity, but the
+OpenSSL backend currently ignores them; ECH is implemented by the pure-Lisp
+backend only. `tls-ech-accepted-p` returns NIL here.
 
 ## Tests
 

@@ -183,6 +183,7 @@
            #:tls-context-ech-configs
            #:tls-context-ech-server-configs
            #:tls-context-ech-enabled
+           #:tls-context-ech-grease
            #:tls-context-ech-accepted
            #:tls-ech-accepted-p
            #:tls-ech-rejected

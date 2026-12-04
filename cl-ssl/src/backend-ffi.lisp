@@ -52,10 +52,12 @@
                               verify-mode ca-certificates ca-file ca-path
                               servername-provider
                               session-cache method
-                              ech-configs ech-server-configs ech-enabled)
+                              ech-configs ech-server-configs ech-grease
+                              ech-enabled)
   ;; The OpenSSL backend does not expose ECH yet.  Accept the keywords so a
   ;; caller can share its context-building code with the pure-Lisp backend.
-  (declare (ignore method ech-configs ech-server-configs ech-enabled))
+  (declare (ignore method ech-configs ech-server-configs ech-grease
+                   ech-enabled))
   (let* ((protocols (or (when (or min-version max-version)
                           (let ((mn (cond ((keywordp min-version)
                                            (case min-version (:tls-1.0 #x0301) (:tls-1.1 #x0302)
@@ -1045,6 +1047,10 @@ well as the leaf."
   nil)
 
 (defun tls-context-ech-enabled (ctx)
+  (declare (ignore ctx))
+  nil)
+
+(defun tls-context-ech-grease (ctx)
   (declare (ignore ctx))
   nil)
 

@@ -371,6 +371,7 @@ hands CAR the record, which is not a list."
     (format t "~%--- Encrypted Client Hello Server Tests ---~%")
     (run-ech-server-tests check)
     (run-ech-reconstruction-tests check)
+    (run-ech-grease-tests check)
     (format t "~%--- Post-Quantum Tests ---~%")
     (run-pq-tests check)
     (format t "~%--- Resumable Handshake Tests ---~%")

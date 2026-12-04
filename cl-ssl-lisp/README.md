@@ -96,7 +96,8 @@ DNS HTTPS record. The library never performs DNS itself:
 
 The outer hello carries the configuration's `public_name`; the inner hello
 carries the real SNI and is HPKE-encrypted. `cl-ssl.ech:parse-ech-config-list`
-is available if you want to inspect the configuration first.
+is available if you want to inspect the configuration first. With no
+configuration, `:ech-grease t` sends a GREASE ECH extension.
 
 For a server, generate a configuration and private key and install them:
 

@@ -587,3 +587,45 @@ Returns a plist describing what the test saw."
                outer bad)
               nil)
           (error () t)))))
+
+(defun run-ech-grease-tests (check)
+  (funcall check "GREASE ECH sends a plausible extension without a config"
+    (lambda ()
+      (let* ((ctx (cl-ssl:make-tls-context
+                   :hostname "localhost"
+                   :protocols '(:tls-1.3)
+                   :ech-grease t))
+             (state (cl-ssl.handshake::init-handshake-state)))
+        (cl-ssl::tls-client-init-state ctx state)
+        (let* ((message (cl-ssl.handshake::encode-client-hello state))
+               (body (subseq message 4))
+               (data (test-find-client-hello-extension body #xfe0d)))
+          (and data
+               (let ((decoded
+                       (cl-ssl.ech:decode-ech-outer-extension-data data)))
+                 (and (eq (getf decoded :type) :outer)
+                      (= (length (getf decoded :enc)) 32)
+                      (<= 128 (length (getf decoded :payload)) 255)
+                      (not (cl-ssl.handshake::handshake-state-ech-offered-p
+                            state))
+                      (not (cl-ssl:tls-ech-accepted-p ctx)))))))))
+
+  (funcall check "GREASE ECH does not disturb a normal handshake"
+    (lambda ()
+      (let ((accepted nil))
+        (e2e-run
+         (list :server-context-fn #'make-server-context
+               :client-context-fn
+               (lambda ()
+                 (let ((ctx (make-client-context
+                             :hostname "localhost" :verify t)))
+                   (setf (cl-ssl:tls-context-ech-grease ctx) t)
+                   ctx)))
+         (lambda (stream ctx)
+           (declare (ignore stream))
+           (setf accepted (cl-ssl:tls-ech-accepted-p ctx))
+           t)
+         (lambda (stream ctx)
+           (declare (ignore stream ctx))
+           nil))
+        (not accepted)))))
