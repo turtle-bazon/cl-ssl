@@ -65,6 +65,8 @@
 (defconstant +group-secp384r1+ #x0018)
 (defconstant +group-secp521r1+ #x0019)
 (defconstant +group-x25519+    #x001D)
+;; RFC 10024 7.1: X25519MLKEM768. The recommended post-quantum hybrid group.
+(defconstant +group-x25519mlkem768+ #x11EC)
 
 ;;; Signature algorithms (RFC 8446 Section 4.2.3)
 (defconstant +sig-algo-ecdsa-secp256r1-sha256+      #x0403)
@@ -318,11 +320,15 @@ BUFFER must be at least (+ 4 (length payload)) long."
     payload))
 
 (defun %generate-ch-key-shares (state)
-  "Generate ECDH key shares for x25519 + secp256r1 and store them in STATE.
+  "Generate key shares for X25519MLKEM768, x25519 and secp256r1.
 Skipped during HRR retry (the replacement share is already stored)."
   (unless (handshake-state-tls13-hrr state)
-    (let* ((x25519-priv nil) (x25519-pub nil)
+    (let* ((pq-priv nil) (pq-pub nil)
+           (x25519-priv nil) (x25519-pub nil)
            (p256-priv nil) (p256-pub nil))
+      (multiple-value-bind (priv pub)
+          (cl-ssl.crypto:x25519mlkem768-key-pair)
+        (setf pq-priv priv pq-pub pub))
       (multiple-value-bind (priv pub)
           (cl-ssl.crypto:ecdh-generate-key :x25519)
         (setf x25519-priv priv x25519-pub pub))
@@ -330,10 +336,12 @@ Skipped during HRR retry (the replacement share is already stored)."
           (cl-ssl.crypto:ecdh-generate-key :secp256r1)
         (setf p256-priv priv p256-pub pub))
       (setf (handshake-state-tls13-key-share-private state)
-            (list (cons +group-x25519+ x25519-priv)
+            (list (cons +group-x25519mlkem768+ pq-priv)
+                  (cons +group-x25519+ x25519-priv)
                   (cons +group-secp256r1+ p256-priv)))
       (setf (handshake-state-tls13-key-share-public state)
-            (list (cons +group-x25519+ x25519-pub)
+            (list (cons +group-x25519mlkem768+ pq-pub)
+                  (cons +group-x25519+ x25519-pub)
                   (cons +group-secp256r1+ p256-pub))))))
 
 (defun client-hello-cipher-suites (state tls13-p legacy-version)
@@ -397,19 +405,19 @@ payload is built, because the binders hash the message that precedes them."
   (when tls13-p
     (let ((exts (list (encode-supported-versions-extension
                        (list +tls-version-1-3+ +tls-version-1-2+)))))
-      ;; key_share: offer x25519 + secp256r1. Post-HRR the public alist
-      ;; holds just the share for the group the server asked for.
+      ;; key_share: offer X25519MLKEM768, x25519 and secp256r1. Post-HRR the
+      ;; public alist holds just the share for the group the server asked for.
       (%generate-ch-key-shares state)
       (setf exts
             (append exts
                     (list (encode-key-share-extension
                            (handshake-state-tls13-key-share-public state))
                           ;; supported_groups is required alongside key_share.
-                          ;; Shares go out for the first two only, so a server
+                          ;; Shares go out for the first three only, so a server
                           ;; picking secp384r1 triggers HelloRetryRequest.
                           (encode-supported-groups-extension
-                           (list +group-x25519+ +group-secp256r1+
-                                 +group-secp384r1+))
+                           (list +group-x25519mlkem768+ +group-x25519+
+                                 +group-secp256r1+ +group-secp384r1+))
                           (encode-signature-algorithms-extension
                            (list +sig-algo-ecdsa-secp256r1-sha256+
                                  +sig-algo-rsa-pss-rsae-sha256+

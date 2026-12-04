@@ -13,13 +13,16 @@ binary streams, with no FFI or external TLS library.
 - **Key exchange**: ECDHE with X25519, secp256r1 (P-256), secp384r1 (P-384)
 - **Mutual TLS**: client certificate authentication
 - **ALPN** protocol negotiation
+- **Post-quantum hybrid key exchange**: X25519MLKEM768 (RFC 10024) offered by
+  default in TLS 1.3, with X25519/P-256/P-384 fallback
 - **Session resumption** for both TLS 1.2 (session ID) and TLS 1.3 (tickets)
 - Pure Common Lisp — no FFI or external TLS library required
 - Operates over any binary input/output stream pair
 
 ## Dependencies
 
-- `ironclad-unsafe` systems for the cryptographic primitives
+- `ironclad-unsafe` systems for the cryptographic primitives, including
+  ML-KEM-768 for X25519MLKEM768
 - [flexi-streams](https://github.com/edicl/flexi-streams)
 - [bordeaux-threads](https://github.com/sionescu/bordeaux-threads)
 - [cl-base64](https://github.com/gwkkwg/cl-base64)

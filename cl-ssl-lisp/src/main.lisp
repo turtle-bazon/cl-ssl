@@ -413,7 +413,8 @@ which decides whether we staple an OCSP response."
 
 (defun client-hello-select-version (ctx hs-state client-hello)
   "Negotiate the version, echo the session id, and for TLS 1.3 pick the
-key-share group we have in common, preferring x25519 over secp256r1."
+key-share group we have in common, preferring X25519MLKEM768, then x25519,
+then secp256r1."
   (let* ((client-version (getf client-hello :version))
          (supported-versions (getf client-hello :supported-versions))
          (negotiated-version
@@ -427,7 +428,8 @@ key-share group we have in common, preferring x25519 over secp256r1."
     (when (= negotiated-version #x0304)
       (let ((shares (or (getf client-hello :key-shares)
                         (list (getf client-hello :key-share)))))
-        (let ((ks (loop for group in (list cl-ssl.handshake::+group-x25519+
+        (let ((ks (loop for group in (list cl-ssl.handshake::+group-x25519mlkem768+
+                                           cl-ssl.handshake::+group-x25519+
                                            cl-ssl.handshake::+group-secp256r1+)
                         when (assoc group shares :test #'=)
                           return it)))
@@ -830,7 +832,9 @@ clear the negotiated suite so the resent ClientHello offers the full list
 again: RFC 8446 requires CH#2 suites to include the one already shared."
   (let ((group (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)))
     (multiple-value-bind (priv pub)
-        (cl-ssl.crypto:ecdh-generate-key (tls13-group-keyword group))
+        (if (= group cl-ssl.handshake::+group-x25519mlkem768+)
+            (cl-ssl.crypto:x25519mlkem768-key-pair)
+            (cl-ssl.crypto:ecdh-generate-key (tls13-group-keyword group)))
       (setf (cl-ssl.handshake::handshake-state-tls13-key-share-private hs-state)
             (list (cons group priv))
             (cl-ssl.handshake::handshake-state-tls13-key-share-public hs-state)
@@ -1560,9 +1564,11 @@ the transcript and the key-share state from it."
              (return (values)))))))
 
 (defun tls13-group-keyword (group)
-  "The crypto keyword for a TLS named-group ID, defaulting to secp256r1."
+  "The crypto keyword for a TLS named-group ID, defaulting to secp256r1.
+X25519MLKEM768 is handled separately: it is a KEM, not an ECDH curve."
   (cond ((= group cl-ssl.handshake::+group-x25519+) :x25519)
         ((= group cl-ssl.handshake::+group-secp384r1+) :secp384r1)
+        ((= group cl-ssl.handshake::+group-x25519mlkem768+) :x25519mlkem768)
         (t :secp256r1)))
 
 (defun tls13-server-maybe-hrr (stream hs-state ctx)
@@ -1588,19 +1594,30 @@ Must run before any key work, and leaves the second ClientHello in HS-STATE."
 )
 
 (defun tls13-server-key-exchange (hs-state)
-  "Generate the server key pair for the selected group and agree on the
+  "Generate the server key share for the selected group and agree on the
 shared secret with the client share already in HS-STATE."
-  (let ((curve (tls13-group-keyword
-                (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state))))
-    (multiple-value-bind (priv pub)
-        (cl-ssl.crypto:ecdh-generate-key curve)
-      (setf (cl-ssl.handshake::handshake-state-tls13-key-share-private hs-state) priv)
-      (setf (cl-ssl.handshake::handshake-state-tls13-key-share-public hs-state) pub)
-      (setf (cl-ssl.handshake::handshake-state-shared-secret hs-state)
-            (cl-ssl.crypto:ecdh-agree
-             priv
-             (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)
-             curve)))))
+  (let* ((group (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state))
+         (peer-share (cl-ssl.handshake::handshake-state-tls13-peer-key-share hs-state)))
+    (if (= group cl-ssl.handshake::+group-x25519mlkem768+)
+        (multiple-value-bind (server-share shared-secret)
+            (cl-ssl.crypto:x25519mlkem768-encapsulate peer-share)
+          ;; Encapsulation is the server's whole side of ML-KEM; there is no
+          ;; long-lived private half to keep after it.
+          (setf (cl-ssl.handshake::handshake-state-tls13-key-share-private hs-state)
+                nil)
+          (setf (cl-ssl.handshake::handshake-state-tls13-key-share-public hs-state)
+                server-share)
+          (setf (cl-ssl.handshake::handshake-state-shared-secret hs-state)
+                shared-secret))
+        (let ((curve (tls13-group-keyword group)))
+          (multiple-value-bind (priv pub)
+              (cl-ssl.crypto:ecdh-generate-key curve)
+            (setf (cl-ssl.handshake::handshake-state-tls13-key-share-private hs-state)
+                  priv)
+            (setf (cl-ssl.handshake::handshake-state-tls13-key-share-public hs-state)
+                  pub)
+            (setf (cl-ssl.handshake::handshake-state-shared-secret hs-state)
+                  (cl-ssl.crypto:ecdh-agree priv peer-share curve)))))))
 
 (defun tls13-send-server-hello (stream hs-state)
   "ServerHello in plaintext, then the middlebox-compat ChangeCipherSpec.
@@ -2334,7 +2351,6 @@ was refused reads as T here and nil in tls13-resumption-accepted-p."
   "Agree the shared secret with our private key for the group the server
 selected. Fails if the server picked a group we offered no share for."
   (let* ((selected (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state))
-         (curve (tls13-group-keyword selected))
          (priv-entry (assoc selected
                             (cl-ssl.handshake::handshake-state-tls13-key-share-private
                              hs-state)
@@ -2343,7 +2359,12 @@ selected. Fails if the server picked a group we offered no share for."
     (unless priv-entry
       (error "Server selected group ~A for which we sent no share" selected))
     (setf (cl-ssl.handshake::handshake-state-shared-secret hs-state)
-          (cl-ssl.crypto:ecdh-agree (cdr priv-entry) peer-share curve)))
+          (if (= selected cl-ssl.handshake::+group-x25519mlkem768+)
+              (cl-ssl.crypto:x25519mlkem768-decapsulate
+               (cdr priv-entry) peer-share)
+              (cl-ssl.crypto:ecdh-agree
+               (cdr priv-entry) peer-share
+               (tls13-group-keyword selected)))))
 )
 
 (defun tls13-client-read-encrypted-extensions (stream hs-state ctx)

@@ -209,6 +209,9 @@ Returns the client body result; signals if either side failed."
                     (when (getf client-setup :cipher-suite)
                       (setf (cl-ssl:tls-context-cipher-suites sctx)
                             (list (getf client-setup :cipher-suite))))
+                    (when (getf client-setup :server-preferred-group)
+                      (setf (cl-ssl::tls-context-preferred-group sctx)
+                            (getf client-setup :server-preferred-group)))
                     (cl-ssl:tls-handshake sctx server-stream :server)
                     (funcall server-body-fn server-stream sctx))
                 (error (e)
@@ -262,6 +265,66 @@ Returns the client body result; signals if either side failed."
                    (error "server got wrong data"))
                  (cl-ssl:tls-encrypt sctx (utf8 "echo:"))
                  (cl-ssl:tls-encrypt sctx plain))))))
+
+(defun pq-key-agreement-check (check)
+  (funcall check "X25519MLKEM768 agrees and uses the RFC 10024 sizes"
+           (lambda ()
+             (multiple-value-bind (private-state client-share)
+                 (cl-ssl.crypto:x25519mlkem768-key-pair)
+               (and (= (length client-share) 1216)
+                    (multiple-value-bind (server-share server-secret)
+                        (cl-ssl.crypto:x25519mlkem768-encapsulate client-share)
+                      (and (= (length server-share) 1120)
+                           (= (length server-secret) 64)
+                           (equalp server-secret
+                                   (cl-ssl.crypto:x25519mlkem768-decapsulate
+                                    private-state server-share)))))))))
+
+(defun e2e-tls13-pq-exchange ()
+  (e2e-run '()
+           (lambda (stream cctx)
+             (let* ((hs (cl-ssl:tls-context-handshake-state cctx))
+                    (group (cl-ssl.handshake::handshake-state-tls13-selected-group hs))
+                    (secret (cl-ssl.handshake::handshake-state-shared-secret hs)))
+               (unless (= group cl-ssl.handshake::+group-x25519mlkem768+)
+                 (error "Expected X25519MLKEM768, got ~A" group))
+               (unless (= (length secret) 64)
+                 (error "Expected a 64-byte hybrid secret, got ~D"
+                        (length secret)))
+               (cl-ssl:tls-encrypt cctx (utf8 "pq ping"))
+               (equalp (recv-records stream cctx 1) (utf8 "echo:pq ping"))))
+           (lambda (stream sctx)
+             (let* ((record (cl-ssl.record::decode-record stream))
+                    (plain (cl-ssl:tls-decrypt sctx record)))
+               (cl-ssl:tls-encrypt sctx
+                                   (concatenate '(vector (unsigned-byte 8))
+                                                (utf8 "echo:") plain))
+               plain))))
+
+(defun e2e-tls13-pq-fallback ()
+  (e2e-run (list :server-preferred-group cl-ssl.handshake::+group-x25519+)
+           (lambda (stream cctx)
+             (let* ((hs (cl-ssl:tls-context-handshake-state cctx))
+                    (group (cl-ssl.handshake::handshake-state-tls13-selected-group hs)))
+               (unless (= group cl-ssl.handshake::+group-x25519+)
+                 (error "Expected X25519 after HRR fallback, got ~A" group))
+               (cl-ssl:tls-encrypt cctx (utf8 "fallback ping"))
+               (equalp (recv-records stream cctx 1)
+                       (utf8 "echo:fallback ping"))))
+           (lambda (stream sctx)
+             (let* ((record (cl-ssl.record::decode-record stream))
+                    (plain (cl-ssl:tls-decrypt sctx record)))
+               (cl-ssl:tls-encrypt sctx
+                                   (concatenate '(vector (unsigned-byte 8))
+                                                (utf8 "echo:") plain))
+               plain))))
+
+(defun run-pq-tests (check)
+  (pq-key-agreement-check check)
+  (funcall check "TLS 1.3 X25519MLKEM768 handshake and data exchange"
+           (lambda () (e2e-tls13-pq-exchange)))
+  (funcall check "TLS 1.3 PQ fallback via HelloRetryRequest to X25519"
+           (lambda () (e2e-tls13-pq-fallback))))
 
 (defun e2e-tls12-exchange ()
   (e2e-run '(:client-protocols (:tls-1.2) :server-protocols (:tls-1.2))

@@ -273,6 +273,9 @@
            #:aes-128-gcm-decrypt
            #:ecdh-generate-key
            #:ecdh-agree
+           #:x25519mlkem768-key-pair
+           #:x25519mlkem768-encapsulate
+           #:x25519mlkem768-decapsulate
            #:generate-random-bytes
            #:pkcs7-pad
            #:pkcs7-unpad

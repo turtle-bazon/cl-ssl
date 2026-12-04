@@ -46,6 +46,19 @@ The pure-Lisp backend needs no C library. The FFI backend loads `libssl` and
 `libcrypto` at runtime, preferring OpenSSL 4 and falling back to 3. The
 current test environment uses OpenSSL 3.x.
 
+## Post-quantum key exchange
+
+The pure-Lisp backend offers the hybrid **X25519MLKEM768** group (RFC 10024)
+in every TLS 1.3 ClientHello. The server prefers it when the client offers it,
+and falls back to X25519, P-256 or P-384 when it does not. The hybrid shared
+secret is `ML-KEM-768 shared secret || X25519 shared secret`; the ML-KEM
+implementation comes from `ironclad-unsafe`.
+
+The OpenSSL FFI backend inherits whatever post-quantum groups the loaded
+OpenSSL build provides; its current API does not expose explicit group
+selection. Post-quantum authentication with ML-DSA certificates is not yet
+implemented in either backend.
+
 ## Quick start
 
 ```common-lisp

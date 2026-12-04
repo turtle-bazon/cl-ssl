@@ -366,6 +366,8 @@ hands CAR the record, which is not a list."
     (run-x509-time-tests check)
     (format t "~%--- End-to-End Tests ---~%")
     (run-e2e-tests check)
+    (format t "~%--- Post-Quantum Tests ---~%")
+    (run-pq-tests check)
     (format t "~%--- Resumable Handshake Tests ---~%")
     (run-resumable-handshake-tests check)
     (format t "~%--- Session Ticket Tests ---~%")

@@ -2288,6 +2288,88 @@ NIST curves, raw DH output for :x25519)."
      (let* ((ka (ironclad-unsafe:make-private-key :curve25519 :x private-key-x))
             (pb (ironclad-unsafe:make-public-key :curve25519 :y peer-public-key-bytes)))
        (ironclad-unsafe:diffie-hellman ka pb)))))
+
+;;; X25519MLKEM768 hybrid key agreement (RFC 10024)
+;;;
+;;; Client share: ML-KEM-768 encapsulation key (1184) || X25519 public (32)
+;;; Server share: ML-KEM-768 ciphertext (1088) || X25519 public (32)
+;;; Shared secret: ML-KEM shared secret (32) || X25519 shared secret (32)
+;;;
+;;; The group name is historical: ML-KEM comes first in this group, unlike
+;;; the SecP256r1MLKEM768 family where ECDHE comes first.
+
+(defconstant +x25519mlkem768-client-share-size+ 1216)
+(defconstant +x25519mlkem768-server-share-size+ 1120)
+(defconstant +x25519mlkem768-shared-secret-size+ 64)
+
+(defun %x25519-shared-secret (private-key-x peer-public-key-bytes)
+  "X25519 shared secret, rejecting the all-zero result RFC 8446 7.4.2 forbids."
+  (let ((secret (ecdh-agree private-key-x peer-public-key-bytes :x25519)))
+    (when (every #'zerop secret)
+      (error "X25519 shared secret is all zero"))
+    secret))
+
+(defun x25519mlkem768-key-pair ()
+  "Generate an X25519MLKEM768 key pair.
+Returns (values private-state client-share). PRIVATE-STATE is
+\(:mlkem <ML-KEM-768 private key> :x25519 <X25519 scalar>). CLIENT-SHARE is
+the ML-KEM encapsulation key followed by the X25519 public key, as RFC 10024
+section 4.1 specifies."
+  (multiple-value-bind (mlkem-priv mlkem-pub)
+      (ironclad-unsafe:generate-key-pair :ml-kem-768)
+    (multiple-value-bind (x-priv x-pub)
+        (ecdh-generate-key :x25519)
+      (let ((share (make-array +x25519mlkem768-client-share-size+
+                               :element-type '(unsigned-byte 8))))
+        (replace share (ironclad-unsafe:ml-kem-key-bytes mlkem-pub))
+        (replace share x-pub :start1 1184)
+        (values (list :mlkem mlkem-priv :x25519 x-priv) share)))))
+
+(defun x25519mlkem768-encapsulate (client-share)
+  "Server side of X25519MLKEM768.
+Returns (values server-share shared-secret). CLIENT-SHARE is the ML-KEM
+encapsulation key followed by the X25519 public key. SERVER-SHARE is the
+ML-KEM ciphertext followed by the server's X25519 public key. SHARED-SECRET
+is the ML-KEM secret followed by the X25519 secret."
+  (unless (= (length client-share) +x25519mlkem768-client-share-size+)
+    (error "X25519MLKEM768 client share is ~D bytes, expected ~D"
+           (length client-share) +x25519mlkem768-client-share-size+))
+  (let* ((mlkem-pub-bytes (subseq client-share 0 1184))
+         (x-peer (subseq client-share 1184 1216))
+         (mlkem-pub (ironclad-unsafe:make-public-key :ml-kem-768
+                                                     :bytes mlkem-pub-bytes)))
+    (multiple-value-bind (ciphertext mlkem-secret)
+        (ironclad-unsafe:encapsulate-key mlkem-pub)
+      (multiple-value-bind (x-priv x-pub)
+          (ecdh-generate-key :x25519)
+        (let ((x-secret (%x25519-shared-secret x-priv x-peer))
+              (server-share (make-array +x25519mlkem768-server-share-size+
+                                        :element-type '(unsigned-byte 8)))
+              (shared (make-array +x25519mlkem768-shared-secret-size+
+                                  :element-type '(unsigned-byte 8))))
+          (replace server-share ciphertext)
+          (replace server-share x-pub :start1 1088)
+          (replace shared mlkem-secret)
+          (replace shared x-secret :start1 32)
+          (values server-share shared))))))
+
+(defun x25519mlkem768-decapsulate (private-state server-share)
+  "Client side of X25519MLKEM768. Returns the 64-byte shared secret."
+  (unless (= (length server-share) +x25519mlkem768-server-share-size+)
+    (error "X25519MLKEM768 server share is ~D bytes, expected ~D"
+           (length server-share) +x25519mlkem768-server-share-size+))
+  (let* ((mlkem-priv (getf private-state :mlkem))
+         (x-priv (getf private-state :x25519))
+         (ciphertext (subseq server-share 0 1088))
+         (x-peer (subseq server-share 1088 1120))
+         (mlkem-secret (ironclad-unsafe:decapsulate-key mlkem-priv ciphertext))
+         (x-secret (%x25519-shared-secret x-priv x-peer))
+         (shared (make-array +x25519mlkem768-shared-secret-size+
+                             :element-type '(unsigned-byte 8))))
+    (replace shared mlkem-secret)
+    (replace shared x-secret :start1 32)
+    shared))
+
 ;;; ECDSA signing (for ServerKeyExchange, RFC 5246 Section 4.7)
 
 (defun sign-ecdsa (private-key-x data &optional (curve :secp256r1))
