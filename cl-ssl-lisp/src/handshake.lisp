@@ -59,6 +59,9 @@
 (defconstant +ext-psk-key-exchange-modes+   #x002D)
 (defconstant +ext-pre-shared-key+           #x0029)
 (defconstant +ext-key-share+                #x0033)
+;; RFC 9849 Encrypted Client Hello.
+(defconstant +ext-encrypted-client-hello+   #xfe0d)
+(defconstant +ext-ech-outer-extensions+     #xfd00)
 
 ;;; Named groups (RFC 8446 Section 4.2.7)
 (defconstant +group-secp256r1+ #x0017)
@@ -144,7 +147,17 @@
   tls13-stapled-ocsp            ; OCSP response we will staple (server) or received (client)
   tls13-finished-received       ; T if Finished from peer received
   tls13-server-finished-verify  ; expected server Finished verify data
-  tls13-client-finished-verify) ; expected client Finished verify data
+  tls13-client-finished-verify ; expected client Finished verify data
+  ;; Encrypted Client Hello (RFC 9849), client side.
+  ech-config                    ; selected ECHConfig
+  ech-cipher-suite              ; selected HPKE cipher suite
+  ech-hpke-context              ; HPKE context reused across a retry
+  ech-enc                       ; encapsulated key sent in CH1
+  ech-inner-message             ; serialized ClientHelloInner as a handshake message
+  ech-inner-random              ; inner ClientHello random
+  ech-offered-p                 ; T once an outer ECH extension has been sent
+  ech-accepted                  ; T when the server confirmed ECH acceptance
+  ech-public-name)              ; public_name from the selected config
 
 (defun increment-sequence-number (state)
   "Increment sequence number for cipher state."
@@ -344,10 +357,14 @@ Skipped during HRR retry (the replacement share is already stored)."
                   (cons +group-x25519+ x25519-pub)
                   (cons +group-secp256r1+ p256-pub))))))
 
-(defun client-hello-cipher-suites (state tls13-p legacy-version)
+(defun client-hello-cipher-suites (state tls13-p legacy-version
+                                   &optional ech-p)
   "The cipher suite list to offer, in preference order. A suite the state has
-already chosen wins; otherwise the list depends on the version."
-  (cond ((handshake-state-cipher-suite state)
+already chosen wins; otherwise the list depends on the version.  ECH-P keeps
+the inner ClientHello to TLS 1.3 only, as RFC 9849 Section 6.1 requires."
+  (cond ((and ech-p tls13-p)
+         #(#x13 #x01 #x13 #x02 #x13 #x03))
+        ((handshake-state-cipher-suite state)
          (handshake-state-cipher-suite state))
         (tls13-p
          ;; TLS 1.3 suites plus TLS 1.2 fallbacks
@@ -397,14 +414,18 @@ TLS 1.3 path adds its own alongside key_share, and duplicates are illegal."
                                      #x02 #x01)))))) ; sha1+rsa
     exts))
 
-(defun client-hello-tls13-extensions (state tls13-p)
+(defun client-hello-tls13-extensions (state tls13-p &key ech-p)
   "The TLS 1.3-only ClientHello extensions, in wire order. NIL before TLS 1.3.
 
 pre_shared_key is deliberately absent: it has to come last, after the
-payload is built, because the binders hash the message that precedes them."
+payload is built, because the binders hash the message that precedes them.
+ECH-P narrows supported_versions to TLS 1.3 and omits PSK modes, because an
+ECH ClientHelloInner must not offer TLS 1.2 or a resumption from it."
   (when tls13-p
     (let ((exts (list (encode-supported-versions-extension
-                       (list +tls-version-1-3+ +tls-version-1-2+)))))
+                       (if ech-p
+                           (list +tls-version-1-3+)
+                           (list +tls-version-1-3+ +tls-version-1-2+))))))
       ;; key_share: offer X25519MLKEM768, x25519 and secp256r1. Post-HRR the
       ;; public alist holds just the share for the group the server asked for.
       (%generate-ch-key-shares state)
@@ -433,7 +454,7 @@ payload is built, because the binders hash the message that precedes them."
                           ;; dropped the connection on the ClientHello.
                           (encode-extension +ext-status-request+
                                              (vector #x01 #x00 #x00 #x00 #x00)))))
-      (when (handshake-state-tls13-psk state)
+      (when (and (handshake-state-tls13-psk state) (not ech-p))
         (setf exts (append exts
                         (list (encode-psk-key-exchange-modes-extension
                                '(#x01))))))
@@ -515,11 +536,14 @@ binder comes from the early secret and its finished key."
       (:sha384 (cl-ssl.crypto:hmac-sha384
                 finished-key (cl-ssl.crypto:sha384 prefix))))))
 
-(defun client-hello-sni-alpn-extensions (state)
-  "SNI and ALPN, in wire order, each present only when it applies."
+(defun client-hello-sni-alpn-extensions (state &optional server-name)
+  "SNI and ALPN, in wire order, each present only when it applies.
+SERVER-NAME overrides the state's hostname, which ECH uses to put the
+public name in ClientHelloOuter."
   (let ((exts nil))
-    (when (handshake-state-hostname state)
-      (push (encode-sni (handshake-state-hostname state)) exts))
+    (when (or server-name (handshake-state-hostname state))
+      (push (encode-sni (or server-name (handshake-state-hostname state)))
+            exts))
     ;; the client offers its whole list: a server that does not speak the
     ;; first protocol picks a later one (api.telegram.org refuses h2 and
     ;; answers no_application_protocol to an offer of h2 alone)
@@ -541,15 +565,143 @@ binder comes from the early secret and its finished key."
       (setf (aref payload 0) #x03 (aref payload 1) #x03))
     (encode-handshake +handshake-client-hello+ payload)))
 
+(defun encode-client-hello-message (state tls13-p cipher-suites compression
+                                   extensions)
+  "Encode a ClientHello from EXTENSIONS in wire order."
+  (let ((ext-len (reduce #'+ extensions :key #'length :initial-value 0)))
+    (let ((payload (encode-client-hello-payload
+                    state cipher-suites compression extensions ext-len)))
+      (when tls13-p
+        ;; A TLS 1.3 ClientHello carries legacy_version 0x0303; the real
+        ;; versions live in supported_versions.
+        (setf (aref payload 0) #x03 (aref payload 1) #x03))
+      (encode-handshake +handshake-client-hello+ payload))))
+
+(defun encode-ech-client-hello (state tls13-p cipher-suites compression
+                                legacy-extensions tls13-extensions)
+  "Build the ClientHelloOuter and ClientHelloInner for ECH.
+Returns (VALUES OUTER-MESSAGE INNER-MESSAGE T)."
+  (let* ((config (handshake-state-ech-config state))
+         (suite (handshake-state-ech-cipher-suite state))
+         (contents (cl-ssl.ech:ech-config-contents config))
+         (key-config (cl-ssl.ech:ech-config-contents-key-config contents))
+         (public-name (cl-ssl.ech:ech-config-contents-public-name contents))
+         (hostname (handshake-state-hostname state))
+         (sni-length (if hostname
+                         (length (flexi-streams:string-to-octets
+                                  hostname :external-format :utf-8))
+                         0))
+         (inner-extensions
+           (append legacy-extensions
+                   (client-hello-sni-alpn-extensions state)
+                   tls13-extensions
+                   (list (encode-extension
+                          +ext-encrypted-client-hello+
+                          (cl-ssl.ech:encode-ech-inner-extension-data)))))
+         (inner-message (encode-client-hello-message
+                         state tls13-p cipher-suites compression
+                         inner-extensions))
+         (saved-session-id (handshake-state-session-id state))
+         (encoded-body nil))
+    ;; EncodedClientHelloInner has an empty legacy_session_id.  Build the
+    ;; same message once more with that one field cleared rather than splicing
+    ;; bytes, so every length stays consistent.
+    (unwind-protect
+         (progn
+           (setf (handshake-state-session-id state) #())
+           (setf encoded-body
+                 (subseq (encode-client-hello-message
+                          state tls13-p cipher-suites compression
+                          inner-extensions)
+                         4)))
+      (setf (handshake-state-session-id state) saved-session-id))
+    (let* ((padding (cl-ssl.ech:ech-padding-length
+                     (length encoded-body)
+                     (cl-ssl.ech:ech-config-contents-maximum-name-length contents)
+                     sni-length))
+           (padded-inner (concatenate
+                          '(vector (unsigned-byte 8))
+                          encoded-body
+                          (make-array padding :element-type '(unsigned-byte 8)
+                                      :initial-element 0)))
+           (existing-context (handshake-state-ech-hpke-context state))
+           (context nil)
+           (enc nil))
+      (if existing-context
+          ;; A second ClientHello after HRR reuses the HPKE context and sends
+          ;; an empty enc (RFC 9849 Section 6.1.5).
+          (setf context existing-context
+                enc (make-array 0 :element-type '(unsigned-byte 8)))
+          (multiple-value-setq (context enc)
+            (cl-ssl.ech:hpke-setup-base-s
+             (cl-ssl.ech:ech-hpke-key-config-public-key key-config)
+             (cl-ssl.ech:ech-config-info config)
+             :kdf-id (cl-ssl.ech:ech-hpke-cipher-suite-kdf-id suite)
+             :aead-id (cl-ssl.ech:ech-hpke-cipher-suite-aead-id suite))))
+      (let* ((tag-length 16)
+             (payload-length (+ (length padded-inner) tag-length))
+             (placeholder (make-array payload-length
+                                      :element-type '(unsigned-byte 8)
+                                      :initial-element 0))
+             (outer-extensions
+               (append legacy-extensions
+                       (client-hello-sni-alpn-extensions state public-name)
+                       tls13-extensions
+                       (list (encode-extension
+                              +ext-encrypted-client-hello+
+                              (cl-ssl.ech:encode-ech-outer-extension-data
+                               suite
+                               (cl-ssl.ech:ech-hpke-key-config-config-id
+                                key-config)
+                               enc placeholder)))))
+             (saved-random (handshake-state-client-random state))
+             (outer-body nil))
+        ;; RFC 9849 Section 6.1 rule 4: ClientHelloOuter.random MUST be fresh,
+        ;; not the inner random.  The inner hello is already serialized above.
+        (unwind-protect
+             (progn
+               (setf (handshake-state-client-random state)
+                     (cl-ssl.crypto:generate-random-bytes 32))
+               (setf outer-body
+                     (subseq (encode-client-hello-message
+                              state tls13-p cipher-suites compression
+                              outer-extensions)
+                             4)))
+          (setf (handshake-state-client-random state) saved-random))
+        ;; The ECH extension is last and its payload is the final field, so
+        ;; the payload occupies the last PAYLOAD-LENGTH bytes.
+        (let* ((aad (copy-seq outer-body))
+               (payload-start (- (length outer-body) payload-length))
+               (ciphertext (cl-ssl.ech:hpke-seal context aad padded-inner)))
+          (unless (= (length ciphertext) payload-length)
+            (error "ECH: HPKE produced ~D bytes, expected ~D"
+                   (length ciphertext) payload-length))
+          (replace outer-body ciphertext :start1 payload-start)
+          ;; State the confirmation step and tests need.
+          (setf (handshake-state-ech-hpke-context state) context
+                (handshake-state-ech-enc state) enc
+                (handshake-state-ech-inner-message state) inner-message
+                (handshake-state-ech-inner-random state)
+                (subseq inner-message 6 38)
+                (handshake-state-ech-public-name state) public-name
+                (handshake-state-ech-offered-p state) t)
+          (values (encode-handshake +handshake-client-hello+ outer-body)
+                  inner-message
+                  t))))))
+
 (defun encode-client-hello (state)
   "Encode ClientHello message. Includes SNI if hostname is set.
 For TLS 1.3 offers, legacy_version is always #x0303 and the real versions
-are carried in the supported_versions extension along with key_share."
+are carried in the supported_versions extension along with key_share.
+When an ECH config is selected, returns (VALUES OUTER INNER T); the caller
+sends OUTER but puts INNER in the transcript."
   (let* ((version (or (handshake-state-version state) #x0303))
          (tls13-p (>= version +tls-version-1-3+))
+         (ech-p (and tls13-p (handshake-state-ech-config state)))
          ;; TLS 1.3 ClientHello must use legacy_version 0x0303
          (legacy-version (if tls13-p +tls-version-1-2+ version))
-         (cipher-suites (client-hello-cipher-suites state tls13-p legacy-version))
+         (cipher-suites (client-hello-cipher-suites state tls13-p
+                                                   legacy-version ech-p))
          (compression #(#x00))
          ;; TLS 1.3 compatibility mode requires a non-empty legacy_session_id
          (session-id (or (handshake-state-session-id state)
@@ -559,19 +711,25 @@ are carried in the supported_versions extension along with key_share."
          (extensions nil)
          (ext-len 0))
     (setf (handshake-state-session-id state) session-id)
-    ;; Extensions in wire order. pre_shared_key is missing on purpose: it has
-    ;; to be appended after the payload is built, so its binders can hash the
-    ;; message that precedes them.
-    (dolist (ext (append (client-hello-legacy-extensions state tls13-p)
-                         (client-hello-sni-alpn-extensions state)
-                         (client-hello-tls13-extensions state tls13-p)))
-      (push ext extensions)
-      (incf ext-len (length ext)))
-    (if (and tls13-p (handshake-state-tls13-psk state))
-        (encode-client-hello-psk state cipher-suites compression
-                                 extensions ext-len)
-        (encode-client-hello-simple state tls13-p cipher-suites compression
-                                    extensions ext-len))))
+    (if ech-p
+        (encode-ech-client-hello
+         state tls13-p cipher-suites compression
+         (client-hello-legacy-extensions state tls13-p)
+         (client-hello-tls13-extensions state tls13-p :ech-p t))
+        (progn
+          ;; Extensions in wire order. pre_shared_key is missing on purpose:
+          ;; it has to be appended after the payload is built, so its binders
+          ;; can hash the message that precedes them.
+          (dolist (ext (append (client-hello-legacy-extensions state tls13-p)
+                               (client-hello-sni-alpn-extensions state)
+                               (client-hello-tls13-extensions state tls13-p)))
+            (push ext extensions)
+            (incf ext-len (length ext)))
+          (if (and tls13-p (handshake-state-tls13-psk state))
+              (encode-client-hello-psk state cipher-suites compression
+                                       extensions ext-len)
+              (encode-client-hello-simple state tls13-p cipher-suites
+                                          compression extensions ext-len))))))
 
 (defun server-hello-extension-bytes (state tls13-p)
   "The extension block for this ServerHello, or NIL when it has none."
@@ -1173,6 +1331,14 @@ Returns (values entries-alist new-pos)."
   (setf (getf result :status-request) t)
   (values (+ pos ext-len) result))
 
+(defun %parse-ech-confirmation (payload pos ext-len result)
+  "An ECH extension in a HelloRetryRequest carries an 8-byte confirmation
+inside the extension wrapper (RFC 9849 Section 5)."
+  (when (= ext-len 8)
+    (setf (getf result :ech-confirmation)
+          (subseq payload pos (+ pos 8))))
+  (values (+ pos ext-len) result))
+
 (defun %parse-supported-versions (payload pos ext-len result)
   (cond ((= ext-len 2)
          (setf (getf result :supported-version) (%be16 payload pos))
@@ -1277,7 +1443,8 @@ mismatched length field shift every following extension."
     (,+ext-psk-key-exchange-modes+ . ,#'%parse-psk-modes)
     (,+ext-pre-shared-key+ . ,#'%parse-psk)
     (,+ext-server-name+ . ,#'%parse-server-name)
-    (,+ext-application-layer-protocol-negotiation+ . ,#'%parse-alpn)))
+    (,+ext-application-layer-protocol-negotiation+ . ,#'%parse-alpn)
+    (,+ext-encrypted-client-hello+ . ,#'%parse-ech-confirmation)))
 
 (defun parse-tls13-extensions (payload pos &optional (end (length payload)))
   "Parse extensions from payload. Returns plist with :supported-versions, :key-share, :alpn, etc."
@@ -1351,6 +1518,7 @@ mismatched length field shift every following extension."
                                            (first (getf exts :supported-versions)))
                     :key-share (first (getf exts :key-share))
                     :hrr-group (getf exts :hrr-group)
+                    :ech-confirmation (getf exts :ech-confirmation)
                     :pre-shared-key-selected (getf exts :pre-shared-key-selected)))))))))
 
 (defun parse-client-hello-extensions (payload pos)

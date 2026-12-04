@@ -51,8 +51,11 @@
                               alpn-protocols hostname
                               verify-mode ca-certificates ca-file ca-path
                               servername-provider
-                              session-cache method)
-  (declare (ignore method))
+                              session-cache method
+                              ech-configs ech-enabled)
+  ;; The OpenSSL backend does not expose ECH yet.  Accept the keywords so a
+  ;; caller can share its context-building code with the pure-Lisp backend.
+  (declare (ignore method ech-configs ech-enabled))
   (let* ((protocols (or (when (or min-version max-version)
                           (let ((mn (cond ((keywordp min-version)
                                            (case min-version (:tls-1.0 #x0301) (:tls-1.1 #x0302)
@@ -1030,3 +1033,21 @@ well as the leaf."
                       ((= rc 0) :rejected)
                       ((= rc -1) :want-write)
                       (t :error)))))))
+
+;;; ECH API parity.  The pure-Lisp backend can offer ECH; the OpenSSL backend
+;;; ignores the configuration and never reports acceptance.
+(defun tls-context-ech-configs (ctx)
+  (declare (ignore ctx))
+  nil)
+
+(defun tls-context-ech-enabled (ctx)
+  (declare (ignore ctx))
+  nil)
+
+(defun tls-context-ech-accepted (ctx)
+  (declare (ignore ctx))
+  nil)
+
+(defun tls-ech-accepted-p (ctx)
+  (declare (ignore ctx))
+  nil)

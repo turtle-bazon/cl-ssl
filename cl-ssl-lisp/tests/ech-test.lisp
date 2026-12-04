@@ -1,0 +1,243 @@
+(in-package #:cl-ssl-lisp-tests)
+
+(defun test-hex (string)
+  (ironclad-unsafe:hex-string-to-byte-array string))
+
+(defun test-octets (&rest pieces)
+  (apply #'concatenate '(vector (unsigned-byte 8)) pieces))
+
+(defun test-ech-config-list-bytes ()
+  "A live ECHConfigList from crypto.cloudflare.com's HTTPS record."
+  (cl-base64:base64-string-to-usb8-array
+   "AEX+DQBBQAAgACCH2/yaAfKQ1cQDgGS8Qf9AA14/1OFe49ZVIvjWCKBuJAAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="))
+
+(defun test-find-client-hello-extension (body type)
+  "The value of extension TYPE in a ClientHello body, or NIL."
+  (let* ((sid-len (aref body 34))
+         (pos (+ 2 32 1 sid-len))
+         (cs-len (logior (ash (aref body pos) 8) (aref body (1+ pos))))
+         (pos (+ pos 2 cs-len))
+         (comp-len (aref body pos))
+         (pos (+ pos 1 comp-len))
+         (ext-len (logior (ash (aref body pos) 8) (aref body (1+ pos))))
+         (end (+ pos 2 ext-len)))
+    (incf pos 2)
+    (loop while (< pos end)
+          do (let ((ext-type (logior (ash (aref body pos) 8)
+                                     (aref body (1+ pos))))
+                   (len (logior (ash (aref body (+ pos 2)) 8)
+                                (aref body (+ pos 3)))))
+               (when (= ext-type type)
+                 (return-from test-find-client-hello-extension
+                   (subseq body (+ pos 4) (+ pos 4 len))))
+               (incf pos (+ 4 len))))
+    nil))
+
+(defun test-make-ech-config (public-key public-name max-name)
+  (let ((suite (cl-ssl.ech:make-ech-hpke-cipher-suite :kdf-id 1 :aead-id 1)))
+    (values
+     (cl-ssl.ech:make-ech-config
+      :version cl-ssl.ech:+ech-version+
+      :contents (cl-ssl.ech:make-ech-config-contents
+                 :key-config (cl-ssl.ech:make-ech-hpke-key-config
+                              :config-id 7
+                              :kem-id cl-ssl.ech:+hpke-kem-x25519-sha256+
+                              :public-key public-key
+                              :cipher-suites (list suite))
+                 :maximum-name-length max-name
+                 :public-name public-name
+                 :extensions (make-array 0 :element-type '(unsigned-byte 8))))
+     suite)))
+
+(defun test-make-ech-state (config suite hostname)
+  (let ((state (cl-ssl.handshake::init-handshake-state)))
+    (setf (cl-ssl.handshake::handshake-state-version state) #x0304
+          (cl-ssl.handshake::handshake-state-hostname state) hostname
+          (cl-ssl.handshake::handshake-state-session-id state)
+          (cl-ssl.crypto:generate-random-bytes 32)
+          (cl-ssl.handshake::handshake-state-ech-config state) config
+          (cl-ssl.handshake::handshake-state-ech-cipher-suite state) suite)
+    state))
+
+(defun test-ech-client-hello (config suite private-key hostname)
+  "Build an ECH ClientHello, then decrypt the inner one as the server would.
+Returns a plist describing what the test saw."
+  (let* ((state (test-make-ech-state config suite hostname)))
+    (multiple-value-bind (outer inner ech-p)
+        (cl-ssl.handshake::encode-client-hello state)
+      (let* ((outer-body (subseq outer 4))
+             (inner-body (subseq inner 4))
+             (outer-ch (cl-ssl.handshake::decode-client-hello outer-body))
+             (inner-ch (cl-ssl.handshake::decode-client-hello inner-body))
+             (ech-data (test-find-client-hello-extension
+                        outer-body
+                        cl-ssl.handshake::+ext-encrypted-client-hello+))
+             (decoded (cl-ssl.ech:decode-ech-outer-extension-data ech-data))
+             (payload (getf decoded :payload))
+             (aad (copy-seq outer-body))
+             (inner-ech-data (test-find-client-hello-extension
+                              inner-body
+                              cl-ssl.handshake::+ext-encrypted-client-hello+)))
+        (fill aad 0 :start (- (length outer-body) (length payload)))
+        (let* ((ctx (cl-ssl.ech:hpke-setup-base-r
+                     (getf decoded :enc) private-key
+                     (cl-ssl.ech:ech-config-info config)))
+               (plain (cl-ssl.ech:hpke-open ctx aad payload))
+               (plain-ch (cl-ssl.handshake::decode-client-hello plain)))
+          (list :ech-p ech-p
+                :outer-sni (getf outer-ch :server-name)
+                :inner-sni (getf inner-ch :server-name)
+                :outer-random (subseq outer-body 2 34)
+                :inner-random (subseq inner-body 2 34)
+                :inner-marker (cl-ssl.ech:decode-ech-outer-extension-data
+                               inner-ech-data)
+                :plain-sni (getf plain-ch :server-name)
+                :plain-length (length plain)))))))
+
+(defun run-ech-tests (check)
+  (funcall check "HPKE RFC 9180 A.1.1 decrypts and seals"
+    (lambda ()
+      (let* ((info (test-hex "4f6465206f6e2061204772656369616e2055726e"))
+             (sk-r (test-hex "4612c550263fc8ad58375df3f557aac531d26850903e55a9f23f21d8534e8ac8"))
+             (enc (test-hex "37fda3567bdbd628e88668c3c8d7e97d1d1253b6d4ea6d44c150f741f1bf4431"))
+             (expected-shared
+               (test-hex "fe0e18c9f024ce43799ae393c7e8fe8fce9d218875e8227b0187c04e7d2ea1fc"))
+             (shared (cl-ssl.ech::hpke-decap enc sk-r))
+             (ctx (cl-ssl.ech:hpke-key-schedule shared info 32 1 1))
+             (expected-key (test-hex "4531685d41d65f03dc48f6b8302c05b0"))
+             (expected-nonce (test-hex "56d890e5accaaf011cff4b7d"))
+             (pt (test-hex "4265617574792069732074727574682c20747275746820626561757479"))
+             (aad (test-hex "436f756e742d30"))
+             (ct (cl-ssl.ech:hpke-seal ctx aad pt))
+             (expected-ct
+               (test-hex "f938558b5d72f1a23810b4be2ab4f84331acc02fc97babc53a52ae8218a355a96d8770ac83d07bea87e13c512a"))
+             (receiver (cl-ssl.ech:hpke-key-schedule shared info 32 1 1)))
+        (and (equalp shared expected-shared)
+             (equalp (cl-ssl.ech:hpke-context-key ctx) expected-key)
+             (equalp (cl-ssl.ech:hpke-context-base-nonce ctx) expected-nonce)
+             (equalp ct expected-ct)
+             (equalp (cl-ssl.ech:hpke-open receiver aad ct) pt)))))
+
+  (funcall check "ECHConfigList parses and selects X25519/AES-128-GCM"
+    (lambda ()
+      (let* ((configs (cl-ssl.ech:parse-ech-config-list
+                       (test-ech-config-list-bytes))))
+        (multiple-value-bind (config suite)
+            (cl-ssl.ech:select-ech-config configs)
+          (let ((contents (cl-ssl.ech:ech-config-contents config)))
+            (and config
+                 suite
+                 (= (length configs) 1)
+                 (string= (cl-ssl.ech:ech-config-contents-public-name contents)
+                          "cloudflare-ech.com")
+                 (= (cl-ssl.ech:ech-hpke-cipher-suite-kdf-id suite) 1)
+                 (= (cl-ssl.ech:ech-hpke-cipher-suite-aead-id suite) 1)))))))
+
+  (funcall check "ECHConfig serialization round-trips"
+    (lambda ()
+      (let* ((bytes (test-ech-config-list-bytes))
+             (config (first (cl-ssl.ech:parse-ech-config-list bytes)))
+             (again (cl-ssl.ech:serialize-ech-config-list (list config))))
+        (equalp bytes again))))
+
+  (funcall check "ECH padding rounds the inner ClientHello to 32 bytes"
+    (lambda ()
+      (let ((with-sni (cl-ssl.ech:ech-padding-length 100 32 10))
+            (without-sni (cl-ssl.ech:ech-padding-length 100 32 0)))
+        (and (= (mod (+ 100 with-sni) 32) 0)
+             (= (mod (+ 100 without-sni) 32) 0)
+             (>= without-sni with-sni)))))
+
+  (funcall check "ECH outer hides the real SNI and the inner decrypts"
+    (lambda ()
+      (multiple-value-bind (sk pk)
+          (cl-ssl.crypto:ecdh-generate-key :x25519)
+        (multiple-value-bind (config suite)
+            (test-make-ech-config pk "public.example" 32)
+          (let ((seen (test-ech-client-hello
+                       config suite sk "secret.example")))
+            (and (getf seen :ech-p)
+                 (string= (getf seen :outer-sni) "public.example")
+                 (string= (getf seen :inner-sni) "secret.example")
+                 (not (equalp (getf seen :outer-random)
+                              (getf seen :inner-random)))
+                 (eql (getf seen :inner-marker) :inner)
+                 (string= (getf seen :plain-sni) "secret.example")
+                 (zerop (mod (getf seen :plain-length) 32))))))))
+
+  (funcall check "ECH accept confirmation is checked against ServerHello.random"
+    (lambda ()
+      (let* ((state (cl-ssl.handshake::init-handshake-state))
+             (ctx (cl-ssl:make-tls-context))
+             (inner-random (cl-ssl.crypto:generate-random-bytes 32))
+             (inner (cl-ssl.handshake::encode-handshake
+                     cl-ssl.handshake::+handshake-client-hello+
+                     (test-octets (vector 3 3) inner-random
+                                  (make-array 10 :element-type '(unsigned-byte 8)
+                                              :initial-element 0))))
+             (sh (cl-ssl.handshake::encode-handshake
+                  cl-ssl.handshake::+handshake-server-hello+
+                  (test-octets (vector 3 3)
+                               (make-array 32 :element-type '(unsigned-byte 8)
+                                           :initial-element 0)
+                               (vector 0) (vector #x13 #x01) (vector 0)
+                               (vector 0 0)))))
+        (setf (cl-ssl.handshake::handshake-state-version state) #x0304
+              (cl-ssl.handshake::handshake-state-ech-config state)
+              (cl-ssl.ech:make-ech-config)
+              (cl-ssl.handshake::handshake-state-ech-offered-p state) t
+              (cl-ssl.handshake::handshake-state-ech-inner-random state)
+              inner-random)
+        (cl-ssl.handshake:append-handshake-message state inner)
+        (cl-ssl.handshake:append-handshake-message state sh)
+        (let* ((transcript-hash (cl-ssl.crypto:sha256 (test-octets inner sh)))
+               (confirmation (cl-ssl.ech:ech-accept-confirmation
+                              inner-random transcript-hash :sha256))
+               (sh-data (list :cipher-suite #x1301
+                              :server-random
+                              (test-octets
+                               (make-array 24 :element-type '(unsigned-byte 8)
+                                           :initial-element 0)
+                               confirmation))))
+          (and (cl-ssl::tls-client-check-ech-server-hello
+                state sh sh-data ctx)
+               (cl-ssl:tls-ech-accepted-p ctx))))))
+
+  (funcall check "ECH rejection is not silently treated as success"
+    (lambda ()
+      (let* ((state (cl-ssl.handshake::init-handshake-state))
+             (ctx (cl-ssl:make-tls-context))
+             (inner-random (cl-ssl.crypto:generate-random-bytes 32))
+             (inner (cl-ssl.handshake::encode-handshake
+                     cl-ssl.handshake::+handshake-client-hello+
+                     (test-octets (vector 3 3) inner-random
+                                  (make-array 10 :element-type '(unsigned-byte 8)
+                                              :initial-element 0))))
+             (sh (cl-ssl.handshake::encode-handshake
+                  cl-ssl.handshake::+handshake-server-hello+
+                  (test-octets (vector 3 3)
+                               (make-array 32 :element-type '(unsigned-byte 8)
+                                           :initial-element 0)
+                               (vector 0) (vector #x13 #x01) (vector 0)
+                               (vector 0 0)))))
+        (setf (cl-ssl.handshake::handshake-state-version state) #x0304
+              (cl-ssl.handshake::handshake-state-ech-config state)
+              (cl-ssl.ech:make-ech-config)
+              (cl-ssl.handshake::handshake-state-ech-offered-p state) t
+              (cl-ssl.handshake::handshake-state-ech-public-name state)
+              "public.example"
+              (cl-ssl.handshake::handshake-state-ech-inner-random state)
+              inner-random)
+        (cl-ssl.handshake:append-handshake-message state inner)
+        (cl-ssl.handshake:append-handshake-message state sh)
+        (let ((sh-data (list :cipher-suite #x1301
+                             :server-random
+                             (cl-ssl.crypto:generate-random-bytes 32))))
+          (handler-case
+              (progn
+                (cl-ssl::tls-client-check-ech-server-hello
+                 state sh sh-data ctx)
+                nil)
+            (cl-ssl:tls-ech-rejected (condition)
+              (string= (cl-ssl:tls-ech-rejected-public-name condition)
+                       "public.example"))))))))

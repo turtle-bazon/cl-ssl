@@ -3,7 +3,7 @@
   :author "Azamat S. Kalimoulline"
   :version "0.0.1.0"
   :license "GPL-3.0-or-later"
-  :depends-on (#:cl-ssl #:fiveam)
+  :depends-on (#:cl-ssl #:fiveam #:cl-base64)
   :serial t
   :components ((:module "tests"
                 :serial t
@@ -14,6 +14,7 @@
                              (:file "record-test")
                              (:file "handshake-test")
                              (:file "tls13-test")
+                             (:file "ech-test")
                              (:file "e2e-test")
                              (:file "version-test")
                              (:file "run-tests")))))

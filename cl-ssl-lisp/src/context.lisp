@@ -25,7 +25,8 @@
                               (protocols '(:tls-1.2 :tls-1.3))
                               cipher-suites alpn-protocols hostname
                               verify-mode ca-certificates session-cache
-                              single-use-tickets servername-provider)
+                              single-use-tickets servername-provider
+                              ech-configs (ech-enabled t))
   "Create a TLS context with optional PEM certificate/key paths,
 allowed protocol versions, cipher suites, ALPN protocols, and hostname.
 SINGLE-USE-TICKETS makes a session ticket resumable once only."
@@ -62,6 +63,9 @@ SINGLE-USE-TICKETS makes a session ticket resumable once only."
       (setf (tls-context-single-use-tickets ctx) single-use-tickets))
     (when servername-provider
       (setf (tls-context-servername-provider ctx) servername-provider))
+    (when ech-configs
+      (setf (tls-context-ech-configs ctx) ech-configs))
+    (setf (tls-context-ech-enabled ctx) ech-enabled)
     ctx))
 
 (defun tls-context-add-protocol (ctx protocol)
@@ -193,3 +197,8 @@ If PATH is already a CA store object, use it directly."
   "Set certificate verification mode. MODE is :none, :peer, or :fail-if-no-peer-cert."
   (setf (tls-context-verify-mode ctx) mode)
   ctx)
+
+(defun tls-ech-accepted-p (ctx)
+  "T when the last client handshake on CTX used ECH and the server accepted
+it.  NIL when ECH was not offered, was rejected, or this is a server."
+  (not (null (tls-context-ech-accepted ctx))))

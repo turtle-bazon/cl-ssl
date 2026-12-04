@@ -48,6 +48,12 @@
   ;; The server handshake calls it before it sends the certificate.
   servername-provider
   hostname          ; server hostname for verification
+  ;; Encrypted Client Hello: an ECHConfigList (raw octets) or a list of parsed
+  ;; cl-ssl.ech:ech-config objects supplied by the caller, and whether to use
+  ;; it.  The library never performs DNS itself.
+  ech-configs
+  (ech-enabled t)
+  ech-accepted      ; T when the handshake confirmed ECH acceptance
   session-cache     ; session cache for resumption
   (session-cache-lock (bordeaux-threads:make-lock "session-cache"))
   ;; When true, a session ticket may be resumed only once: the server burns the

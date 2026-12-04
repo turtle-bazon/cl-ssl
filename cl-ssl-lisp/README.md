@@ -17,6 +17,9 @@ binary streams, with no FFI or external TLS library.
   default in TLS 1.3, with X25519/P-256/P-384 fallback
 - **Post-quantum authentication**: ML-DSA-44/65/87 certificates and
   `CertificateVerify`, including PKCS#8 seed loading
+- **Encrypted Client Hello (ECH)**: client-side RFC 9849 with HPKE,
+  `ClientHelloInner`/`ClientHelloOuter`, padding, HRR confirmation and
+  acceptance detection; the caller supplies the `ECHConfigList`
 - **CRL checking**: parse and verify CRLs during chain validation, including
   distribution-point fetching through a caller-installed fetcher
 - **Session resumption** for both TLS 1.2 (session ID) and TLS 1.3 (tickets)
@@ -76,6 +79,25 @@ binary streams, with no FFI or external TLS library.
   :hostname "example.com"              ; SNI + hostname verification
   )
 ```
+
+## Encrypted Client Hello
+
+ECH is enabled by giving the context an `ECHConfigList` from the target's
+DNS HTTPS record. The library never performs DNS itself:
+
+```common-lisp
+(let ((ctx (cl-ssl:make-tls-context :hostname "crypto.cloudflare.com"
+                                    :verify-mode :peer)))
+  (setf (cl-ssl:tls-context-ech-configs ctx) ech-config-list-bytes)
+  (cl-ssl:tls-handshake ctx stream :client)
+  (cl-ssl:tls-ech-accepted-p ctx))       ; T when the server accepted ECH
+```
+
+The outer hello carries the configuration's `public_name`; the inner hello
+carries the real SNI and is HPKE-encrypted. `cl-ssl.ech:parse-ech-config-list`
+is available if you want to inspect the configuration first. A rejected ECH
+signals `cl-ssl:tls-ech-rejected`; retry with a fresh configuration rather
+than treating the outer connection as authenticated for the origin.
 
 ## API overview
 

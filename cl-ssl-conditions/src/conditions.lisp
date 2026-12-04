@@ -26,6 +26,19 @@
              (format s "Connection closed while reading ~A"
                      (tls-peer-closed-what c)))))
 
+;;; ECH rejection.  A client that offered ECH must not silently continue with
+;;; the outer ClientHello: RFC 9849 requires it to authenticate the public
+;;; name and then abort with ech_required.  This condition carries what the
+;;; caller needs to retry with a fresh configuration.
+(define-condition tls-ech-rejected (tls-error)
+  ((public-name :initarg :public-name :reader tls-ech-rejected-public-name
+                :initform nil)
+   (retry-configs :initarg :retry-configs
+                  :reader tls-ech-rejected-retry-configs :initform nil))
+  (:report (lambda (c s)
+             (format s "Server rejected Encrypted Client Hello~@[ for ~A~]"
+                     (tls-ech-rejected-public-name c)))))
+
 (defun peer-closed (what)
   "Signal TLS-PEER-CLOSED."
   (error 'tls-peer-closed :what what))

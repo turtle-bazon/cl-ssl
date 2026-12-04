@@ -178,7 +178,15 @@
            #:tls-client-handshake-step
            #:tls-client-progress-of
            #:tls13-server-handshake-step
-           #:tls-receive-application-data-step))
+           #:tls-receive-application-data-step
+           ;; Encrypted Client Hello
+           #:tls-context-ech-configs
+           #:tls-context-ech-enabled
+           #:tls-context-ech-accepted
+           #:tls-ech-accepted-p
+           #:tls-ech-rejected
+           #:tls-ech-rejected-public-name
+           #:tls-ech-rejected-retry-configs))
 
 (defpackage #:cl-ssl.asn1
   (:use #:cl)
@@ -346,6 +354,8 @@
             #:tls13-record-decrypt
             #:aes-256-gcm-encrypt
             #:aes-256-gcm-decrypt
+            #:chacha20-poly1305-aead-encrypt
+            #:chacha20-poly1305-aead-decrypt
             #:tls13-resumption-master-secret
             #:tls13-resumption-psk
             #:tls13-compute-finished-key
@@ -379,3 +389,62 @@
             #:+tls-version-1-1+
             #:+tls-version-1-2+))
 
+
+(defpackage #:cl-ssl.ech
+  (:use #:cl)
+  (:export #:+ech-version+
+           #:+ech-extension+
+           #:+ech-outer-extensions-extension+
+           #:+hpke-kem-x25519-sha256+
+           #:+hpke-kdf-hkdf-sha256+
+           #:+hpke-kdf-hkdf-sha384+
+           #:+hpke-aead-aes-128-gcm+
+           #:+hpke-aead-aes-256-gcm+
+           #:+hpke-aead-chacha20-poly1305+
+           #:ech-hpke-cipher-suite
+           #:make-ech-hpke-cipher-suite
+           #:ech-hpke-cipher-suite-kdf-id
+           #:ech-hpke-cipher-suite-aead-id
+           #:ech-hpke-key-config
+           #:make-ech-hpke-key-config
+           #:ech-hpke-key-config-config-id
+           #:ech-hpke-key-config-kem-id
+           #:ech-hpke-key-config-public-key
+           #:ech-hpke-key-config-cipher-suites
+           #:ech-config-contents
+           #:make-ech-config-contents
+           #:ech-config-contents-key-config
+           #:ech-config-contents-maximum-name-length
+           #:ech-config-contents-public-name
+           #:ech-config-contents-extensions
+           #:ech-config
+           #:make-ech-config
+           #:ech-config-version
+           #:parse-ech-config
+           #:parse-ech-config-list
+           #:serialize-ech-config
+           #:serialize-ech-config-list
+           #:select-ech-config
+           #:ech-hpke-cipher-suite-supported-p
+           #:hpke-context
+           #:hpke-context-key
+           #:hpke-context-base-nonce
+           #:hpke-context-exporter-secret
+           #:hpke-context-seq
+           #:hpke-context-kem-id
+           #:hpke-context-kdf-id
+           #:hpke-context-aead-id
+           #:hpke-setup-base-s
+           #:hpke-setup-base-r
+           #:hpke-encap
+           #:hpke-decap
+           #:hpke-key-schedule
+           #:hpke-seal
+           #:hpke-open
+           #:encode-ech-outer-extension-data
+           #:encode-ech-inner-extension-data
+           #:decode-ech-outer-extension-data
+           #:ech-padding-length
+           #:ech-accept-confirmation
+           #:ech-hrr-accept-confirmation
+           #:ech-config-info))

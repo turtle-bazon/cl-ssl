@@ -24,6 +24,7 @@
                              (:file "pclmul")
                              (:file "pclmul-glue")
                              (:file "crypto")
+                             (:file "ech")
                              (:file "buffered-stream")
                              (:file "record")
                              (:file "handshake")

@@ -723,6 +723,109 @@ HelloRetryRequest, which is the one ServerHello that carries no key."
           (cl-ssl.handshake::handshake-state-tls13-selected-group hs-state)
           (car (getf sh-data :key-share)))))
 
+(defun %ech-extension-value-offset (server-hello-message)
+  "Offset of the encrypted_client_hello extension value in a ServerHello
+message, or NIL.  Used only to zero the HRR confirmation for the transcript."
+  (let* ((pos (+ 4 2 32)))
+    (when (> (+ pos 1) (length server-hello-message))
+      (return-from %ech-extension-value-offset nil))
+    (let* ((sid-len (aref server-hello-message pos))
+           (ext-pos (+ pos 1 sid-len 2 1)))
+      (when (< ext-pos (length server-hello-message))
+        (let* ((ext-len (cl-ssl.handshake::%be16 server-hello-message ext-pos))
+               (end (min (+ ext-pos 2 ext-len)
+                         (length server-hello-message)))
+               (p (+ ext-pos 2)))
+          (loop while (< p end)
+                do (when (> (+ p 4) end)
+                     (return-from %ech-extension-value-offset nil))
+                   (let ((type (cl-ssl.handshake::%be16
+                                server-hello-message p))
+                         (len (cl-ssl.handshake::%be16
+                               server-hello-message (+ p 2))))
+                     (when (= type
+                              cl-ssl.handshake::+ext-encrypted-client-hello+)
+                       (return-from %ech-extension-value-offset (+ p 4)))
+                     (incf p (+ 4 len))))))))
+  nil)
+
+(defun %ech-transcript-hash (hs-state raw-payload modified-payload hash-type)
+  "Hash the handshake transcript with its last message replaced by
+MODIFIED-PAYLOAD.  RAW-PAYLOAD is what is currently at the end."
+  (let* ((messages (cl-ssl.handshake::handshake-state-handshake-messages
+                    hs-state))
+         (total (length messages))
+         (raw-length (length raw-payload)))
+    (unless (and (>= total raw-length)
+                 (equalp (subseq messages (- total raw-length)) raw-payload))
+      (error "ECH: ServerHello is not the last transcript message"))
+    (let ((transcript
+            (concatenate '(vector (unsigned-byte 8))
+                         (subseq messages 0 (- total raw-length))
+                         modified-payload)))
+      (ecase hash-type
+        (:sha256 (cl-ssl.crypto:sha256 transcript))
+        (:sha384 (cl-ssl.crypto:sha384 transcript))))))
+
+(defun tls-client-check-ech-server-hello (hs-state payload sh-data ctx)
+  "Check RFC 9849 Section 7.2 acceptance for a final ServerHello."
+  (when (and (cl-ssl.handshake::handshake-state-ech-config hs-state)
+             (cl-ssl.handshake::handshake-state-ech-offered-p hs-state))
+    (let* ((hash-type (tls13-suite-hash-type (getf sh-data :cipher-suite)))
+           ;; ServerHello.random occupies bytes 6..37 of the handshake
+           ;; message; the last eight are the accept confirmation.
+           (modified (copy-seq payload)))
+      (fill modified 0 :start 30 :end 38)
+      (let* ((hash (%ech-transcript-hash hs-state payload modified hash-type))
+             (expected (cl-ssl.ech:ech-accept-confirmation
+                        (cl-ssl.handshake::handshake-state-ech-inner-random
+                         hs-state)
+                        hash hash-type))
+             (actual (subseq (getf sh-data :server-random) 24 32)))
+        (if (and (= (cl-ssl.handshake::handshake-state-version hs-state)
+                    #x0304)
+                 (cl-ssl.crypto::constant-time-equalp actual expected))
+            (progn
+              (setf (cl-ssl.handshake::handshake-state-ech-accepted hs-state) t
+                    (tls-context-ech-accepted ctx) t)
+              t)
+            (error 'tls-ech-rejected
+                   :public-name
+                   (cl-ssl.handshake::handshake-state-ech-public-name
+                    hs-state)))))))
+
+(defun tls-client-check-ech-hrr (hs-state payload sh-data ctx)
+  "Check RFC 9849 Section 7.2.1 acceptance for a HelloRetryRequest."
+  (when (and (cl-ssl.handshake::handshake-state-ech-config hs-state)
+             (cl-ssl.handshake::handshake-state-ech-offered-p hs-state))
+    (let ((confirmation (getf sh-data :ech-confirmation)))
+      (unless (and confirmation (= (length confirmation) 8))
+        (error 'tls-ech-rejected
+               :public-name
+               (cl-ssl.handshake::handshake-state-ech-public-name hs-state)))
+      (let* ((offset (%ech-extension-value-offset payload))
+             (hash-type (tls13-suite-hash-type (getf sh-data :cipher-suite)))
+             (modified (copy-seq payload)))
+        (unless offset
+          (error "ECH: HelloRetryRequest lacks the ECH extension"))
+        (fill modified 0 :start offset :end (+ offset 8))
+        (let* ((hash (%ech-transcript-hash hs-state payload modified hash-type))
+               (expected (cl-ssl.ech:ech-hrr-accept-confirmation
+                          (cl-ssl.handshake::handshake-state-ech-inner-random
+                           hs-state)
+                          hash hash-type)))
+          (if (and (= (cl-ssl.handshake::handshake-state-version hs-state)
+                      #x0304)
+                   (cl-ssl.crypto::constant-time-equalp confirmation expected))
+              (progn
+                (setf (cl-ssl.handshake::handshake-state-ech-accepted hs-state)
+                      t)
+                t)
+              (error 'tls-ech-rejected
+                     :public-name
+                     (cl-ssl.handshake::handshake-state-ech-public-name
+                      hs-state))))))))
+
 (defun read-server-hello-for-client (stream hs-state ctx)
   "Read ServerHello, store cipher suite, server random, ALPN, negotiated version."
   (let ((payload (read-server-hello-record stream hs-state)))
@@ -741,7 +844,15 @@ HelloRetryRequest, which is the one ServerHello that carries no key."
       (read-server-hello-note-psk sh-data hs-state)
       (read-server-hello-note-key-share sh-data hs-state)
       (when (getf sh-data :alpn)
-        (setf (tls-context-negotiated-alpn ctx) (getf sh-data :alpn))))))
+        (setf (tls-context-negotiated-alpn ctx) (getf sh-data :alpn)))
+      ;; RFC 9849: a ServerHello or HelloRetryRequest carries the acceptance
+      ;; signal in a different place, and a client that offered ECH must not
+      ;; silently fall back to the outer handshake.
+      (when (and (cl-ssl.handshake::handshake-state-ech-config hs-state)
+                 (cl-ssl.handshake::handshake-state-ech-offered-p hs-state))
+        (if (getf sh-data :hrr-group)
+            (tls-client-check-ech-hrr hs-state payload sh-data ctx)
+            (tls-client-check-ech-server-hello hs-state payload sh-data ctx))))))
 
 (defun read-server-hello-done (stream hs-state)
   "Read ServerHelloDone and accumulate."
@@ -803,7 +914,46 @@ pending resumption offer."
   (when (tls-context-hostname ctx)
     (setf (cl-ssl.handshake::handshake-state-hostname hs-state)
           (tls-context-hostname ctx)))
-  (tls-client-offer-psk ctx hs-state))
+  (tls-client-offer-psk ctx hs-state)
+  (tls-client-setup-ech ctx hs-state))
+
+(defun tls-client-setup-ech (ctx hs-state)
+  "Select an ECHConfig for this handshake, if the caller supplied one.
+The configuration is either raw ECHConfigList bytes from a DNS HTTPS record or
+an already parsed list.  This implementation deliberately disables PSK when
+ECH is active: the outer ClientHello needs GREASE PSK, and a full handshake is
+safer than advertising a real identity in the clear."
+  (setf (tls-context-ech-accepted ctx) nil
+        (cl-ssl.handshake::handshake-state-ech-config hs-state) nil
+        (cl-ssl.handshake::handshake-state-ech-cipher-suite hs-state) nil
+        (cl-ssl.handshake::handshake-state-ech-hpke-context hs-state) nil
+        (cl-ssl.handshake::handshake-state-ech-enc hs-state) nil
+        (cl-ssl.handshake::handshake-state-ech-inner-message hs-state) nil
+        (cl-ssl.handshake::handshake-state-ech-inner-random hs-state) nil
+        (cl-ssl.handshake::handshake-state-ech-offered-p hs-state) nil
+        (cl-ssl.handshake::handshake-state-ech-accepted hs-state) nil
+        (cl-ssl.handshake::handshake-state-ech-public-name hs-state) nil)
+  (when (and (tls-context-ech-enabled ctx)
+             (tls-context-ech-configs ctx)
+             (>= (cl-ssl.handshake::handshake-state-version hs-state)
+                 #x0304))
+    (let* ((raw (tls-context-ech-configs ctx))
+           (configs (if (typep raw '(vector (unsigned-byte 8)))
+                        (cl-ssl.ech:parse-ech-config-list raw)
+                        raw)))
+      (multiple-value-bind (config suite)
+          (cl-ssl.ech:select-ech-config configs)
+        (when config
+          (setf (cl-ssl.handshake::handshake-state-ech-config hs-state) config
+                (cl-ssl.handshake::handshake-state-ech-cipher-suite hs-state)
+                suite
+                (cl-ssl.handshake::handshake-state-ech-hpke-context hs-state)
+                nil
+                (cl-ssl.handshake::handshake-state-ech-enc hs-state) nil
+                (cl-ssl.handshake::handshake-state-ech-accepted hs-state) nil
+                (cl-ssl.handshake::handshake-state-tls13-psk hs-state) nil
+                (cl-ssl.handshake::handshake-state-tls13-psk-offered hs-state)
+                nil))))))
 
 (defun apply-hrr-transcript-fixup (hs-state)
   "Replace ClientHello1 in the transcript with the synthetic message_hash
@@ -853,8 +1003,15 @@ ClientHello for the group it named and read the real ServerHello."
              (cl-ssl.handshake::handshake-state-tls13-hrr hs-state))
     (apply-hrr-transcript-fixup hs-state)
     (tls-client-retry-requested-group hs-state)
-    (send-handshake-record stream hs-state
-                           (cl-ssl.handshake::encode-client-hello hs-state))
+    (multiple-value-bind (message inner ech-p)
+        (cl-ssl.handshake::encode-client-hello hs-state)
+      (if ech-p
+          (progn
+            (send-record stream message
+                         :content-type cl-ssl.record::+content-handshake+
+                         :version #x0303)
+            (cl-ssl.handshake:append-handshake-message hs-state inner))
+          (send-handshake-record stream hs-state message)))
     (read-server-hello-for-client stream hs-state ctx)
     ;; CH#2 done; clear the HRR flag
     (setf (cl-ssl.handshake::handshake-state-tls13-hrr hs-state) nil)))
@@ -971,8 +1128,17 @@ peer wants, so they are a run of their own and share no code with either branch.
     (case phase
       (:client-hello
        (tls-client-init-state ctx hs-state)
-       (send-handshake-record stream hs-state
-                              (cl-ssl.handshake::encode-client-hello hs-state))
+       (multiple-value-bind (message inner ech-p)
+           (cl-ssl.handshake::encode-client-hello hs-state)
+         (if ech-p
+             ;; The network sees ClientHelloOuter; the transcript is the
+             ;; ClientHelloInner the server will reconstruct.
+             (progn
+               (send-record stream message
+                            :content-type cl-ssl.record::+content-handshake+
+                            :version #x0303)
+               (cl-ssl.handshake:append-handshake-message hs-state inner))
+             (send-handshake-record stream hs-state message)))
        :server-hello)
       (:server-hello
        (read-server-hello-for-client stream hs-state ctx)

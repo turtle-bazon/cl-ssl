@@ -69,6 +69,36 @@ Interop was verified against Cloudflare and Google for X25519MLKEM768, and
 against an OpenSSL 4.0.0 server for X25519MLKEM768 with an ML-DSA-65
 certificate and `CertificateVerify` under peer verification.
 
+## Encrypted Client Hello
+
+The pure-Lisp backend implements client-side ECH (RFC 9849). The caller
+supplies an `ECHConfigList` from the server's DNS HTTPS record; the library
+does no DNS of its own:
+
+```common-lisp
+(let ((ctx (cl-ssl:make-tls-context :hostname "crypto.cloudflare.com"
+                                    :verify-mode :peer)))
+  (setf (cl-ssl:tls-context-ech-configs ctx) ech-config-list-bytes)
+  (cl-ssl:tls-handshake ctx stream :client)
+  (cl-ssl:tls-ech-accepted-p ctx))
+```
+
+The client builds a `ClientHelloInner` with the real SNI, encrypts it with
+HPKE (X25519, HKDF-SHA256/SHA-384, AES-128/256-GCM or ChaCha20-Poly1305) and
+sends a `ClientHelloOuter` whose SNI is the configuration's `public_name`.
+The padding follows RFC 9849 Section 6.1.3, and acceptance is checked against
+`ServerHello.random` or the `HelloRetryRequest` confirmation extension. The
+transcript uses the inner hello, and a retry after HRR reuses the HPKE context.
+
+If the server rejects ECH, the handshake signals `tls-ech-rejected` rather
+than silently falling back to the outer hello. ECH configurations are
+caller-supplied, so a stale configuration can be replaced by fetching a fresh
+HTTPS record and retrying. The OpenSSL FFI backend accepts the same
+`:ech-configs` keyword for API parity but does not implement ECH.
+
+Interop was verified against `crypto.cloudflare.com`: TLS 1.3 completed with
+peer verification and the server accepted ECH.
+
 ## Revocation
 
 The pure-Lisp backend supports OCSP stapling and CRL checking. Parse one or
