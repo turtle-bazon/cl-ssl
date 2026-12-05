@@ -129,7 +129,9 @@
            #:+ssl-ech-status-failed+
            #:+ssl-ech-status-not-tried+
            #:+ssl-ech-status-bad-name+
-           #:+ssl-ech-status-not-configured+)
+           #:+ssl-ech-status-not-configured+
+           #:+ssl-ech-status-failed-ech+
+           #:+ssl-ech-status-failed-ech-bad-name+)
 
   ;; BIO (for custom I/O)
   (:export #:bio-new

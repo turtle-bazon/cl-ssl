@@ -28,6 +28,8 @@
            #:+tls-ech-status-not-tried+
            #:+tls-ech-status-bad-name+
            #:+tls-ech-status-not-configured+
+           #:+tls-ech-status-failed-ech+
+           #:+tls-ech-status-failed-ech-bad-name+
            ;; context
            #:make-tls-context
            #:make-default-context

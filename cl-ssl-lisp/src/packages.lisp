@@ -124,6 +124,8 @@
            #:+tls-ech-status-not-tried+
            #:+tls-ech-status-bad-name+
            #:+tls-ech-status-not-configured+
+           #:+tls-ech-status-failed-ech+
+           #:+tls-ech-status-failed-ech-bad-name+
            #:make-tls-context
            #:make-default-context
            #:tls13-send-new-session-ticket

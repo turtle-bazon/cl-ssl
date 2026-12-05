@@ -17,6 +17,9 @@
 (defconstant +ssl-ech-status-not-tried+ cl-ssl:+tls-ech-status-not-tried+)
 (defconstant +ssl-ech-status-bad-name+ cl-ssl:+tls-ech-status-bad-name+)
 (defconstant +ssl-ech-status-not-configured+ cl-ssl:+tls-ech-status-not-configured+)
+(defconstant +ssl-ech-status-failed-ech+ cl-ssl:+tls-ech-status-failed-ech+)
+(defconstant +ssl-ech-status-failed-ech-bad-name+
+  cl-ssl:+tls-ech-status-failed-ech-bad-name+)
 
 (defvar *ech-supported-p* nil
   "Cached result of the ECH symbol probe.")

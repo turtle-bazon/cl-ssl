@@ -53,3 +53,7 @@
 (defconstant +tls-ech-status-not-tried+ -101)
 (defconstant +tls-ech-status-bad-name+ -102)
 (defconstant +tls-ech-status-not-configured+ -103)
+;; OpenSSL 4 emits these two when ECH was attempted and the server supplied
+;; its own ECHConfigList for a retry.
+(defconstant +tls-ech-status-failed-ech+ -105)
+(defconstant +tls-ech-status-failed-ech-bad-name+ -106)

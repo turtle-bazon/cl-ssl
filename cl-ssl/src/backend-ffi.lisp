@@ -367,7 +367,9 @@ are paths, so a concurrent table covers the sharing without a global lock.")
              (tls-context-ech-config-list ctx)
              (member (tls-context-ech-status ctx)
                      (list cl-ssl:+tls-ech-status-failed+
-                           cl-ssl:+tls-ech-status-not-tried+)))
+                           cl-ssl:+tls-ech-status-not-tried+
+                           cl-ssl:+tls-ech-status-failed-ech+
+                           cl-ssl:+tls-ech-status-failed-ech-bad-name+)))
     (let ((raw (tls-context-ech-retry-config ctx)))
       (error 'tls-ech-rejected
              :public-name nil
