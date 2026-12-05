@@ -1490,6 +1490,27 @@ Content type is extracted from the last byte of the decrypted inner plaintext."
   "Compute finished_key from BaseKey."
   (tls13-expand-secret base-key "finished" #() hash-type))
 
+(defun tls13-compute-binder-key (early-secret hash-type)
+  "Compute the resumption binder key (RFC 8446 7.1).
+
+binder_key = Derive-Secret(early_secret, \"res binder\", \"\").  The early
+traffic secret used by 0-RTT is a sibling derivation, not this key."
+  (tls13-derive-secret early-secret "res binder" #() hash-type))
+
+(defun tls13-compute-binder (early-secret prefix hash-type)
+  "Compute a PSK binder over PREFIX (RFC 8446 4.2.11.2).
+
+PREFIX is the truncated ClientHello, hashed with the session's hash.
+finished_key = HKDF-Expand-Label(binder_key, \"finished\", \"\"), where
+binder_key is Derive-Secret(early_secret, \"res binder\", \"\")."
+  (let ((finished-key
+          (tls13-compute-finished-key
+           (tls13-compute-binder-key early-secret hash-type)
+           hash-type)))
+    (ecase hash-type
+      (:sha256 (hmac-sha256 finished-key (sha256 prefix)))
+      (:sha384 (hmac-sha384 finished-key (sha384 prefix))))))
+
 (defun tls13-compute-finished-verify-data (base-key transcript-hash hash-type)
   "Compute TLS 1.3 Finished verify data.
 BASE-KEY is the handshake traffic secret (or application traffic secret).

@@ -24,6 +24,9 @@
   ech-accepted
   ech-retry-config
   max-early-data
+  early-data
+  early-data-received
+  early-data-read-done
   alpn-protocols
   negotiated-alpn
   verify-mode
@@ -373,8 +376,46 @@ are paths, so a concurrent table covers the sharing without a global lock.")
                (ignore-errors
                  (cl-ssl.ech:parse-ech-config-list raw)))))))
 
+(defun %ffi-max-early-data (ctx)
+  "The early-data limit this context accepts or sends."
+  (or (tls-context-max-early-data ctx) *max-early-data* 0))
+
+(defun %read-server-early-data-once (conn ctx)
+  "One SSL_read_early_data call, buffering any bytes it returns.
+Returns :DATA when bytes were read, :DONE at FINISH, or :STARVED when the
+memory BIO has no more input.  libssl requires these calls to happen before
+SSL_accept, so the callers use this as the first IO on a server connection."
+  (cffi:with-foreign-objects ((buf :unsigned-char 16384)
+                              (nread :int))
+    (let ((rc (cl-ssl-ffi::ssl-read-early-data-raw
+               (cl-ssl-ffi:ssl-connection-pointer conn)
+               buf 16384 nread)))
+      (cond
+        ((= rc 1)
+         (let* ((n (max 0 (min (cffi:mem-ref nread :int) 16384)))
+                (chunk (make-array n :element-type '(unsigned-byte 8))))
+           (dotimes (i n)
+             (setf (aref chunk i) (cffi:mem-ref buf :unsigned-char i)))
+           (setf (tls-context-early-data-received ctx)
+                 (nconc (tls-context-early-data-received ctx) (list chunk)))
+           :data))
+        ((= rc 2) :done)
+        (t
+         (let ((code (cl-ssl-ffi::ssl-get-error-raw
+                      (cl-ssl-ffi:ssl-connection-pointer conn) rc)))
+           (if (member code (list cl-ssl-ffi::+ssl-error-want-read+
+                                  cl-ssl-ffi::+ssl-error-want-write+))
+               :starved
+               (error 'tls-handshake-error
+                      :message
+                      (format nil "SSL_read_early_data failed: ~A" code)))))))))
+
 (defun tls-handshake (ctx stream &optional (role :server))
   (setf (tls-context-stream ctx) stream)
+  ;; A context may run more than one handshake; the previous connection's
+  ;; early-data bookkeeping must not leak into this one.
+  (setf (tls-context-early-data-read-done ctx) nil
+        (tls-context-early-data-received ctx) nil)
   (let* ((method (if (eq role :server) :server :client))
          (ffi-ctx (%ensure-ffi-ctx ctx :method method))
          (conn (cl-ssl-ffi:make-ssl-connection ffi-ctx)))
@@ -392,10 +433,49 @@ are paths, so a concurrent table covers the sharing without a global lock.")
           (let ((rbio (cl-ssl-ffi:bio-new stream (function cl-ssl-ffi::lisp-bio-read) (function cl-ssl-ffi::lisp-bio-write)))
                 (wbio (cl-ssl-ffi:bio-new stream (function cl-ssl-ffi::lisp-bio-read) (function cl-ssl-ffi::lisp-bio-write))))
             (cl-ssl-ffi::ssl-set-bio conn rbio wbio))))
+    ;; libssl requires 0-RTT bytes to be written before the handshake starts.
+    ;; TLS13-WRITE-EARLY-DATA queues them until the transport and the resumption
+    ;; session are attached; write them here, then run the handshake.
+    (when (and (eq role :client)
+               (tls-context-early-data ctx)
+               (plusp (length (tls-context-early-data ctx))))
+      (let* ((data (tls-context-early-data ctx))
+             (len (length data))
+             (pos 0))
+        (cffi:with-foreign-object (buf :unsigned-char len)
+          (dotimes (i len)
+            (setf (cffi:mem-aref buf :unsigned-char i) (aref data i)))
+          (loop while (< pos len)
+                do (multiple-value-bind (rc written)
+                       (cl-ssl-ffi:ssl-write-early-data
+                        conn (cffi:inc-pointer buf pos) (- len pos))
+                     (unless (= rc 1)
+                       (error 'tls-handshake-error
+                              :message
+                              (format nil "SSL_write_early_data failed: ~A"
+                                      (cl-ssl-ffi:ssl-get-error conn rc))))
+                     (when (<= written 0)
+                       (error 'tls-handshake-error
+                              :message "SSL_write_early_data made no progress"))
+                     (incf pos written)))))
+      (setf (tls-context-early-data ctx) nil))
     (handler-case
         (ecase role
           (:client (cl-ssl-ffi:ssl-connect conn))
-          (:server (cl-ssl-ffi:ssl-accept conn)))
+          (:server
+           ;; libssl requires SSL_read_early_data to be the first IO on a
+           ;; server that accepts 0-RTT, before SSL_accept.
+           (when (plusp (%ffi-max-early-data ctx))
+             (loop
+               (let ((state (%read-server-early-data-once conn ctx)))
+                 (cond ((eq state :done)
+                        (setf (tls-context-early-data-read-done ctx) t)
+                        (return))
+                       ((eq state :starved)
+                        ;; A stream that is not a socket cannot be advanced
+                        ;; here; accept will reject early data rather than spin.
+                        (return))))))
+           (cl-ssl-ffi:ssl-accept conn)))
       (cl-ssl-ffi:ssl-error (e)
         (error 'tls-handshake-error :message (format nil "~A" e)))
       (error (e)
@@ -845,7 +925,9 @@ the buffered stream around each step, which keeps the SSL cursor in OpenSSL."
     (let ((ffi-ctx (%ensure-ffi-ctx ctx :method role)))
       (let ((conn (cl-ssl-ffi:make-ssl-connection ffi-ctx)))
         (setf (tls-context-ffi-conn ctx) conn
-              (tls-context-stream ctx) stream)
+              (tls-context-stream ctx) stream
+              (tls-context-early-data-read-done ctx) nil
+              (tls-context-early-data-received ctx) nil)
         (let ((rbio (%make-memory-bio))
               (wbio (%make-memory-bio)))
           (setf (tls-context-ffi-rbio ctx) rbio
@@ -891,6 +973,21 @@ the buffered stream around each step, which keeps the SSL cursor in OpenSSL."
 (defun %handshake-step (ctx stream role raw-fn)
   (let ((conn (%ensure-stepped-ffi-conn ctx stream role)))
     (%feed-step-input ctx stream)
+    ;; libssl requires SSL_read_early_data to run before SSL_accept.  In the
+    ;; stepped path the server flight may be produced before all of the
+    ;; client's early data has arrived, so starve back to the event loop and
+    ;; resume here on the next step.
+    (when (and (eq role :server)
+               (plusp (%ffi-max-early-data ctx))
+               (not (tls-context-early-data-read-done ctx)))
+      (loop
+        (let ((state (%read-server-early-data-once conn ctx)))
+          (cond ((eq state :done)
+                 (setf (tls-context-early-data-read-done ctx) t)
+                 (return))
+                ((eq state :starved)
+                 (%drain-step-output ctx stream)
+                 (return-from %handshake-step :starved))))))
     (let ((result (funcall raw-fn conn)))
       (%drain-step-output ctx stream)
       (flet ((finish (status)
@@ -1070,9 +1167,10 @@ well as the leaf."
 
 
 (defun tls13-early-data-available-p (ctx)
-  "T when the peer's early data can be read on CTX."
-  (let ((conn (tls-context-ffi-conn ctx)))
-    (and conn (not (zerop (cl-ssl-ffi:ssl-in-early-data-p conn))))))
+  "T when 0-RTT data has been buffered or OpenSSL is in the early-data state."
+  (or (not (null (tls-context-early-data-received ctx)))
+      (let ((conn (tls-context-ffi-conn ctx)))
+        (and conn (not (zerop (cl-ssl-ffi:ssl-in-early-data-p conn)))))))
 
 (defun tls13-early-data-status (ctx)
   "OpenSSL early data status for CTX."
@@ -1080,41 +1178,51 @@ well as the leaf."
     (when conn (cl-ssl-ffi:ssl-get-early-data-status conn))))
 
 (defun tls13-read-early-data (ctx buffer)
-  "Read early data into BUFFER (a (unsigned-byte 8) vector).  Returns
-(values bytes-read status) where STATUS is :SUCCESS, :WANT-READ,
-:WANT-WRITE, :REJECTED or :ERROR."
-  (let ((conn (tls-context-ffi-conn ctx)))
-    (unless conn (return-from tls13-read-early-data (values 0 :error)))
-    (cffi:with-foreign-object (buf :unsigned-char (length buffer))
-      (multiple-value-bind (rc nread)
-          (cl-ssl-ffi:ssl-read-early-data conn buf (length buffer))
-        ;; NREAD is only meaningful when OpenSSL actually produced data.
-        ;; WANT_READ and other outcomes may leave it unset (or larger than
-        ;; the buffer), and copying it blindly walked past the end of the
-        ;; vector - the crash that made every TLS 1.3 handshake drop.
-        (let ((n (if (= rc 1) (max 0 (min nread (length buffer))) 0)))
-          (dotimes (i n)
-            (setf (aref buffer i) (cffi:mem-ref buf :unsigned-char i)))
-          (values n
-                  (cond ((= rc 1) :success)
-                        ((= rc 0) :rejected)
-                        ((= rc -1) :want-read)
-                        (t :error))))))))
+  "Copy buffered server 0-RTT data into BUFFER.  Returns
+(values bytes-read status) where STATUS is :SUCCESS, or :FINISH once every
+buffered chunk has been consumed, matching SSL_read_early_data."
+  (let ((chunks (tls-context-early-data-received ctx)))
+    (if (null chunks)
+        (values 0 :finish)
+        (let* ((chunk (first chunks))
+               (n (min (length buffer) (length chunk))))
+          (replace buffer chunk :end2 n)
+          (if (= n (length chunk))
+              (setf (tls-context-early-data-received ctx) (rest chunks))
+              (setf (first chunks) (subseq chunk n)))
+          (values n :success)))))
+
+(defun %early-data-write-status (conn rc)
+  "Map SSL_write_early_data's return and SSL_get_error to a status keyword."
+  (if (= rc 1)
+      :success
+      (let ((code (cl-ssl-ffi:ssl-get-error conn rc)))
+        (cond ((= code cl-ssl-ffi::+ssl-error-want-read+) :want-read)
+              ((= code cl-ssl-ffi::+ssl-error-want-write+) :want-write)
+              (t :error)))))
 
 (defun tls13-write-early-data (ctx buffer)
-  "Write BUFFER as TLS 1.3 early data.  Returns (values bytes-written status)."
+  "Write BUFFER as TLS 1.3 early data.  Returns (values bytes-written status).
+
+Before the handshake starts there is no SSL object yet, so the bytes are
+queued exactly as the pure-Lisp backend does; TLS-HANDSHAKE writes them with
+SSL_write_early_data before SSL_connect, which is the order libssl requires."
   (let ((conn (tls-context-ffi-conn ctx)))
-    (unless conn (return-from tls13-write-early-data (values 0 :error)))
-    (cffi:with-foreign-object (buf :unsigned-char (length buffer))
-      (dotimes (i (length buffer))
-        (setf (cffi:mem-ref buf :unsigned-char i) (aref buffer i)))
-      (multiple-value-bind (rc nwritten)
-          (cl-ssl-ffi:ssl-write-early-data conn buf (length buffer))
-        (values (if (= rc 1) (max 0 (min nwritten (length buffer))) 0)
-                (cond ((= rc 1) :success)
-                      ((= rc 0) :rejected)
-                      ((= rc -1) :want-write)
-                      (t :error)))))))
+    (if (null conn)
+        (progn
+          (let ((queued (tls-context-early-data ctx)))
+            (setf (tls-context-early-data ctx)
+                  (if queued
+                      (concatenate '(vector (unsigned-byte 8)) queued buffer)
+                      (copy-seq buffer))))
+          (values (length (tls-context-early-data ctx)) :success))
+        (cffi:with-foreign-object (buf :unsigned-char (length buffer))
+          (dotimes (i (length buffer))
+            (setf (cffi:mem-ref buf :unsigned-char i) (aref buffer i)))
+          (multiple-value-bind (rc nwritten)
+              (cl-ssl-ffi:ssl-write-early-data conn buf (length buffer))
+            (values (if (= rc 1) (max 0 (min nwritten (length buffer))) 0)
+                    (%early-data-write-status conn rc)))))))
 
 ;;; ECH API parity.  The OpenSSL backend stores the client ECHConfigList or
 ;;; the server ECH PEM key files and reports OpenSSL's ECH status.

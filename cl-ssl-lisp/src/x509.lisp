@@ -1066,16 +1066,49 @@ memoized; callers must treat it as read-only."
   (or *default-ca-store*
       (setf *default-ca-store* (%build-default-ca-store))))
 
+(defun %load-ca-bundle (store path)
+  "Load PATH into STORE, ignoring a file that is not a certificate bundle."
+  (when (and path (probe-file path))
+    (handler-case (ca-store-load-pem store path)
+      (error () nil))))
+
+(defun %load-ca-directory (store directory)
+  "Load every PEM certificate in DIRECTORY into STORE.
+This mirrors an OpenSSL hashed certificate directory closely enough for the
+default store: files that do not parse are skipped."
+  (when (and directory (plusp (length directory)) (probe-file directory))
+    (dolist (file (ignore-errors
+                   (directory
+                    (merge-pathnames "*.*"
+                                     (uiop:ensure-directory-pathname directory)))))
+      (when (pathname-name file)
+        (handler-case (ca-store-load-pem store file)
+          (error () nil))))))
+
 (defun %build-default-ca-store ()
-  (let ((store (make-ca-store)))
-    (dolist (path '("/etc/ssl/certs/ca-certificates.crt"
-                    "/etc/pki/tls/certs/ca-bundle.crt"
-                    "/etc/ssl/ca-bundle.pem"
-                    "/usr/share/ssl/certs/ca-bundle.crt"
-                    "/etc/ssl/cert.pem"
-                    "/etc/pki/tls/cacert.pem"))
-      (when (probe-file path)
-        (ca-store-load-pem store path)))
+  "System CA store, honouring the locations libssl's default paths use.
+
+SSL_CERT_FILE and SSL_CERT_DIR override the built-in bundle list exactly as
+they do for X509_STORE_set_default_paths.  SSL_CERT_DIR is a colon-separated
+list of directories."
+  (let ((store (make-ca-store))
+        (file (uiop:getenv "SSL_CERT_FILE"))
+        (dirs (uiop:getenv "SSL_CERT_DIR")))
+    (if (or (and file (plusp (length file)))
+            (and dirs (plusp (length dirs))))
+        (progn
+          (when (and file (plusp (length file)))
+            (%load-ca-bundle store file))
+          (when (and dirs (plusp (length dirs)))
+            (dolist (dir (uiop:split-string dirs :separator ":"))
+              (%load-ca-directory store dir))))
+        (dolist (path '("/etc/ssl/certs/ca-certificates.crt"
+                        "/etc/pki/tls/certs/ca-bundle.crt"
+                        "/etc/ssl/ca-bundle.pem"
+                        "/usr/share/ssl/certs/ca-bundle.crt"
+                        "/etc/ssl/cert.pem"
+                        "/etc/pki/tls/cacert.pem"))
+          (%load-ca-bundle store path)))
     store))
 
 ;;; Certificate chain verification

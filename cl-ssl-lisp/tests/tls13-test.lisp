@@ -107,6 +107,21 @@
                        expected-okm))))))
 
   ;; --- TLS 1.3 Key Schedule ---
+  (funcall check "RFC 8448 0-RTT binder key derivation"
+    (lambda ()
+      ;; early_secret from RFC 8448 section 4.  The finished key is
+      ;; HKDF-Expand-Label(binder_key, "finished", "") and the RFC gives
+      ;; both the early secret and the expanded key, so this catches the
+      ;; "res binder" step being skipped.
+      (let ((early (ironclad-unsafe:hex-string-to-byte-array
+                    "9b2188e9b2fc6d64d71dc329900e20bb41915000f678aa839cbb797cb7d8332c"))
+            (expected (ironclad-unsafe:hex-string-to-byte-array
+                       "5588673e72cb59c87d220caffe94f2dea9a3b1609f7d50e90a48227db9ed7eaa")))
+        (equalp (cl-ssl.crypto:tls13-compute-finished-key
+                 (cl-ssl.crypto:tls13-compute-binder-key early :sha256)
+                 :sha256)
+                expected))))
+
   (funcall check "TLS 1.3 extract secret (zero salt = PSK)"
     (lambda ()
       (let ((empty-salt (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))

@@ -504,7 +504,7 @@ alert rather than serving a certificate for another name."
   (ssl-set-max-early-data-raw (ssl-connection-pointer conn) max-bytes))
 
 (defun ssl-ctx-set-max-early-data (ctx max-bytes)
-  (ssl-ctx-set-max-early-data-raw ctx max-bytes))
+  (ssl-ctx-set-max-early-data-raw (ssl-context-pointer ctx) max-bytes))
 
 (defun ssl-read-early-data (conn buf size)
   (cffi:with-foreign-object (readbytes :int)

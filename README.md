@@ -146,10 +146,25 @@ queue data before the handshake:
 (cl-ssl:tls13-early-data-status ctx)   ; 2 accepted, 1 rejected, 0 not sent
 ```
 
-A server reads accepted data with `tls13-read-early-data`. The ticket's own
-limit and a per-ticket replay flag decide acceptance, and a rejected offer
-still completes the full handshake; the application must resend its payload
-as 1-RTT data when the status is `1`.
+The OpenSSL backend queues those bytes until the connection exists, then
+calls `SSL_write_early_data` before `SSL_connect`, which is the order libssl
+requires. A server reads accepted data with `tls13-read-early-data`; the
+OpenSSL backend consumes `SSL_read_early_data` before `SSL_accept`, in both
+the blocking and stepped handshake paths.
+
+The ticket's own limit and a per-ticket replay flag decide acceptance, and a
+rejected offer still completes the full handshake; the application must resend
+its payload as 1-RTT data when the status is `1`. Client and server 0-RTT were
+checked against OpenSSL 4 in both directions.
+
+## Trust stores
+
+Certificate verification follows libssl's default paths. `SSL_CERT_FILE` and
+`SSL_CERT_DIR` override them in both backends, exactly as they do for
+`X509_STORE_set_default_paths`. Platform-native stores such as the macOS
+Keychain or the Windows certificate APIs are not part of libssl and are not
+implemented here; an application that needs one should supply its own CA
+bundle or store.
 
 ## Revocation
 

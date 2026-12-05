@@ -370,6 +370,8 @@
             #:tls13-resumption-master-secret
             #:tls13-resumption-psk
             #:tls13-compute-finished-key
+            #:tls13-compute-binder-key
+            #:tls13-compute-binder
             #:tls13-compute-finished-verify-data
             #:tls13-certificate-verify-content
             #:tls13-sign-certificate-verify

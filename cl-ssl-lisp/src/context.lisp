@@ -241,10 +241,14 @@ If PATH is already a CA store object, use it directly."
           (values n :success)))))
 
 (defun tls13-write-early-data (ctx buffer)
-  "Queue BUFFER for 0-RTT. The ClientHello must not have been sent yet."
-  (unless (tls-context-early-data ctx)
-    (setf (tls-context-early-data ctx) (copy-seq buffer)))
-  (values (length (tls-context-early-data ctx)) :success))
+  "Queue BUFFER for 0-RTT. The ClientHello must not have been sent yet.
+Repeated calls append, as repeated SSL_write_early_data calls do."
+  (let ((queued (tls-context-early-data ctx)))
+    (setf (tls-context-early-data ctx)
+          (if queued
+              (concatenate '(vector (unsigned-byte 8)) queued buffer)
+              (copy-seq buffer)))
+    (values (length (tls-context-early-data ctx)) :success)))
 
 (defun tls-ech-status (ctx)
   "The OpenSSL-style ECH status of CTX's last handshake."

@@ -445,18 +445,13 @@ then secp256r1."
 (defun tls13-psk-binder-matches-p (psk hash-type prefix binder)
   "Check a client's PSK binder over the partial ClientHello PREFIX.
 The PSK is the only secret available before the handshake keys exist, so the
-binder comes from the early secret's finished key (RFC 8446 4.2.11.2)."
+binder comes from the early secret and the resumption binder key (RFC 8446
+4.2.11.2)."
   (let* ((hash-len (ecase hash-type (:sha256 32) (:sha384 48)))
          (zeros (make-array hash-len :element-type '(unsigned-byte 8)
                             :initial-element 0))
-         (early-secret (cl-ssl.crypto:tls13-extract-secret zeros psk hash-type))
-         (finished-key (cl-ssl.crypto:tls13-compute-finished-key
-                        early-secret hash-type)))
-    (equalp (ecase hash-type
-              (:sha256 (cl-ssl.crypto:hmac-sha256
-                        finished-key (cl-ssl.crypto:sha256 prefix)))
-              (:sha384 (cl-ssl.crypto:hmac-sha384
-                        finished-key (cl-ssl.crypto:sha384 prefix))))
+         (early-secret (cl-ssl.crypto:tls13-extract-secret zeros psk hash-type)))
+    (equalp (cl-ssl.crypto:tls13-compute-binder early-secret prefix hash-type)
             binder)))
 
 (defun tls13-binder-transcript-prefix (payload binder-len)
@@ -1173,6 +1168,32 @@ pending resumption offer."
     (setf (cl-ssl.handshake::handshake-state-tls13-early-data-write-seq hs-state)
           seq)))
 
+(defun tls-client-send-end-of-early-data (stream hs-state)
+  "Send EndOfEarlyData under the early traffic keys (RFC 8446 4.5).
+The following records switch to the handshake keys; this one does not."
+  (let* ((key (cl-ssl.handshake::handshake-state-tls13-early-data-write-key
+               hs-state))
+         (iv (cl-ssl.handshake::handshake-state-tls13-early-data-write-iv
+              hs-state))
+         (seq (cl-ssl.handshake::handshake-state-tls13-early-data-write-seq
+               hs-state))
+         (aead (tls13-suite-aead
+                (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
+         (message (cl-ssl.handshake::encode-handshake
+                   cl-ssl.handshake::+handshake-end-of-early-data+ #())))
+    (unless key
+      (error "No early-data write key for EndOfEarlyData"))
+    (let ((encrypted
+            (cl-ssl.crypto:tls13-record-encrypt
+             key iv seq cl-ssl.record::+content-handshake+ message aead)))
+      (send-record stream encrypted
+                   :content-type cl-ssl.record::+content-application-data+
+                   :version #x0303))
+    (setf (cl-ssl.handshake::handshake-state-tls13-early-data-write-seq hs-state)
+          (1+ seq))
+    (cl-ssl.handshake:append-handshake-message hs-state message)
+    (tls13-recompute-transcript hs-state)))
+
 (defun tls-client-setup-early-data (ctx hs-state)
   "Decide whether this ClientHello offers 0-RTT and reset its bookkeeping."
   (setf (tls-context-early-data-status ctx) 0
@@ -1443,12 +1464,15 @@ time, after our own Finished had already moved the transcript."
     (setf (cl-ssl.handshake::handshake-state-tls13-th-after-server-fin hs-state)
           th)
     (when (cl-ssl.handshake::handshake-state-tls13-early-data-accepted hs-state)
-      (tls13-send-handshake-message
-       stream hs-state
-       (cl-ssl.handshake::encode-handshake
-        cl-ssl.handshake::+handshake-end-of-early-data+ #())))
+      (tls-client-send-end-of-early-data stream hs-state))
     (tls13-client-send-certificate stream hs-state ctx)
     (tls13-client-send-finished stream hs-state)
+    ;; resumption_master_secret uses the transcript through the *client*
+    ;; Finished (RFC 8446 7.1), which is what the server hashes when it
+    ;; issues the ticket.
+    (setf (cl-ssl.handshake::handshake-state-tls13-th-after-client-fin hs-state)
+          (copy-seq
+           (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state)))
     (tls13-switch-to-app-keys hs-state th)
     (setf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state) 0
           (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state) 0
@@ -1502,7 +1526,17 @@ transcript twice."
        :tls13-encrypted-extensions)
       (:tls13-encrypted-extensions
        (tls13-client-read-encrypted-extensions stream hs-state ctx)
-       :tls13-certificate-request)
+       ;; On PSK resumption the server normally omits Certificate and
+       ;; CertificateVerify.  It may still send CertificateRequest; peek for
+       ;; it, then go straight to Finished when it is absent.
+       (if (cl-ssl.handshake::handshake-state-tls13-psk-accepted hs-state)
+           (progn
+             (tls13-client-maybe-read-cert-request stream hs-state)
+             (if (cl-ssl.handshake::handshake-state-tls13-cert-request-context
+                  hs-state)
+                 :tls13-certificate
+                 :tls13-server-finished))
+           :tls13-certificate-request))
       (:tls13-certificate-request
        (tls13-client-maybe-read-cert-request stream hs-state)
        :tls13-certificate)
@@ -1929,43 +1963,57 @@ Returns when EndOfEarlyData has been appended to the transcript."
           (multiple-value-bind (early-type early-plain)
               (cl-ssl.crypto:tls13-record-decrypt
                early-key early-iv early-seq payload aead)
-            (if early-type
-                (progn
-                  (incf (cl-ssl.handshake::handshake-state-tls13-early-data-read-seq
-                         hs-state))
-                  (unless (= early-type cl-ssl.record::+content-application-data+)
-                    (error "Unexpected early-data content type ~D" early-type))
-                  (let ((total (+ (reduce #'+ (tls-context-early-data-received ctx)
-                                          :key #'length :initial-value 0)
-                                  (length early-plain))))
-                    (when (> total
-                             (or (cl-ssl.handshake::handshake-state-tls13-early-data-max
-                                  hs-state)
-                                 0))
-                      (error "Early data exceeds the ticket's limit")))
-                  (setf (tls-context-early-data-received ctx)
-                        (nconc (tls-context-early-data-received ctx)
-                               (list early-plain))))
-                (multiple-value-bind (handshake-key handshake-iv)
-                    (tls13-read-keys hs-state :handshake)
-                  (let ((handshake-seq
-                          (cl-ssl.handshake::handshake-state-tls13-handshake-read-seq
-                           hs-state)))
-                    (multiple-value-bind (type plain)
-                        (cl-ssl.crypto:tls13-record-decrypt
-                         handshake-key handshake-iv handshake-seq payload aead)
-                      (unless type
-                        (error "No early-data or handshake key matched the record"))
-                      (unless (and (= type cl-ssl.record::+content-handshake+)
-                                   (>= (length plain) 4)
-                                   (= (aref plain 0)
-                                      cl-ssl.handshake::+handshake-end-of-early-data+))
-                        (error "Expected EndOfEarlyData after 0-RTT data"))
-                      (incf (cl-ssl.handshake::handshake-state-tls13-handshake-read-seq
-                             hs-state))
-                      (cl-ssl.handshake:append-handshake-message hs-state plain)
-                      (tls13-recompute-transcript hs-state)
-                      (return)))))))))))
+            (cond
+              ((and early-type
+                    (= early-type cl-ssl.record::+content-application-data+))
+               (incf (cl-ssl.handshake::handshake-state-tls13-early-data-read-seq
+                      hs-state))
+               (let ((total (+ (reduce #'+ (tls-context-early-data-received ctx)
+                                       :key #'length :initial-value 0)
+                               (length early-plain))))
+                 (when (> total
+                          (or (cl-ssl.handshake::handshake-state-tls13-early-data-max
+                               hs-state)
+                              0))
+                   (error "Early data exceeds the ticket's limit")))
+               (setf (tls-context-early-data-received ctx)
+                     (nconc (tls-context-early-data-received ctx)
+                            (list early-plain))))
+              ;; RFC 8446 4.5: EndOfEarlyData is encrypted under
+              ;; client_early_traffic_secret, so it arrives on this key.
+              ((and early-type
+                    (= early-type cl-ssl.record::+content-handshake+)
+                    (>= (length early-plain) 4)
+                    (= (aref early-plain 0)
+                       cl-ssl.handshake::+handshake-end-of-early-data+))
+               (incf (cl-ssl.handshake::handshake-state-tls13-early-data-read-seq
+                      hs-state))
+               (cl-ssl.handshake:append-handshake-message hs-state early-plain)
+               (tls13-recompute-transcript hs-state)
+               (return))
+              (early-type
+               (error "Unexpected early-data content type ~D" early-type))
+              (t
+               (multiple-value-bind (handshake-key handshake-iv)
+                   (tls13-read-keys hs-state :handshake)
+                 (let ((handshake-seq
+                         (cl-ssl.handshake::handshake-state-tls13-handshake-read-seq
+                          hs-state)))
+                   (multiple-value-bind (type plain)
+                       (cl-ssl.crypto:tls13-record-decrypt
+                        handshake-key handshake-iv handshake-seq payload aead)
+                     (unless type
+                       (error "No early-data or handshake key matched the record"))
+                     (unless (and (= type cl-ssl.record::+content-handshake+)
+                                  (>= (length plain) 4)
+                                  (= (aref plain 0)
+                                     cl-ssl.handshake::+handshake-end-of-early-data+))
+                       (error "Expected EndOfEarlyData after 0-RTT data"))
+                     (incf (cl-ssl.handshake::handshake-state-tls13-handshake-read-seq
+                            hs-state))
+                     (cl-ssl.handshake:append-handshake-message hs-state plain)
+                     (tls13-recompute-transcript hs-state)
+                     (return))))))))))))
 
 (defun tls13-send-handshake-message (stream hs-state message-bytes &optional (phase :handshake))
   "Append full handshake message to transcript, recompute hash, send encrypted."
@@ -2461,6 +2509,11 @@ itself, so the hash is captured before the message is read."
                     (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))))
     (unless (equalp fin-payload expected)
       (error "TLS 1.3 client Finished verification failed"))
+    ;; The transcript now covers ClientHello...client Finished, which is the
+    ;; input resumption_master_secret needs when we issue the ticket.
+    (setf (cl-ssl.handshake::handshake-state-tls13-th-after-client-fin hs-state)
+          (copy-seq
+           (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state)))
     ;; Enforce fail-if-no-peer-cert AFTER a clean handshake
     (when (and (eq (tls-context-verify-mode ctx) :fail-if-no-peer-cert)
                (not (cl-ssl.handshake::handshake-state-tls13-client-cert-received
@@ -2615,11 +2668,14 @@ which is what lets it be a single resumable step."
   ;; 4. Handshake traffic keys protect everything from here on.
   (tls13-derive-handshake-keys hs-state)
   ;; 5-8. Our encrypted flight: EE, optional CertificateRequest, Certificate,
-  ;; CertificateVerify, Finished.
+  ;; CertificateVerify, Finished.  With PSK resumption the certificate
+  ;; messages are omitted (RFC 8446 4.2.11); OpenSSL's client rejects a
+  ;; Certificate it did not ask for.
   (tls13-send-encrypted-extensions stream hs-state ctx)
-  (tls13-maybe-request-client-cert stream hs-state ctx)
-  (tls13-send-server-certificate stream hs-state ctx)
-  (tls13-send-server-certificate-verify stream hs-state ctx)
+  (unless (cl-ssl.handshake::handshake-state-tls13-psk-accepted hs-state)
+    (tls13-maybe-request-client-cert stream hs-state ctx)
+    (tls13-send-server-certificate stream hs-state ctx)
+    (tls13-send-server-certificate-verify stream hs-state ctx))
   (tls13-send-server-finished stream hs-state)
   ;; 9. Application secrets are derived from the transcript through our
   ;; Finished, so snapshot the hash before reading anything else.
@@ -2926,10 +2982,13 @@ a later ClientHello offering this ticket can resume the session."
          (age-add (cl-ssl.crypto:generate-random-bytes 4))
          (nonce (make-array 0 :element-type '(unsigned-byte 8)))
          (hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state))
-         ;; resumption_master_secret covers ClientHello...server Finished
+         ;; resumption_master_secret covers ClientHello...client Finished
          (rms (cl-ssl.crypto:tls13-resumption-master-secret
                (cl-ssl.handshake::handshake-state-tls13-master-secret hs-state)
-               (cl-ssl.handshake::handshake-state-tls13-th-after-server-fin hs-state)
+               (or (cl-ssl.handshake::handshake-state-tls13-th-after-client-fin
+                    hs-state)
+                   (cl-ssl.handshake::handshake-state-tls13-transcript-hash
+                    hs-state))
                hash-type))
          (psk (cl-ssl.crypto:tls13-resumption-psk rms nonce hash-type))
          (max-early-data (tls-context-max-early-data ctx))
@@ -2968,13 +3027,14 @@ a later ClientHello offering this ticket can resume the session."
 
 (defun tls13-resumption-psk-for (hs-state nst)
   "The resumption PSK a NewSessionTicket implies: the same one the server
-derived, from the resumption master secret over the transcript that ended at
-the server Finished and the ticket's own nonce."
+derived, from the resumption master secret over the transcript through the
+client Finished and the ticket's own nonce."
   (let ((hash-type (cl-ssl.handshake::handshake-state-tls13-hash-type hs-state)))
     (cl-ssl.crypto:tls13-resumption-psk
      (cl-ssl.crypto:tls13-resumption-master-secret
       (cl-ssl.handshake::handshake-state-tls13-master-secret hs-state)
-      (cl-ssl.handshake::handshake-state-tls13-th-after-server-fin hs-state)
+      (or (cl-ssl.handshake::handshake-state-tls13-th-after-client-fin hs-state)
+          (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state))
       hash-type)
      (getf nst :nonce)
      hash-type)))
@@ -3249,12 +3309,16 @@ has been read and appended."
     (tls13-derive-handshake-keys hs-state)
     (tls13-client-read-encrypted-extensions stream hs-state ctx)
     (tls13-client-maybe-read-cert-request stream hs-state)
-    ;; The server Certificate and CertificateVerify are verified like TLS 1.2.
-    (process-tls13-certificate
-     (tls13-recv-handshake-message stream hs-state
-                                   cl-ssl.handshake::+handshake-certificate+)
-     hs-state ctx)
-    (tls13-client-verify-certificate-verify stream hs-state)
+    ;; The server Certificate and CertificateVerify are verified like TLS 1.2,
+    ;; unless PSK resumption skipped them (RFC 8446 4.2.11).
+    (unless (and (cl-ssl.handshake::handshake-state-tls13-psk-accepted hs-state)
+                 (null (cl-ssl.handshake::handshake-state-tls13-cert-request-context
+                        hs-state)))
+      (process-tls13-certificate
+       (tls13-recv-handshake-message stream hs-state
+                                     cl-ssl.handshake::+handshake-certificate+)
+       hs-state ctx)
+      (tls13-client-verify-certificate-verify stream hs-state))
     (tls13-client-verify-server-finished stream hs-state)
     ;; Application secrets are derived from the transcript through the server
     ;; Finished, which must NOT include our own Finished (RFC 8446 7.1).
@@ -3264,6 +3328,9 @@ has been read and appended."
             th-after-sfin)
       (tls13-client-send-certificate stream hs-state ctx)
       (tls13-client-send-finished stream hs-state)
+      (setf (cl-ssl.handshake::handshake-state-tls13-th-after-client-fin hs-state)
+            (copy-seq
+             (cl-ssl.handshake::handshake-state-tls13-transcript-hash hs-state)))
       (tls13-switch-to-app-keys hs-state th-after-sfin))
     (setf (cl-ssl.handshake::handshake-state-tls13-app-write-seq hs-state) 0)
     (setf (cl-ssl.handshake::handshake-state-tls13-app-read-seq hs-state) 0)

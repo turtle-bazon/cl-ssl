@@ -152,6 +152,16 @@ handshake. Acceptance is bounded by the ticket's `max_early_data` and a
 per-ticket replay flag; a rejected offer completes as a full handshake and
 the application resends the payload as 1-RTT data.
 
+The binder and resumption master secret use the RFC 8446 derivations
+(`"res binder"` and the transcript through the client Finished), so resumption
+and 0-RTT interoperate with OpenSSL. `openssl s_client` resumed this server's
+tickets with accepted early data, and this client resumed `openssl s_server`
+tickets with accepted early data.
+
+The default CA store follows libssl's paths. `SSL_CERT_FILE` and
+`SSL_CERT_DIR` override the built-in bundle list; `SSL_CERT_DIR` is a
+colon-separated list of certificate directories.
+
 ## API overview
 
 | Function | Description |

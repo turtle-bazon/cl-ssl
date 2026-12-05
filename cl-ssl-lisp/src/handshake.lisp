@@ -133,6 +133,7 @@
   tls13-hash-type               ; hash algorithm for TLS 1.3 (:sha256 or :sha384)
   tls13-is-server               ; T if this is the server side
   tls13-th-after-server-fin     ; transcript hash through server Finished
+  tls13-th-after-client-fin     ; transcript hash through client Finished (RMS)
   tls13-psk                     ; resumption PSK accepted/offered
   tls13-psk-ticket              ; ticket bytes offered for resumption
   tls13-psk-age-add             ; ticket_age_add from the NST
@@ -546,18 +547,12 @@ with placeholder binders to fix every length field, then patch the binders in."
 (defun psk-binder (psk prefix hash-type hash-len)
   "The PSK binder over PREFIX, the partial ClientHello (RFC 8446 4.2.11.2).
 The PSK is the only secret available before the handshake keys exist, so the
-binder comes from the early secret and its finished key."
+binder comes from the early secret and the resumption binder key."
   (let* ((zeros (make-array hash-len :element-type '(unsigned-byte 8)
                             :initial-element 0))
          (early-secret (cl-ssl.crypto:tls13-extract-secret
-                        zeros psk hash-type))
-         (finished-key (cl-ssl.crypto:tls13-compute-finished-key
-                        early-secret hash-type)))
-    (ecase hash-type
-      (:sha256 (cl-ssl.crypto:hmac-sha256
-                finished-key (cl-ssl.crypto:sha256 prefix)))
-      (:sha384 (cl-ssl.crypto:hmac-sha384
-                finished-key (cl-ssl.crypto:sha384 prefix))))))
+                        zeros psk hash-type)))
+    (cl-ssl.crypto:tls13-compute-binder early-secret prefix hash-type)))
 
 (defun client-hello-sni-alpn-extensions (state &optional server-name)
   "SNI and ALPN, in wire order, each present only when it applies.

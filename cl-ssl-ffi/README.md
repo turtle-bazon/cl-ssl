@@ -37,9 +37,19 @@ The native `CL-SSL-FFI` package remains available for lower-level work.
 
 `make-tls-context :max-early-data N` calls `SSL_CTX_set_max_early_data` for
 that context; the old `cl-ssl:*max-early-data*` remains as a default when the
-keyword is absent. The unified `tls13-write-early-data`,
-`tls13-read-early-data`, `tls13-early-data-status` and
-`tls13-early-data-available-p` map directly to the OpenSSL calls.
+keyword is absent.
+
+`tls13-write-early-data` may be called before `tls-handshake`. The bytes are
+queued and written with `SSL_write_early_data` before `SSL_connect`, which is
+the only order libssl accepts. On a server, `tls-handshake` calls
+`SSL_read_early_data` until `SSL_READ_EARLY_DATA_FINISH` before `SSL_accept`;
+the stepped handshake does the same across steps, so a server that is driven
+by an event loop also accepts 0-RTT.
+
+`tls13-read-early-data` returns `(values bytes :success)` for buffered early
+data and `(values 0 :finish)` once it is exhausted. `tls13-early-data-status`
+returns libssl's 0/1/2 (not sent, rejected, accepted). A client that sees 1
+must resend its payload as 1-RTT data after the handshake.
 
 ## Groups and signature algorithms
 
