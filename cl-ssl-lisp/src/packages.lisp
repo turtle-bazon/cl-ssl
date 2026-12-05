@@ -115,6 +115,15 @@
   (:export #:tls-error #:tls-error-message #:tls-handshake-error #:tls-io-error
            #:tls-certificate-error #:tls-need-more-input #:tls-need-more-input-stream
            #:tls-peer-closed #:tls-peer-closed-what
+           ;; Shared ECH status values, exported by CL-SSL-CONDITIONS.
+           #:+tls-ech-status-success+
+           #:+tls-ech-status-grease+
+           #:+tls-ech-status-grease-ech+
+           #:+tls-ech-status-backend+
+           #:+tls-ech-status-failed+
+           #:+tls-ech-status-not-tried+
+           #:+tls-ech-status-bad-name+
+           #:+tls-ech-status-not-configured+
            #:make-tls-context
            #:make-default-context
            #:tls13-send-new-session-ticket
