@@ -150,7 +150,11 @@ TLS 1.3 0-RTT is off until a context sets `:max-early-data` (or
 The server reads accepted data with `tls13-read-early-data` after its
 handshake. Acceptance is bounded by the ticket's `max_early_data` and a
 per-ticket replay flag; a rejected offer completes as a full handshake and
-the application resends the payload as 1-RTT data.
+the application resends the payload as 1-RTT data. A ticket that accepted
+0-RTT stays usable for 1-RTT resumption but cannot carry a second 0-RTT
+payload. (OpenSSL's replay protection additionally makes every session
+single-use while `max_early_data` is nonzero; the pure-Lisp server keeps the
+more precise per-payload rule.)
 
 The binder and resumption master secret use the RFC 8446 derivations
 (`"res binder"` and the transcript through the client Finished), so resumption

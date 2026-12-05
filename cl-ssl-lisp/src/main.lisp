@@ -1201,12 +1201,19 @@ The following records switch to the handshake keys; this one does not."
         (cl-ssl.handshake::handshake-state-tls13-early-data-accepted hs-state) nil
         (cl-ssl.handshake::handshake-state-tls13-early-data-retransmit hs-state)
         nil)
-  (when (and (tls-context-early-data ctx)
-             (plusp (or (cl-ssl.handshake::handshake-state-tls13-early-data-max
-                         hs-state)
-                        0)))
-    (setf (cl-ssl.handshake::handshake-state-tls13-early-data-offered hs-state)
-          t)))
+  (let ((data (tls-context-early-data ctx))
+        (max (or (cl-ssl.handshake::handshake-state-tls13-early-data-max
+                  hs-state)
+                 0)))
+    (when (and data (plusp max) (> (length data) max))
+      ;; libssl rejects an SSL_write_early_data call past the session's
+      ;; limit; failing here is better than silently truncating the payload.
+      (error "Early data (~D bytes) exceeds the ticket limit (~D bytes)"
+             (length data) max))
+    (when (and data (plusp max))
+      (setf (cl-ssl.handshake::handshake-state-tls13-early-data-offered
+             hs-state)
+            t))))
 
 (defun tls-client-setup-ech (ctx hs-state)
   "Select an ECHConfig for this handshake, if the caller supplied one.
