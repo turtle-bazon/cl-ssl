@@ -400,7 +400,12 @@ Returns T on success."
                   "TLS-CONTEXT-LOAD-PRIVATE-KEY"
                   "TLS-CONTEXT-LOAD-CA-CERTIFICATES"
                   "TLS-CONTEXT-OCSP-RESPONSE"
-                  "TLS-NEED-MORE-INPUT"))
+                  "TLS-NEED-MORE-INPUT"
+                  "TLS-CONTEXT-MAX-EARLY-DATA"
+                  "TLS13-READ-EARLY-DATA"
+                  "TLS13-WRITE-EARLY-DATA"
+                  "TLS13-EARLY-DATA-AVAILABLE-P"
+                  "TLS13-EARLY-DATA-STATUS"))
     (multiple-value-bind (symbol status) (find-symbol name :cl-ssl)
       (declare (ignore symbol))
       (is (eq status :external) name)))
