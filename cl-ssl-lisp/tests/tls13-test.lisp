@@ -339,13 +339,32 @@
         (= (length content)
            (+ 64 (length cl-ssl.crypto:+tls13-cert-verify-context-server+) 1 32)))))
 
+  (funcall check "TLS 1.3 CertificateVerify sign/verify roundtrip (ECDSA P-384)"
+    (lambda ()
+      (handler-case
+          (let* ((pair (multiple-value-list (cl-ssl.crypto:ecdh-generate-key :secp384r1)))
+                 (priv-x (first pair))
+                 (pub (second pair))
+                 (plist (list :type :ecdsa :curve :secp384r1
+                              :private-key-x priv-x))
+                 (transcript (cl-ssl.crypto:generate-random-bytes 48)))
+            (multiple-value-bind (algo sig)
+                (cl-ssl.crypto:tls13-sign-certificate-verify
+                 plist cl-ssl.crypto:+tls13-cert-verify-context-server+ transcript)
+              (and (= algo #x0503)
+                   (cl-ssl.crypto:tls13-verify-certificate-verify
+                    pub algo cl-ssl.crypto:+tls13-cert-verify-context-server+
+                    transcript sig))))
+        (error (e) (format t "  [CV ECDSA P-384 error: ~A]" e) nil))))
+
   (funcall check "TLS 1.3 CertificateVerify sign/verify roundtrip (ECDSA)"
     (lambda ()
       (handler-case
           (let* ((pair (multiple-value-list (cl-ssl.crypto:ecdh-generate-key :secp256r1)))
                  (priv-x (first pair))
                  (pub (second pair))
-                 (plist (list :type :ecdsa :private-key-x priv-x))
+                 (plist (list :type :ecdsa :curve :secp256r1
+                              :private-key-x priv-x))
                  (transcript (cl-ssl.crypto:generate-random-bytes 32)))
             (multiple-value-bind (algo sig)
                 (cl-ssl.crypto:tls13-sign-certificate-verify

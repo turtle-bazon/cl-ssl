@@ -74,6 +74,8 @@
 
 ;;; Signature algorithms (RFC 8446 Section 4.2.3)
 (defconstant +sig-algo-ecdsa-secp256r1-sha256+      #x0403)
+(defconstant +sig-algo-ecdsa-secp384r1-sha384+      #x0503)
+(defconstant +sig-algo-ecdsa-secp521r1-sha512+      #x0603)
 (defconstant +sig-algo-rsa-pss-rsae-sha256+         #x0804)
 (defconstant +sig-algo-rsa-pss-rsae-sha384+         #x0805)
 (defconstant +sig-algo-rsa-pss-rsae-sha512+         #x0806)
@@ -461,12 +463,17 @@ ECH ClientHelloInner must not offer TLS 1.2 or a resumption from it."
                                  +group-secp256r1+ +group-secp384r1+))
                           (encode-signature-algorithms-extension
                            (list +sig-algo-ecdsa-secp256r1-sha256+
+                                 +sig-algo-ecdsa-secp384r1-sha384+
+                                 +sig-algo-ecdsa-secp521r1-sha512+
                                  +sig-algo-rsa-pss-rsae-sha256+
+                                 +sig-algo-rsa-pss-rsae-sha384+
+                                 +sig-algo-rsa-pss-rsae-sha512+
                                  cl-ssl.crypto:+tls13-sig-algo-ml-dsa-44+
                                  cl-ssl.crypto:+tls13-sig-algo-ml-dsa-65+
                                  cl-ssl.crypto:+tls13-sig-algo-ml-dsa-87+
                                  #x0401            ; rsa_pkcs1_sha256
-                                 #x0201))          ; rsa_pkcs1_sha1, CBC/SHA
+                                 #x0501            ; rsa_pkcs1_sha384
+                                 #x0601))          ; rsa_pkcs1_sha512
                           ;; RFC 6066 8: CertificateStatusRequest is a
                           ;; status_type (1, ocsp) and an OCSPStatusRequest
                           ;; of two empty lists. Two zero bytes (status_type

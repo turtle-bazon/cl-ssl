@@ -1729,7 +1729,11 @@ tls13-derive-secret, which would hash it a second time."
 ;;;   0x20 repeated 64 times || context_string || 0x00 || Transcript-Hash(context)
 
 (defconstant +tls13-sig-algo-ecdsa-secp256r1-sha256+ #x0403)
+(defconstant +tls13-sig-algo-ecdsa-secp384r1-sha384+ #x0503)
+(defconstant +tls13-sig-algo-ecdsa-secp521r1-sha512+ #x0603)
 (defconstant +tls13-sig-algo-rsa-pss-rsae-sha256+    #x0804)
+(defconstant +tls13-sig-algo-rsa-pss-rsae-sha384+    #x0805)
+(defconstant +tls13-sig-algo-rsa-pss-rsae-sha512+    #x0806)
 ;; RFC-ietf-tls-mldsa-06: the three ML-DSA parameter sets for TLS 1.3.
 (defconstant +tls13-sig-algo-ml-dsa-44+             #x0904)
 (defconstant +tls13-sig-algo-ml-dsa-65+             #x0905)
@@ -1766,11 +1770,34 @@ Algorithm is ecdsa_secp256r1_sha256 (#x0403) or rsa_pss_rsae_sha256 (#x0804)."
          (values +tls13-sig-algo-rsa-pss-rsae-sha256+
                  (rsa-pss-sign key :sha256 content))))
       ((:ecdsa :ec)
-       ;; ECDSA with SHA-256
-       (multiple-value-bind (r s)
-           (sign-ecdsa (getf private-key-plist :private-key-x) content)
-         (values +tls13-sig-algo-ecdsa-secp256r1-sha256+
-                 (encode-ecdsa-signature r s))))
+       (let ((curve (or (getf private-key-plist :curve) :secp256r1))
+             (x (getf private-key-plist :private-key-x)))
+         (ecase curve
+           (:secp256r1
+            (multiple-value-bind (r s)
+                (sign-ecdsa x content)
+              (values +tls13-sig-algo-ecdsa-secp256r1-sha256+
+                      (encode-ecdsa-signature r s))))
+           (:secp384r1
+            (let* ((y (ironclad-unsafe:secp384r1-public-key x))
+                   (key (ironclad-unsafe:make-private-key
+                         :secp384r1 :x x :y y))
+                   (digest (sha384 content))
+                   (raw (ironclad-unsafe:sign-message
+                         key digest :digest :sha384)))
+              (values +tls13-sig-algo-ecdsa-secp384r1-sha384+
+                      (encode-ecdsa-signature (subseq raw 0 48)
+                                              (subseq raw 48 96)))))
+           (:secp521r1
+            (let* ((y (ironclad-unsafe:secp521r1-public-key x))
+                   (key (ironclad-unsafe:make-private-key
+                         :secp521r1 :x x :y y))
+                   (digest (sha512 content))
+                   (raw (ironclad-unsafe:sign-message
+                         key digest :digest :sha512)))
+              (values +tls13-sig-algo-ecdsa-secp521r1-sha512+
+                      (encode-ecdsa-signature (subseq raw 0 66)
+                                              (subseq raw 66 132))))))))
       ((:ml-dsa-44 :ml-dsa-65 :ml-dsa-87)
        ;; FIPS 204 with the empty context, as TLS requires.
        (let ((key (getf private-key-plist :key))
@@ -1900,11 +1927,29 @@ Returns T if valid, NIL otherwise."
       ((= algorithm +tls13-sig-algo-rsa-pss-rsae-sha256+)
        (rsa-pss-verify (make-rsa-public-key (getf public-key :n) (getf public-key :e))
                        :sha256 content signature))
+      ((= algorithm +tls13-sig-algo-rsa-pss-rsae-sha384+)
+       (rsa-pss-verify (make-rsa-public-key (getf public-key :n) (getf public-key :e))
+                       :sha384 content signature))
+      ((= algorithm +tls13-sig-algo-rsa-pss-rsae-sha512+)
+       (rsa-pss-verify (make-rsa-public-key (getf public-key :n) (getf public-key :e))
+                       :sha512 content signature))
       ((= algorithm +tls13-sig-algo-ecdsa-secp256r1-sha256+)
        (handler-case
            (multiple-value-bind (r s)
                (decode-ecdsa-signature signature)
              (verify-ecdsa public-key content r s))
+         (error () nil)))
+      ((= algorithm +tls13-sig-algo-ecdsa-secp384r1-sha384+)
+       (handler-case
+           (multiple-value-bind (r s)
+               (decode-ecdsa-signature signature)
+             (verify-ecdsa-digest public-key (sha384 content) r s :secp384r1))
+         (error () nil)))
+      ((= algorithm +tls13-sig-algo-ecdsa-secp521r1-sha512+)
+       (handler-case
+           (multiple-value-bind (r s)
+               (decode-ecdsa-signature signature)
+             (verify-ecdsa-digest public-key (sha512 content) r s :secp521r1))
          (error () nil)))
       ((member algorithm (list +tls13-sig-algo-ml-dsa-44+
                                +tls13-sig-algo-ml-dsa-65+
