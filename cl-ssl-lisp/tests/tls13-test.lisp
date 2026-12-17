@@ -510,17 +510,13 @@ ENCODE-UNIVERSAL-TIME takes no zone, so the offset is applied here."
 (defun %with-stub-records (records thunk)
   "Run THUNK with TLS13-RECV-RECORD returning the handshake RECORDS in turn,
 then signalling tls-need-more-input like a starved stream."
-  (let ((old (fdefinition 'cl-ssl::tls13-recv-record)))
-    (unwind-protect
-         (progn
-           (setf (fdefinition 'cl-ssl::tls13-recv-record)
-                 (lambda (stream hs-state phase)
-                   (declare (ignore stream hs-state phase))
-                   (if records
-                       (values cl-ssl.record::+content-handshake+ (pop records))
-                       (error 'cl-ssl::tls-need-more-input))))
-           (funcall thunk))
-      (setf (fdefinition 'cl-ssl::tls13-recv-record) old))))
+  (let ((cl-ssl::*tls13-recv-record-function*
+          (lambda (stream hs-state phase)
+            (declare (ignore stream hs-state phase))
+            (if records
+                (values cl-ssl.record::+content-handshake+ (pop records))
+                (error 'cl-ssl::tls-need-more-input)))))
+    (funcall thunk)))
 
 (defun run-tls13-handshake-buffer-tests (check)
   (funcall check "TLS 1.3: several handshake messages in one record"

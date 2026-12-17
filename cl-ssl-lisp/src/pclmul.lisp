@@ -18,13 +18,18 @@
 
 (in-package #:cl-user)
 
+#+(and sbcl x86-64)
 (defpackage #:cl-ssl.vm
   (:use #:common-lisp)
   (:import-from #:sb-c #:defknown)
   (:export #:pmul-lo-hi))
 
-(in-package #:cl-user)
+#-(and sbcl x86-64)
+(defpackage #:cl-ssl.vm
+  (:use #:common-lisp)
+  (:export #:pmul-lo-hi))
 
+#+(and sbcl x86-64)
 (defpackage #:cl-ssl.vm-asm
   (:use #:common-lisp #:sb-c #:sb-assem)
   (:import-from #:sb-vm
@@ -34,6 +39,7 @@
                 #:other-pointer-lowtag
                 #:ea))
 
+#+(and sbcl x86-64)
 (in-package #:cl-ssl.vm)
 
 #+(and sbcl x86-64)
@@ -55,13 +61,7 @@
     ()
     :overwrite-fndb-silently t)
 
-#-(and sbcl x86-64)
-(progn
-  (defknown %%pmul-lo-hi (t t t t) (values) ()
-    :overwrite-fndb-silently t)
-  (defknown %%revb-block (t t t) (values) ()
-    :overwrite-fndb-silently t))
-
+#+(and sbcl x86-64)
 (in-package #:cl-ssl.vm-asm)
 
 #+(and sbcl x86-64)
@@ -146,7 +146,5 @@
 ;; exceeded SBCL's VOP instruction-size limit. The Lisp pipeline in
 ;; %ghash-step-hw! (revb-block! + pmul-lo-hi + fold) is the active path.
 
+#+(and sbcl x86-64)
 (in-package #:cl-user)
-
-#-(and sbcl x86-64)
-(defpackage #:cl-ssl.vm (:use) (:export #:pmul-lo-hi))

@@ -72,9 +72,15 @@
   "Test ALPN protocol encoding."
   (let ((encoded (cl-ssl-ffi::encode-alpn-protocols '("h2" "http/1.1"))))
     (is (typep encoded '(vector (unsigned-byte 8))))
-    ;; h2 = length 2, then "h2", http/1.1 = length 8, then "http/1.1", then 0
+    ;; h2 = length 2, then "h2"; http/1.1 = length 8, then "http/1.1".
+    ;; There is no NUL terminator: a trailing zero would be an empty ALPN
+    ;; protocol entry to OpenSSL.
+    (is (= 12 (length encoded)))
     (is (= 2 (aref encoded 0)))     ; length of "h2"
     (is (= (char-code #\h) (aref encoded 1)))
     (is (= (char-code #\2) (aref encoded 2)))
     (is (= 8 (aref encoded 3)))     ; length of "http/1.1"
-    (is (= 0 (aref encoded 12))))) ; terminator
+    (is (equalp encoded
+                (make-array 12 :element-type '(unsigned-byte 8)
+                            :initial-contents
+                            '(2 104 50 8 104 116 116 112 47 49 46 49))))))

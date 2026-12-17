@@ -3,7 +3,7 @@
   :version "0.0.1.0"
   :author "cl-ssl contributors"
   :license "GPL-3.0-or-later"
-  :depends-on ("cl-ssl" "fiveam")
+  :depends-on ("cl-ssl" "fiveam" "trivial-gray-streams")
   :serial t
   :components ((:module "tests"
                 :serial t

@@ -144,15 +144,15 @@ BUFFER must be a foreign pointer. Returns the number of bytes read."
       (t
        (let ((error-code (ssl-get-error-raw (ssl-connection-pointer conn) result)))
          (case error-code
-           (#.+ssl-error-want-read+
+           (2
             (error 'ssl-io-error
                    :error-code error-code
                    :error-message "SSL_read: want read (retry needed)"))
-           (#.+ssl-error-want-write+
+           (3
             (error 'ssl-io-error
                    :error-code error-code
                    :error-message "SSL_read: want write (retry needed)"))
-           (#.+ssl-error-zero-return+
+           (6
             0)
            (t
             (let ((errors (collect-error-info)))
@@ -173,11 +173,11 @@ BUFFER must be a foreign pointer. Returns the number of bytes written."
       (t
        (let ((error-code (ssl-get-error-raw (ssl-connection-pointer conn) result)))
          (case error-code
-           (#.+ssl-error-want-read+
+           (2
             (error 'ssl-io-error
                    :error-code error-code
                    :error-message "SSL_write: want read (retry needed)"))
-           (#.+ssl-error-want-write+
+           (3
             (error 'ssl-io-error
                    :error-code error-code
                    :error-message "SSL_write: want write (retry needed)"))
@@ -447,15 +447,15 @@ alert rather than serving a certificate for another name."
 (defun ssl-error-string-from-code (code)
   "Convert an SSL error code to a human-readable string."
   (case code
-    (#.+ssl-error-none+ "no error")
-    (#.+ssl-error-ssl+ "SSL error")
-    (#.+ssl-error-want-read+ "want read")
-    (#.+ssl-error-want-write+ "want write")
-    (#.+ssl-error-want-x509-lookup+ "want X509 lookup")
-    (#.+ssl-error-syscall+ "syscall error")
-    (#.+ssl-error-zero-return+ "connection closed")
-    (#.+ssl-error-want-connect+ "want connect")
-    (#.+ssl-error-want-accept+ "want accept")
+    (0 "no error")
+    (1 "SSL error")
+    (2 "want read")
+    (3 "want write")
+    (4 "want X509 lookup")
+    (5 "syscall error")
+    (6 "connection closed")
+    (7 "want connect")
+    (8 "want accept")
     (t (format nil "unknown error (~A)" code))))
 
 (defun ssl-get-error-string (code)

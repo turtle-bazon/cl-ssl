@@ -1,5 +1,8 @@
 (in-package #:cl-ssl-lisp-tests)
 
+;; ECL miscompiles one of the reconstruction closures at higher speed.
+(declaim (optimize (speed 1) (safety 3) (debug 1)))
+
 (defun test-hex (string)
   (ironclad-unsafe:hex-string-to-byte-array string))
 

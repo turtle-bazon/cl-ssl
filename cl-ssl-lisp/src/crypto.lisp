@@ -219,7 +219,8 @@ it unbounded leaked ~130 MB per 500 TLS connections and exhausted the heap.")
         (values (the (simple-array (unsigned-byte 8) (*)) (car hit))
                 (the (simple-array (unsigned-byte 32) (*)) (cdr hit)))
         (let ((h (compute-aes-ecb-block
-                  key (make-array 16 :element-type '(unsigned-byte 8)))))
+                  key (make-array 16 :element-type '(unsigned-byte 8)
+                                  :initial-element 0))))
           ;; TAB stays NIL: the PCLMULQDQ path used on x86-64 does not need
           ;; the 16x256 table, and building it eagerly cost 64 KiB per key.
           (setf (gethash key *gcm-session-cache*) (cons h nil))
@@ -538,8 +539,8 @@ reused buffer)."
 
 (defun make-gcm-j0 (iv)
   "Build J0 block from 12-byte IV: iv || 0x00000001."
-  (let ((j0 (make-array 16 :element-type '(unsigned-byte 8))))
-    (replace j0 iv)
+  (let ((j0 (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
+    (replace j0 iv :end2 (min 12 (length iv)))
     (setf (aref j0 15) 1)
     j0))
 
@@ -1665,7 +1666,8 @@ tag = Poly1305(poly_key, pad16(aad) || pad16(ciphertext) || LE64(len(aad)) || LE
                                                :element-type '(unsigned-byte 8)
                                                :initial-element 0))
                       (make-array 0 :element-type '(unsigned-byte 8)))))
-         (lenblock (make-array 16 :element-type '(unsigned-byte 8))))
+         (lenblock (make-array 16 :element-type '(unsigned-byte 8)
+                               :initial-element 0)))
     ;; lengths as little-endian uint64
     (setf (aref lenblock 0)  (ldb (byte 8 0)  aad-len)
           (aref lenblock 1)  (ldb (byte 8 8)  aad-len)

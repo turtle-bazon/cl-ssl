@@ -43,15 +43,15 @@ the hostname and trust store."
 
 ;;; In-memory blocking duplex stream pair (SBCL gray streams)
 
-(defclass mem-input-stream (sb-gray:fundamental-binary-input-stream)
+(defclass mem-input-stream (trivial-gray-streams:fundamental-binary-input-stream)
   ((buffer :initform (make-array 256 :element-type '(unsigned-byte 8)
                                  :adjustable t :fill-pointer 0))
    (lock :initform (bordeaux-threads:make-lock "mem-in"))
    (condvar :initform (bordeaux-threads:make-condition-variable))
    (eofp :initform nil)))
 
-(defmethod sb-gray:stream-read-sequence ((s mem-input-stream) seq
-                                         &optional (start 0) end)
+(defmethod trivial-gray-streams:stream-read-sequence ((s mem-input-stream) seq
+                                         start end &key)
   (let ((end-pos (or end (length seq))))
     (with-slots (buffer lock condvar eofp) s
       (bordeaux-threads:with-lock-held (lock)
@@ -66,7 +66,7 @@ the hostname and trust store."
           (decf (fill-pointer buffer) n)
           (+ start n))))))
 
-(defmethod sb-gray:stream-read-byte ((s mem-input-stream))
+(defmethod trivial-gray-streams:stream-read-byte ((s mem-input-stream))
   (with-slots (buffer lock condvar eofp) s
     (bordeaux-threads:with-lock-held (lock)
       (loop while (and (zerop (fill-pointer buffer)) (not eofp))
@@ -77,11 +77,11 @@ the hostname and trust store."
             (decf (fill-pointer buffer)))
           :eof))))
 
-(defmethod sb-gray:stream-listen ((s mem-input-stream))
+(defmethod trivial-gray-streams:stream-listen ((s mem-input-stream))
   (with-slots (buffer eofp) s
     (or (plusp (fill-pointer buffer)) eofp)))
 
-(defclass mem-output-stream (sb-gray:fundamental-binary-output-stream)
+(defclass mem-output-stream (trivial-gray-streams:fundamental-binary-output-stream)
   ((peer :initarg :peer :accessor peer-of)))
 
 (defmethod stream-element-type ((s mem-input-stream))
@@ -93,8 +93,8 @@ the hostname and trust store."
 (defmethod open-stream-p ((s mem-input-stream))
   (not (slot-value s 'eofp)))
 
-(defmethod sb-gray:stream-write-sequence ((s mem-output-stream) seq
-                                          &optional (start 0) end)
+(defmethod trivial-gray-streams:stream-write-sequence ((s mem-output-stream) seq
+                                          start end &key)
   (let ((end-pos (or end (length seq)))
         (peer (peer-of s)))
     (with-slots (buffer lock condvar) peer
@@ -110,7 +110,7 @@ the hostname and trust store."
           (bordeaux-threads:condition-notify condvar))))
     end-pos))
 
-(defmethod sb-gray:stream-write-byte ((s mem-output-stream) byte)
+(defmethod trivial-gray-streams:stream-write-byte ((s mem-output-stream) byte)
   (let ((peer (peer-of s)))
     (with-slots (buffer lock condvar) peer
       (bordeaux-threads:with-lock-held (lock)
@@ -118,7 +118,7 @@ the hostname and trust store."
         (bordeaux-threads:condition-notify condvar))))
   byte)
 
-(defmethod sb-gray:stream-force-output ((s mem-output-stream))
+(defmethod trivial-gray-streams:stream-force-output ((s mem-output-stream))
   (let ((peer (peer-of s)))
     (with-slots (lock condvar) peer
       (bordeaux-threads:with-lock-held (lock)
@@ -143,33 +143,33 @@ the hostname and trust store."
 ;;; (We cannot use two-way-stream: SBCL implements it as a structure,
 ;;; so CLOSE would not propagate EOF to the peer.)
 
-(defclass mem-duplex-stream (sb-gray:fundamental-binary-input-stream
-                             sb-gray:fundamental-binary-output-stream)
+(defclass mem-duplex-stream (trivial-gray-streams:fundamental-binary-input-stream
+                             trivial-gray-streams:fundamental-binary-output-stream)
   ((in :initarg :in :reader duplex-in)
    (out :initarg :out :reader duplex-out)))
 
 (defmethod stream-element-type ((s mem-duplex-stream))
   '(unsigned-byte 8))
 
-(defmethod sb-gray:stream-read-sequence ((s mem-duplex-stream) seq
-                                         &optional (start 0) end)
-  (sb-gray:stream-read-sequence (duplex-in s) seq start end))
+(defmethod trivial-gray-streams:stream-read-sequence ((s mem-duplex-stream) seq
+                                         start end &key)
+  (trivial-gray-streams:stream-read-sequence (duplex-in s) seq start end))
 
-(defmethod sb-gray:stream-read-byte ((s mem-duplex-stream))
-  (sb-gray:stream-read-byte (duplex-in s)))
+(defmethod trivial-gray-streams:stream-read-byte ((s mem-duplex-stream))
+  (trivial-gray-streams:stream-read-byte (duplex-in s)))
 
-(defmethod sb-gray:stream-write-sequence ((s mem-duplex-stream) seq
-                                          &optional (start 0) end)
-  (sb-gray:stream-write-sequence (duplex-out s) seq start end))
+(defmethod trivial-gray-streams:stream-write-sequence ((s mem-duplex-stream) seq
+                                          start end &key)
+  (trivial-gray-streams:stream-write-sequence (duplex-out s) seq start end))
 
-(defmethod sb-gray:stream-write-byte ((s mem-duplex-stream) byte)
-  (sb-gray:stream-write-byte (duplex-out s) byte))
+(defmethod trivial-gray-streams:stream-write-byte ((s mem-duplex-stream) byte)
+  (trivial-gray-streams:stream-write-byte (duplex-out s) byte))
 
-(defmethod sb-gray:stream-force-output ((s mem-duplex-stream))
-  (sb-gray:stream-force-output (duplex-out s)))
+(defmethod trivial-gray-streams:stream-force-output ((s mem-duplex-stream))
+  (trivial-gray-streams:stream-force-output (duplex-out s)))
 
-(defmethod sb-gray:stream-listen ((s mem-duplex-stream))
-  (sb-gray:stream-listen (duplex-in s)))
+(defmethod trivial-gray-streams:stream-listen ((s mem-duplex-stream))
+  (trivial-gray-streams:stream-listen (duplex-in s)))
 
 (defmethod open-stream-p ((s mem-duplex-stream))
   (and (open-stream-p (duplex-in s))
@@ -1005,48 +1005,47 @@ into the other."
   "Server forces secp384r1 which the client did not offer a share for,
 triggering HelloRetryRequest; handshake then completes on P-384."
   ;; e2e-run doesn't expose preferred-group, so drive it manually
-  (let ((listen-socket (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp))
-        (server-error nil)
+  (let ((server-error nil)
         (done (bordeaux-threads:make-semaphore)))
-    (unwind-protect
-         (progn
-           (sb-bsd-sockets:socket-bind listen-socket
-                                       (sb-bsd-sockets:make-inet-address "127.0.0.1") 0)
-           (sb-bsd-sockets:socket-listen listen-socket 1)
-           (let ((port (nth-value 1 (sb-bsd-sockets:socket-name listen-socket))))
-             (bordeaux-threads:make-thread
-              (lambda ()
-                (format t "[S-THREAD] started~%")
-                (force-output)
-                (unwind-protect
-                     (handler-case
-                         (let* ((conn (sb-bsd-sockets:socket-accept listen-socket))
-                                (stream (sb-bsd-sockets:socket-make-stream
-                                         conn :input t :output t :buffering :none
-                                         :element-type '(unsigned-byte 8)))
-                                (sctx (make-server-context)))
-                           (setf (cl-ssl:tls-context-protocols sctx) '(:tls-1.3))
-                           (setf (cl-ssl::tls-context-preferred-group sctx)
-                                 cl-ssl.handshake::+group-secp384r1+)
-                           (cl-ssl:tls-handshake sctx stream :server)
-                           (let* ((r (cl-ssl.record::decode-record stream))
-                                  (plain (cl-ssl:tls-decrypt sctx r)))
-                             (unless (equalp plain (utf8 "hrr ping"))
-                               (error "bad hrr ping"))
-                             (cl-ssl:tls-encrypt sctx (utf8 "hrr pong"))))
-                       (error (err)
-                         (setf server-error err)
-                         (format t "[HRR-S-ERR] ~A~%" err)
-                         (sb-debug:print-backtrace :count 6)
-                         (force-output)))
-                  (ignore-errors (sb-bsd-sockets:socket-close listen-socket))
-                  (bordeaux-threads:signal-semaphore done))))
-             (let* ((sock (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
-               (sb-bsd-sockets:socket-connect sock
-                                              (sb-bsd-sockets:make-inet-address "127.0.0.1") port)
-               (let ((stream (sb-bsd-sockets:socket-make-stream
-                              sock :input t :output t :buffering :none
-                              :element-type '(unsigned-byte 8))))
+    (usocket:with-server-socket (listen-socket
+                                 (usocket:socket-listen
+                                  "127.0.0.1" 0
+                                  :element-type '(unsigned-byte 8)))
+      (let ((port (usocket:get-local-port listen-socket)))
+        (bordeaux-threads:make-thread
+         (lambda ()
+           (unwind-protect
+                (handler-case
+                    (let ((stream nil))
+                      (unwind-protect
+                           (progn
+                             (setf stream
+                                   (usocket:socket-stream
+                                    (usocket:socket-accept listen-socket)))
+                             (let ((sctx (make-server-context)))
+                               (setf (cl-ssl:tls-context-protocols sctx) '(:tls-1.3))
+                               (setf (cl-ssl::tls-context-preferred-group sctx)
+                                     cl-ssl.handshake::+group-secp384r1+)
+                               (cl-ssl:tls-handshake sctx stream :server)
+                               (let* ((r (cl-ssl.record::decode-record stream))
+                                      (plain (cl-ssl:tls-decrypt sctx r)))
+                                 (unless (equalp plain (utf8 "hrr ping"))
+                                   (error "bad hrr ping"))
+                                 (cl-ssl:tls-encrypt sctx (utf8 "hrr pong")))))
+                        (when stream (ignore-errors (close stream)))))
+                  (error (err)
+                    (setf server-error err)
+                    (format t "[HRR-S-ERR] ~A~%" err)
+                    (force-output)))
+             (bordeaux-threads:signal-semaphore done))))
+        (let ((stream nil))
+          (unwind-protect
+               (progn
+                 (setf stream
+                       (usocket:socket-stream
+                        (usocket:socket-connect
+                         "127.0.0.1" port
+                         :element-type '(unsigned-byte 8))))
                  (let ((cctx (make-client-context :hostname "localhost")))
                    (setf (cl-ssl:tls-context-protocols cctx) '(:tls-1.3))
                    (cl-ssl:tls-handshake cctx stream :client)
@@ -1056,13 +1055,13 @@ triggering HelloRetryRequest; handshake then completes on P-384."
                        (error "Expected secp384r1 after HRR, got ~A" group))
                      (cl-ssl:tls-encrypt cctx (utf8 "hrr ping"))
                      (let ((r (cl-ssl.record::decode-record stream)))
-                       (equalp (cl-ssl:tls-decrypt cctx r) (utf8 "hrr pong"))))))))
-           (bordeaux-threads:wait-on-semaphore done)
-           (when server-error (error "HRR server: ~A" server-error))
-           t)
-      (ignore-errors (sb-bsd-sockets:socket-close listen-socket))))
+                       (equalp (cl-ssl:tls-decrypt cctx r) (utf8 "hrr pong"))))))
+            (when stream (ignore-errors (close stream))))
+          (bordeaux-threads:wait-on-semaphore done)
+          (when server-error (error "HRR server: ~A" server-error))
+          t)))))
 
-)(defun run-hrr-tests (check)
+(defun run-hrr-tests (check)
   (funcall check "TLS 1.3 HelloRetryRequest to secp384r1 completes handshake"
            (lambda () (e2e-hrr-secp384r1))))
 

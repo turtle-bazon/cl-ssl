@@ -546,8 +546,7 @@ does not check out - and a NIL is a full handshake, not a failure."
                   (setf (getf entry :early-data-used) t)
                   (setf (gethash (bytes->hex-string ticket) cache) entry)))
               (when (and (getf client-hello :early-data)
-                         (not (cl-ssl.handshake::
-                               handshake-state-tls13-early-data-accepted
+                         (not (cl-ssl.handshake::handshake-state-tls13-early-data-accepted
                                hs-state)))
                 (setf (cl-ssl.handshake::handshake-state-tls13-early-data-skip
                        hs-state)
@@ -604,8 +603,7 @@ does not check out - and a NIL is a full handshake, not a failure."
                     (when plain
                       (let ((body
                               (ignore-errors
-                                (cl-ssl.handshake::
-                                 reconstruct-ech-client-hello-inner
+                                (cl-ssl.handshake::reconstruct-ech-client-hello-inner
                                  ch-payload plain))))
                         (when body
                           (let ((inner
@@ -1905,9 +1903,10 @@ Outer record always uses content type application_data and version 0x0303."
                    :content-type cl-ssl.record::+content-application-data+
                    :version #x0303))))
 
-(defun tls13-recv-record (stream hs-state &optional (phase :handshake))
-  "Read and decrypt a TLS 1.3 record (server side reads client records).
-Skips compatibility ChangeCipherSpec records. Returns (values content-type plaintext)."
+(defvar *tls13-recv-record-function* nil
+  "Test hook replacing TLS13-RECV-RECORD when non-NIL.")
+
+(defun %tls13-recv-record-default (stream hs-state phase)
   (loop
     do (let ((record (cl-ssl.record::decode-record stream)))
          (unless record (cl-ssl::peer-closed "TLS 1.3 record"))
@@ -1926,15 +1925,12 @@ Skips compatibility ChangeCipherSpec records. Returns (values content-type plain
                        (cl-ssl.handshake::handshake-state-cipher-suite hs-state)))
                 (cond
                   (ct
-                   (when (cl-ssl.handshake::
-                          handshake-state-tls13-early-data-skip hs-state)
-                     (setf (cl-ssl.handshake::
-                            handshake-state-tls13-early-data-skip hs-state)
+                   (when (cl-ssl.handshake::handshake-state-tls13-early-data-skip hs-state)
+                     (setf (cl-ssl.handshake::handshake-state-tls13-early-data-skip hs-state)
                            nil))
                    (incf (cl-ssl.handshake::handshake-state-tls13-handshake-read-seq hs-state))
                    (return (values ct plaintext)))
-                  ((cl-ssl.handshake::
-                    handshake-state-tls13-early-data-skip hs-state)
+                  ((cl-ssl.handshake::handshake-state-tls13-early-data-skip hs-state)
                    ;; The server rejected 0-RTT; these records are encrypted
                    ;; with keys it did not accept. Drop them until the first
                    ;; handshake-key record.
@@ -1944,6 +1940,13 @@ Skips compatibility ChangeCipherSpec records. Returns (values content-type plain
                           seq-num
                           (cl-ssl.handshake::handshake-state-cipher-suite hs-state)
                           (coerce key 'list) (coerce iv 'list))))))))))))
+
+(defun tls13-recv-record (stream hs-state &optional (phase :handshake))
+  "Read and decrypt a TLS 1.3 record (server side reads client records).
+Skips compatibility ChangeCipherSpec records. Returns (values content-type plaintext)."
+  (if *tls13-recv-record-function*
+      (funcall *tls13-recv-record-function* stream hs-state phase)
+      (%tls13-recv-record-default stream hs-state phase)))
 
 (defun tls13-read-client-early-data (stream hs-state ctx)
   "Read 0-RTT records until the client's EndOfEarlyData message.
@@ -2201,8 +2204,7 @@ the transcript and the key-share state from it."
                               hs-state)
                              aad outer-payload))
                           (inner-body
-                            (cl-ssl.handshake::
-                             reconstruct-ech-client-hello-inner
+                            (cl-ssl.handshake::reconstruct-ech-client-hello-inner
                              ch-body plain))
                           (inner-payload
                             (cl-ssl.handshake::encode-handshake
@@ -2212,11 +2214,9 @@ the transcript and the key-share state from it."
                            ch-body inner-body
                            client-hello
                            (cl-ssl.handshake::decode-client-hello inner-body)
-                           (cl-ssl.handshake::
-                            handshake-state-ech-inner-message hs-state)
+                           (cl-ssl.handshake::handshake-state-ech-inner-message hs-state)
                            inner-payload
-                           (cl-ssl.handshake::
-                            handshake-state-ech-inner-random hs-state)
+                           (cl-ssl.handshake::handshake-state-ech-inner-random hs-state)
                            (subseq inner-payload 6 38)
                            (cl-ssl.handshake::handshake-state-client-random
                             hs-state)

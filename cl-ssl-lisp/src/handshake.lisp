@@ -311,16 +311,16 @@ BUFFER must be at least (+ 4 (length payload)) long."
 (declaim (inline %be16 %be24))
 (defun %be16 (vec pos)
   "Read unsigned 16-bit big-endian integer from VEC at POS."
-  (declare (type (simple-array (unsigned-byte 8) (*)) vec)
+  (declare (type (vector (unsigned-byte 8)) vec)
            (type fixnum pos)
-           (optimize (speed 3) (safety 0)))
+           (optimize (speed 3) (safety 1)))
   (logior (ash (aref vec pos) 8) (aref vec (1+ pos))))
 
 (defun %be24 (vec pos)
   "Read unsigned 24-bit big-endian integer from VEC at POS."
-  (declare (type (simple-array (unsigned-byte 8) (*)) vec)
+  (declare (type (vector (unsigned-byte 8)) vec)
            (type fixnum pos)
-           (optimize (speed 3) (safety 0)))
+           (optimize (speed 3) (safety 1)))
   (logior (ash (aref vec pos) 16)
           (ash (aref vec (1+ pos)) 8)
           (aref vec (+ pos 2))))

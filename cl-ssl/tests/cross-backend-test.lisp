@@ -58,15 +58,15 @@
 
 ;;; In-memory blocking duplex stream pair (SBCL gray streams)
 
-(defclass cross-mem-input (sb-gray:fundamental-binary-input-stream)
+(defclass cross-mem-input (trivial-gray-streams:fundamental-binary-input-stream)
   ((buffer :initform (make-array 256 :element-type '(unsigned-byte 8)
                                  :adjustable t :fill-pointer 0))
    (lock :initform (bordeaux-threads:make-lock "cross-mem-in"))
    (condvar :initform (bordeaux-threads:make-condition-variable))
    (eofp :initform nil)))
 
-(defmethod sb-gray:stream-read-sequence ((s cross-mem-input) seq
-                                         &optional (start 0) end)
+(defmethod trivial-gray-streams:stream-read-sequence ((s cross-mem-input) seq
+                                         start end &key)
   (let ((end-pos (or end (length seq))))
     (with-slots (buffer lock condvar eofp) s
       (bordeaux-threads:with-lock-held (lock)
@@ -79,7 +79,7 @@
           (decf (fill-pointer buffer) n)
           (+ start n))))))
 
-(defmethod sb-gray:stream-read-byte ((s cross-mem-input))
+(defmethod trivial-gray-streams:stream-read-byte ((s cross-mem-input))
   (with-slots (buffer lock condvar eofp) s
     (bordeaux-threads:with-lock-held (lock)
       (loop while (and (zerop (fill-pointer buffer)) (not eofp))
@@ -90,18 +90,18 @@
             (decf (fill-pointer buffer)))
           :eof))))
 
-(defmethod sb-gray:stream-listen ((s cross-mem-input))
+(defmethod trivial-gray-streams:stream-listen ((s cross-mem-input))
   (with-slots (buffer eofp) s
     (or (plusp (fill-pointer buffer)) eofp)))
 
-(defclass cross-mem-output (sb-gray:fundamental-binary-output-stream)
+(defclass cross-mem-output (trivial-gray-streams:fundamental-binary-output-stream)
   ((peer :initarg :peer :accessor cross-peer-of)))
 
 (defmethod stream-element-type ((s cross-mem-input)) '(unsigned-byte 8))
 (defmethod stream-element-type ((s cross-mem-output)) '(unsigned-byte 8))
 
-(defmethod sb-gray:stream-write-sequence ((s cross-mem-output) seq
-                                          &optional (start 0) end)
+(defmethod trivial-gray-streams:stream-write-sequence ((s cross-mem-output) seq
+                                          start end &key)
   (let ((end-pos (or end (length seq)))
         (peer (cross-peer-of s)))
     (with-slots (buffer lock condvar) peer
@@ -117,7 +117,7 @@
           (bordeaux-threads:condition-notify condvar))))
     end-pos))
 
-(defmethod sb-gray:stream-write-byte ((s cross-mem-output) byte)
+(defmethod trivial-gray-streams:stream-write-byte ((s cross-mem-output) byte)
   (let ((peer (cross-peer-of s)))
     (with-slots (buffer lock condvar) peer
       (bordeaux-threads:with-lock-held (lock)
@@ -125,39 +125,39 @@
         (bordeaux-threads:condition-notify condvar))))
   byte)
 
-(defmethod sb-gray:stream-force-output ((s cross-mem-output))
+(defmethod trivial-gray-streams:stream-force-output ((s cross-mem-output))
   (let ((peer (cross-peer-of s)))
     (with-slots (lock condvar) peer
       (bordeaux-threads:with-lock-held (lock)
         (bordeaux-threads:condition-notify condvar))))
   nil)
 
-(defclass cross-mem-duplex (sb-gray:fundamental-binary-input-stream
-                            sb-gray:fundamental-binary-output-stream)
+(defclass cross-mem-duplex (trivial-gray-streams:fundamental-binary-input-stream
+                            trivial-gray-streams:fundamental-binary-output-stream)
   ((in :initarg :in :reader cross-duplex-in)
    (out :initarg :out :reader cross-duplex-out)))
 
 (defmethod stream-element-type ((s cross-mem-duplex)) '(unsigned-byte 8))
 
-(defmethod sb-gray:stream-read-sequence ((s cross-mem-duplex) seq
-                                         &optional (start 0) end)
-  (sb-gray:stream-read-sequence (cross-duplex-in s) seq start end))
+(defmethod trivial-gray-streams:stream-read-sequence ((s cross-mem-duplex) seq
+                                         start end &key)
+  (trivial-gray-streams:stream-read-sequence (cross-duplex-in s) seq start end))
 
-(defmethod sb-gray:stream-read-byte ((s cross-mem-duplex))
-  (sb-gray:stream-read-byte (cross-duplex-in s)))
+(defmethod trivial-gray-streams:stream-read-byte ((s cross-mem-duplex))
+  (trivial-gray-streams:stream-read-byte (cross-duplex-in s)))
 
-(defmethod sb-gray:stream-write-sequence ((s cross-mem-duplex) seq
-                                          &optional (start 0) end)
-  (sb-gray:stream-write-sequence (cross-duplex-out s) seq start end))
+(defmethod trivial-gray-streams:stream-write-sequence ((s cross-mem-duplex) seq
+                                          start end &key)
+  (trivial-gray-streams:stream-write-sequence (cross-duplex-out s) seq start end))
 
-(defmethod sb-gray:stream-write-byte ((s cross-mem-duplex) byte)
-  (sb-gray:stream-write-byte (cross-duplex-out s) byte))
+(defmethod trivial-gray-streams:stream-write-byte ((s cross-mem-duplex) byte)
+  (trivial-gray-streams:stream-write-byte (cross-duplex-out s) byte))
 
-(defmethod sb-gray:stream-force-output ((s cross-mem-duplex))
-  (sb-gray:stream-force-output (cross-duplex-out s)))
+(defmethod trivial-gray-streams:stream-force-output ((s cross-mem-duplex))
+  (trivial-gray-streams:stream-force-output (cross-duplex-out s)))
 
-(defmethod sb-gray:stream-listen ((s cross-mem-duplex))
-  (sb-gray:stream-listen (cross-duplex-in s)))
+(defmethod trivial-gray-streams:stream-listen ((s cross-mem-duplex))
+  (trivial-gray-streams:stream-listen (cross-duplex-in s)))
 
 (defmethod open-stream-p ((s cross-mem-duplex))
   (and (open-stream-p (cross-duplex-in s))

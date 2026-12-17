@@ -73,22 +73,22 @@
 
 (defun hpke-hash-type (kdf-id)
   (case kdf-id
-    (#.+hpke-kdf-hkdf-sha256+ :sha256)
-    (#.+hpke-kdf-hkdf-sha384+ :sha384)
+    (1 :sha256)
+    (2 :sha384)
     (otherwise nil)))
 
 (defun hpke-aead-tag-length (aead-id)
   (case aead-id
-    (#.+hpke-aead-aes-128-gcm+ 16)
-    (#.+hpke-aead-aes-256-gcm+ 16)
-    (#.+hpke-aead-chacha20-poly1305+ 16)
+    (1 16)
+    (2 16)
+    (3 16)
     (otherwise nil)))
 
 (defun hpke-aead-key-length (aead-id)
   (case aead-id
-    (#.+hpke-aead-aes-128-gcm+ 16)
-    (#.+hpke-aead-aes-256-gcm+ 32)
-    (#.+hpke-aead-chacha20-poly1305+ 32)
+    (1 16)
+    (2 32)
+    (3 32)
     (otherwise nil)))
 
 (defun hpke-kem-suite-id (kem-id)
@@ -254,11 +254,11 @@ caller may supply EPHEMERAL-PRIVATE-KEY for deterministic tests."
          (aead-id (hpke-context-aead-id context)))
     (multiple-value-bind (ciphertext tag)
         (case aead-id
-          (#.+hpke-aead-aes-128-gcm+
+          (1
            (cl-ssl.crypto:aes-128-gcm-encrypt key nonce plaintext aad))
-          (#.+hpke-aead-aes-256-gcm+
+          (2
            (cl-ssl.crypto:aes-256-gcm-encrypt key nonce plaintext aad))
-          (#.+hpke-aead-chacha20-poly1305+
+          (3
            (cl-ssl.crypto:chacha20-poly1305-aead-encrypt key nonce aad plaintext))
           (otherwise
            (error "ECH HPKE: unsupported AEAD ~D" aead-id)))
@@ -275,11 +275,11 @@ caller may supply EPHEMERAL-PRIVATE-KEY for deterministic tests."
          (tag (subseq ciphertext (- (length ciphertext) tag-length)))
          (plaintext
            (case aead-id
-             (#.+hpke-aead-aes-128-gcm+
+             (1
               (cl-ssl.crypto:aes-128-gcm-decrypt key nonce ct tag aad))
-             (#.+hpke-aead-aes-256-gcm+
+             (2
               (cl-ssl.crypto:aes-256-gcm-decrypt key nonce ct tag aad))
-             (#.+hpke-aead-chacha20-poly1305+
+             (3
               (cl-ssl.crypto:chacha20-poly1305-aead-decrypt key nonce aad ct tag))
              (otherwise
               (error "ECH HPKE: unsupported AEAD ~D" aead-id)))))
