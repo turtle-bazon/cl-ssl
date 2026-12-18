@@ -75,7 +75,10 @@ jobs:
         env:
           QL_DIST_URL: ${{ vars.QL_DIST_URL }}
         run: |
-          LOAD='(ql-dist:install-dist (uiop:getenv "QL_DIST_URL") :prompt nil)'
+          # The dist's systems.txt was generated on SBCL and lists SBCL-only
+          # systems as dependencies of ironclad-unsafe/core. Extract the release
+          # before quickload so ASDF reads its real #+sbcl-guarded definition.
+          LOAD='(progn (ql-dist:install-dist (uiop:getenv "QL_DIST_URL") :prompt nil) (ql-dist:ensure-installed (ql-dist:find-release "ironclad-unsafe")))'
           case "${{ matrix.lisp }}" in
             sbcl)
               sbcl --non-interactive --load "$HOME/quicklisp/setup.lisp" --eval "$LOAD"
