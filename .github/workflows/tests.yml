@@ -49,53 +49,32 @@ jobs:
               ;;
           esac
 
-      - name: Install Quicklisp
+      - name: Install Quicklisp and bazon-public dist
         run: |
           curl -fsSL https://beta.quicklisp.org/quicklisp.lisp -o "$RUNNER_TEMP/quicklisp.lisp"
+          # The dist's systems.txt was generated on SBCL and lists SBCL-only
+          # systems as dependencies of ironclad-unsafe/core. Extract the release
+          # before quickload so ASDF reads its real #+sbcl-guarded definition.
+          LOAD='(progn (ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil) (ql-dist:ensure-installed (ql-dist:find-release "ironclad-unsafe")))'
           case "${{ matrix.lisp }}" in
             sbcl)
               sbcl --non-interactive --load "$RUNNER_TEMP/quicklisp.lisp" \
                 --eval '(quicklisp-quickstart:install)'
+              sbcl --non-interactive --load "$HOME/quicklisp/setup.lisp" --eval "$LOAD"
               ;;
             ccl)
               "$LISP_BIN" -n --batch --load "$RUNNER_TEMP/quicklisp.lisp" \
                 --eval '(quicklisp-quickstart:install)' --eval '(ccl:quit)'
-              ;;
-            ecl)
-              ecl --norc --load "$RUNNER_TEMP/quicklisp.lisp" \
-                --eval '(quicklisp-quickstart:install)' --eval '(ext:quit 0)'
-              ;;
-          esac
-
-      # cl-cht and ironclad-unsafe are supplied by a Quicklisp dist. Set the
-      # QL_DIST_URL repository variable to its subscription URL; the URL is
-      # intentionally not hard-coded here.
-      - name: Install dependency dist
-        if: ${{ vars.QL_DIST_URL != '' }}
-        env:
-          QL_DIST_URL: ${{ vars.QL_DIST_URL }}
-        run: |
-          # The dist's systems.txt was generated on SBCL and lists SBCL-only
-          # systems as dependencies of ironclad-unsafe/core. Extract the release
-          # before quickload so ASDF reads its real #+sbcl-guarded definition.
-          LOAD='(progn (ql-dist:install-dist (uiop:getenv "QL_DIST_URL") :prompt nil) (ql-dist:ensure-installed (ql-dist:find-release "ironclad-unsafe")))'
-          case "${{ matrix.lisp }}" in
-            sbcl)
-              sbcl --non-interactive --load "$HOME/quicklisp/setup.lisp" --eval "$LOAD"
-              ;;
-            ccl)
               "$LISP_BIN" -n --batch --load "$HOME/quicklisp/setup.lisp" \
                 --eval "$LOAD" --eval '(ccl:quit)'
               ;;
             ecl)
-              "$LISP_BIN" --norc --load "$HOME/quicklisp/setup.lisp" \
+              ecl --norc --load "$RUNNER_TEMP/quicklisp.lisp" \
+                --eval '(quicklisp-quickstart:install)' --eval '(ext:quit 0)'
+              ecl --norc --load "$HOME/quicklisp/setup.lisp" \
                 --eval "$LOAD" --eval '(ext:quit 0)'
               ;;
           esac
-
-      - name: Check dependency configuration
-        if: ${{ vars.QL_DIST_URL == '' }}
-        run: echo "::warning::QL_DIST_URL is not set; the runner must already provide cl-cht and ironclad-unsafe."
 
       - name: Pure-Lisp tests
         run: make test-lisp LISP="$LISP_BIN"
