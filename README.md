@@ -203,7 +203,8 @@ See `cl-ssl/README.md` for the unified API and backend notes, and
 
 ## Tests
 
-The suites are offline; they use in-memory stream pairs and need no ports.
+The suites need no external network or fixed ports; they use in-memory stream
+pairs and one loopback TCP check on an ephemeral port.
 
 ```sh
 make test              # pure-Lisp, FFI, and dispatcher smoke tests
@@ -211,6 +212,9 @@ make test-lisp         # cl-ssl-lisp-tests
 make test-ffi          # cl-ssl-ffi/test
 make test-dispatcher   # one image per backend
 ```
+
+CI runs the same targets with SBCL, Clozure CL and ECL on Linux, macOS,
+Windows and FreeBSD.
 
 Each target uses its own FASL cache under `_build/fasl`; `make clean` removes
 the whole build directory.
@@ -226,7 +230,7 @@ suite until it is rewritten; do not count it as two-backend coverage.
 - `flexi-streams`, `bordeaux-threads`, `cl-base64`, `trivial-gray-streams`
 - `cffi` for the OpenSSL backend
 - `cl-cht` for the dispatcher and OpenSSL backend caches
-- `fiveam` for the tests
+- `usocket` and `fiveam` for the tests
 
 ## License
 

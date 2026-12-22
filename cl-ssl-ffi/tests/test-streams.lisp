@@ -7,10 +7,15 @@
 (in-suite :cl-ssl-ffi)
 
 (defun make-sock-stream ()
-  "Create a simple binary stream for testing."
-  (let ((path (format nil "/tmp/cl-ssl-ffi-test-~D" (get-universal-time))))
-    (open path :direction :io :element-type '(unsigned-byte 8)
-               :if-exists :supersede :if-does-not-exist :create)))
+  "Create a simple binary stream for testing.
+Returns the stream and the temporary pathname beside it."
+  (let ((path (merge-pathnames
+               (format nil "cl-ssl-ffi-test-~D-~D"
+                       (get-universal-time) (random 1000000))
+               (uiop:temporary-directory))))
+    (values (open path :direction :io :element-type '(unsigned-byte 8)
+                       :if-exists :supersede :if-does-not-exist :create)
+            path)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Stream class
@@ -19,16 +24,19 @@
 (test ssl-stream-class
   "Test that ssl-stream is a proper Gray stream."
   (with-ssl-context (ctx :method :client)
-    (let* ((sock-stream (make-sock-stream))
-           (ssl-stream (make-instance 'ssl-stream
-                                      :connection (make-ssl-connection ctx)
-                                      :context ctx
-                                      :underlying-stream sock-stream)))
-      (is (typep ssl-stream 'trivial-gray-streams:fundamental-binary-input-stream))
-      (is (typep ssl-stream 'trivial-gray-streams:fundamental-binary-output-stream))
-      (is (not (ssl-stream-freed-p ssl-stream)))
-      (close ssl-stream)
-      (is (ssl-stream-freed-p ssl-stream)))))
+    (multiple-value-bind (sock-stream path) (make-sock-stream)
+      (unwind-protect
+           (let ((ssl-stream (make-instance 'ssl-stream
+                                            :connection (make-ssl-connection ctx)
+                                            :context ctx
+                                            :underlying-stream sock-stream)))
+             (is (typep ssl-stream 'trivial-gray-streams:fundamental-binary-input-stream))
+             (is (typep ssl-stream 'trivial-gray-streams:fundamental-binary-output-stream))
+             (is (not (ssl-stream-freed-p ssl-stream)))
+             (close ssl-stream)
+             (is (ssl-stream-freed-p ssl-stream)))
+        (ignore-errors (close sock-stream))
+        (ignore-errors (delete-file path))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Close behavior
@@ -37,13 +45,16 @@
 (test ssl-stream-close
   "Test closing an SSL stream."
   (with-ssl-context (ctx :method :client)
-    (let* ((sock-stream (make-sock-stream))
-           (ssl-stream (make-instance 'ssl-stream
-                                      :connection (make-ssl-connection ctx)
-                                      :context ctx
-                                      :underlying-stream sock-stream)))
-      (close ssl-stream)
-      (is (ssl-stream-freed-p ssl-stream))
-      ;; Closing again should be safe
-      (close ssl-stream)
-      (is (ssl-stream-freed-p ssl-stream)))))
+    (multiple-value-bind (sock-stream path) (make-sock-stream)
+      (unwind-protect
+           (let ((ssl-stream (make-instance 'ssl-stream
+                                            :connection (make-ssl-connection ctx)
+                                            :context ctx
+                                            :underlying-stream sock-stream)))
+             (close ssl-stream)
+             (is (ssl-stream-freed-p ssl-stream))
+             ;; Closing again should be safe
+             (close ssl-stream)
+             (is (ssl-stream-freed-p ssl-stream)))
+        (ignore-errors (close sock-stream))
+        (ignore-errors (delete-file path))))))
