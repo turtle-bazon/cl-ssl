@@ -15,6 +15,10 @@ then falling back to version 3:
 - Windows: the OpenSSL 4 DLL names, then the OpenSSL 3 names, then the older
   1.1 and unversioned fallbacks
 
+On macOS the standard Homebrew prefixes (`/opt/homebrew` and `/usr/local`)
+and their `openssl@3`/`openssl@4` kegs are searched directly, so
+`DYLD_FALLBACK_LIBRARY_PATH` is not needed.
+
 ## Systems
 
 - `cl-ssl-ffi` — the bindings and the OpenSSL-backed context, connection, BIO

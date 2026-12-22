@@ -16,14 +16,33 @@
 ;;; The libraries are named by major version on every platform.  Prefer
 ;;; OpenSSL 4, then 3, and keep the unversioned name as a last fallback.
 ;;; The Windows list also keeps the 1.1 DLL name for existing installations.
+;;; On macOS Homebrew's openssl@3 is keg-only, and SIP strips
+;;; DYLD_FALLBACK_LIBRARY_PATH from processes launched through a shell, so
+;;; include the standard Homebrew prefixes in the fallback search path.
 (define-foreign-library libcrypto
-  (:darwin (:or "libcrypto.4.dylib" "libcrypto.3.dylib" "libcrypto.dylib"))
+  (:darwin (:or "libcrypto.4.dylib" "libcrypto.3.dylib" "libcrypto.dylib")
+           :search-path ("/opt/homebrew/opt/openssl@4/lib/"
+                         "/opt/homebrew/opt/openssl@3/lib/"
+                         "/opt/homebrew/opt/openssl/lib/"
+                         "/usr/local/opt/openssl@4/lib/"
+                         "/usr/local/opt/openssl@3/lib/"
+                         "/usr/local/opt/openssl/lib/"
+                         "/opt/homebrew/lib/"
+                         "/usr/local/lib/"))
   (:unix (:or "libcrypto.so.4" "libcrypto.so.3" "libcrypto.so"))
   (:windows (:or "libcrypto-4-x64.dll" "libcrypto-3-x64.dll" "libcrypto-1_1-x64.dll" "libcrypto.dll"))
   (t (:default "libcrypto")))
 
 (define-foreign-library libssl
-  (:darwin (:or "libssl.4.dylib" "libssl.3.dylib" "libssl.dylib"))
+  (:darwin (:or "libssl.4.dylib" "libssl.3.dylib" "libssl.dylib")
+           :search-path ("/opt/homebrew/opt/openssl@4/lib/"
+                         "/opt/homebrew/opt/openssl@3/lib/"
+                         "/opt/homebrew/opt/openssl/lib/"
+                         "/usr/local/opt/openssl@4/lib/"
+                         "/usr/local/opt/openssl@3/lib/"
+                         "/usr/local/opt/openssl/lib/"
+                         "/opt/homebrew/lib/"
+                         "/usr/local/lib/"))
   (:unix (:or "libssl.so.4" "libssl.so.3" "libssl.so"))
   (:windows (:or "libssl-4-x64.dll" "libssl-3-x64.dll" "libssl-1_1-x64.dll" "libssl.dll"))
   (t (:default "libssl")))
