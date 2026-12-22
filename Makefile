@@ -1,5 +1,9 @@
 LISP ?= sbcl
 QUICKLISP_SETUP ?= $(HOME)/quicklisp/setup.lisp
+# Disable Quicklisp's local-projects searcher: tests resolve systems from the
+# checkout and dists, and ECL on Windows returns NIL for file-write-date on a
+# directory, which breaks the local-projects index freshness check.
+QL_INIT = --load "$(QUICKLISP_SETUP)" --eval '(setf ql:*local-project-directories* nil)'
 # Use the shell so a Lisp path containing spaces is not split by make's notdir.
 LISP_NAME := $(shell basename "$(LISP)")
 
@@ -52,7 +56,7 @@ test: test-lisp test-ffi test-dispatcher
 # X.509/ASN.1, TLS 1.0 through 1.3, resumption and data phase, all in process.
 test-lisp:
 	ASDF_OUTPUT_TRANSLATIONS='$(call ASDF_TRANSLATIONS,$(BUILD_DIR)/fasl/lisp)' \
-	  "$(LISP)" $(LISP_FLAGS) $(LISP_BATCH_FLAGS) --load "$(QUICKLISP_SETUP)" \
+	  "$(LISP)" $(LISP_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
 	  $(ASDF_TREE) \
 	  --eval '(ql:quickload :cl-ssl-lisp-tests)' \
 	  --eval '(in-package :cl-ssl-lisp-tests)' \
@@ -65,7 +69,7 @@ test-lisp:
 # not interchangeable.
 test-ffi:
 	ASDF_OUTPUT_TRANSLATIONS='$(call ASDF_TRANSLATIONS,$(BUILD_DIR)/fasl/ffi-test)' \
-	  "$(LISP)" $(LISP_FLAGS) $(LISP_BATCH_FLAGS) --load "$(QUICKLISP_SETUP)" \
+	  "$(LISP)" $(LISP_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
 	  $(ASDF_TREE) \
 	  --eval '(ql:quickload :cl-ssl-ffi/test)' \
 	  --eval '(uiop:quit (if (fiveam:run! :cl-ssl-ffi) 0 1))'
@@ -74,13 +78,13 @@ test-ffi:
 # side of the compile-time switch.
 test-dispatcher:
 	ASDF_OUTPUT_TRANSLATIONS='$(call ASDF_TRANSLATIONS,$(BUILD_DIR)/fasl/lisp)' \
-	  "$(LISP)" $(LISP_FLAGS) $(LISP_BATCH_FLAGS) --load "$(QUICKLISP_SETUP)" \
+	  "$(LISP)" $(LISP_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
 	  $(ASDF_TREE) \
 	  --eval '(ql:quickload :cl-ssl)' \
 	  --eval '(assert (eq (cl-ssl:ssl-backend) :lisp))' \
 	  --eval '(format t "dispatcher backend: ~S~%" (cl-ssl:ssl-backend))'
 	ASDF_OUTPUT_TRANSLATIONS='$(call ASDF_TRANSLATIONS,$(BUILD_DIR)/fasl/ffi)' \
-	  "$(LISP)" $(LISP_FLAGS) $(LISP_BATCH_FLAGS) --load "$(QUICKLISP_SETUP)" \
+	  "$(LISP)" $(LISP_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
 	  $(FEATURES_FFI) $(ASDF_TREE) \
 	  --eval '(ql:quickload :cl-ssl)' \
 	  --eval '(assert (eq (cl-ssl:ssl-backend) :ffi))' \
