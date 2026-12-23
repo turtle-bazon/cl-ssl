@@ -3,10 +3,17 @@
   :version "0.0.1.0"
   :author "cl-ssl contributors"
   :license "GPL-3.0-or-later"
-  :depends-on ("cl-ssl" "fiveam" "trivial-gray-streams")
+  :depends-on ("cl-ssl"
+               "fiveam"
+               "trivial-gray-streams"
+               "bordeaux-threads"
+               "flexi-streams"
+               (:feature (:not :ssl-backend-ffi) "cl-ssl-lisp-tests")
+               (:feature :ssl-backend-ffi "cl-ssl-ffi/test"))
   :serial t
   :components ((:module "tests"
                 :serial t
                 :components ((:file "cross-backend-test"))))
   :perform (test-op (op c)
-             (uiop:symbol-call :fiveam :run! (uiop:find-symbol* :cl-ssl-cross-suite :cl-ssl-cross-tests))))
+             (unless (uiop:symbol-call :cl-ssl-cross-tests :run-cross-tests)
+               (error "cl-ssl-tests failed"))))

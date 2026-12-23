@@ -95,8 +95,11 @@ pure-Lisp-native form; use `:ech-key-files` with this backend.
 From the repository root, with no network access required:
 
 ```bash
-make test-ffi
+SSL_BACKEND=ffi make test
 ```
+
+This selects the OpenSSL backend and runs the unified `cl-ssl-tests` suite
+(the cross-backend checks plus `cl-ssl-ffi/test`).
 
 ## License
 

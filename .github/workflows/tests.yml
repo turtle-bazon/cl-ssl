@@ -80,12 +80,7 @@ jobs:
           esac
 
       - name: Run tests
-        run: |
-          if [ "${{ matrix.ssl }}" = lisp ]; then
-            make test-lisp test-dispatcher-lisp LISP="$LISP_BIN"
-          else
-            make test-ffi test-dispatcher-ffi LISP="$LISP_BIN"
-          fi
+        run: SSL_BACKEND="${{ matrix.ssl }}" make test LISP="$LISP_BIN"
 
   windows:
     name: Windows (${{ matrix.lisp }}, lisp)
@@ -223,7 +218,7 @@ jobs:
         run: |
           set -eux
           WIN_ROOT="$(cygpath -m "$PWD")"
-          make test-lisp test-dispatcher-lisp LISP="$LISP_BIN" \
+          SSL_BACKEND=lisp make test LISP="$LISP_BIN" \
             CL_SSL_ROOT="$WIN_ROOT" \
             BUILD_DIR="$WIN_ROOT/build"
 
@@ -284,8 +279,4 @@ jobs:
                   --eval '(ext:quit 0)'
                 ;;
             esac
-            if [ "${{ matrix.ssl }}" = lisp ]; then
-              gmake test-lisp test-dispatcher-lisp LISP="$LISP_BIN"
-            else
-              gmake test-ffi test-dispatcher-ffi LISP="$LISP_BIN"
-            fi
+            SSL_BACKEND="${{ matrix.ssl }}" gmake test LISP="$LISP_BIN"

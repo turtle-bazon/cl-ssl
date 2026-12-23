@@ -2,34 +2,40 @@
 
 (defpackage #:cl-ssl-cross-tests
   (:use #:cl #:fiveam)
-  (:import-from #:cl-ssl #:with-ssl-backend #:make-tls-context))
+  (:export #:run-cross-tests))
 
 (in-package #:cl-ssl-cross-tests)
 
-(def-suite cl-ssl-cross-suite :description "Cross-backend TLS tests")
+(def-suite cl-ssl-cross-suite :description "Unified TLS tests for the selected backend")
 (in-suite cl-ssl-cross-suite)
 
+(test active-backend-selection
+  "The image runs only the backend selected before CL-SSL was loaded."
+  (let* ((name (string-downcase (or (uiop:getenv "SSL_BACKEND") "lisp")))
+         (expected (cond ((string= name "lisp") :lisp)
+                         ((string= name "ffi") :ffi)
+                         (t (error "SSL_BACKEND is ~S; expected one of \"lisp\", \"ffi\""
+                                   name)))))
+    (is (eq (cl-ssl:ssl-backend) expected))
+    (is (eq cl-ssl:*ssl-backend* expected))
+    (is (eq (not (null (member :ssl-backend-ffi *features*)))
+            (eq expected :ffi)))))
+
 (test basic-context-creation
-  (dolist (backend '(:lisp :ffi))
-    (with-ssl-backend (backend)
-      (let ((ctx (cl-ssl:make-tls-context :protocols '(:tls-1.2 :tls-1.3))))
-        (is (not (null ctx)))))))
+  (let ((ctx (cl-ssl:make-tls-context :protocols '(:tls-1.2 :tls-1.3))))
+    (is (not (null ctx)))))
 
 (test min-version-max-version
-  (dolist (backend '(:lisp :ffi))
-    (with-ssl-backend (backend)
-      (let ((ctx (cl-ssl:make-tls-context :min-version :tls-1.2 :max-version :tls-1.3)))
-        (is (not (null ctx)))
-        (is (member :tls-1.2 (cl-ssl:tls-context-protocols ctx)))
-        (is (member :tls-1.3 (cl-ssl:tls-context-protocols ctx)))))))
+  (let ((ctx (cl-ssl:make-tls-context :min-version :tls-1.2 :max-version :tls-1.3)))
+    (is (not (null ctx)))
+    (is (member :tls-1.2 (cl-ssl:tls-context-protocols ctx)))
+    (is (member :tls-1.3 (cl-ssl:tls-context-protocols ctx)))))
 
 (test protocols-and-min-max-equivalent
-  (dolist (backend '(:lisp :ffi))
-    (with-ssl-backend (backend)
-      (let ((ctx1 (cl-ssl:make-tls-context :protocols '(:tls-1.2 :tls-1.3)))
-            (ctx2 (cl-ssl:make-tls-context :min-version :tls-1.2 :max-version :tls-1.3)))
-        (is (equal (sort (copy-list (cl-ssl:tls-context-protocols ctx1)) #'string<)
-                   (sort (copy-list (cl-ssl:tls-context-protocols ctx2)) #'string<)))))))
+  (let ((ctx1 (cl-ssl:make-tls-context :protocols '(:tls-1.2 :tls-1.3)))
+        (ctx2 (cl-ssl:make-tls-context :min-version :tls-1.2 :max-version :tls-1.3)))
+    (is (equal (sort (copy-list (cl-ssl:tls-context-protocols ctx1)) #'string<)
+               (sort (copy-list (cl-ssl:tls-context-protocols ctx2)) #'string<)))))
 ;;; ---- End-to-end handshake + data exchange over in-memory streams ----
 
 (defparameter *cross-cert-dir*
@@ -222,19 +228,13 @@ Returns T on success."
         (ignore-errors (close client-stream))))))
 
 (test tls13-handshake-and-data-exchange
-  (dolist (backend '(:lisp :ffi))
-    (with-ssl-backend (backend)
-      (is (cross-tls-e2e '(:tls-1.2 :tls-1.3) '(:tls-1.2 :tls-1.3))))))
+  (is (cross-tls-e2e '(:tls-1.2 :tls-1.3) '(:tls-1.2 :tls-1.3))))
 
 (test tls12-handshake-and-data-exchange
-  (dolist (backend '(:lisp :ffi))
-    (with-ssl-backend (backend)
-      (is (cross-tls-e2e '(:tls-1.2) '(:tls-1.2))))))
+  (is (cross-tls-e2e '(:tls-1.2) '(:tls-1.2))))
 
 (test tls13-handshake-with-hostname-verification
-  (dolist (backend '(:lisp :ffi))
-    (with-ssl-backend (backend)
-      (is (cross-tls-e2e '(:tls-1.2 :tls-1.3) '(:tls-1.2 :tls-1.3) :verify t)))))
+  (is (cross-tls-e2e '(:tls-1.2 :tls-1.3) '(:tls-1.2 :tls-1.3) :verify t)))
 
 (defun cross-tls-handshake-version (client-protocols server-protocols)
   "Perform only the TLS handshake and return the client's negotiated version."
@@ -269,16 +269,12 @@ Returns T on success."
 ;; (test tls13-version-mismatch-fails-cleanly ... disabled: hangs in this harness)
 
 (test tls12-downgrade-from-client-offering-1.3
-  (dolist (backend '(:lisp :ffi))
-    (with-ssl-backend (backend)
-      (is (eq (cross-tls-handshake-version '(:tls-1.2 :tls-1.3) '(:tls-1.2))
-               :tls-1.2)))))
+  (is (eq (cross-tls-handshake-version '(:tls-1.2 :tls-1.3) '(:tls-1.2))
+          :tls-1.2)))
 
 (test tls13-only-client-vs-tls13-server-succeeds
-  (dolist (backend '(:lisp :ffi))
-    (with-ssl-backend (backend)
-      (is (eq (cross-tls-handshake-version '(:tls-1.3) '(:tls-1.3))
-               :tls-1.3)))))
+  (is (eq (cross-tls-handshake-version '(:tls-1.3) '(:tls-1.3))
+          :tls-1.3)))
 
 (defun cross-bytes->hex-string (bytes)
   (format nil "~{~2,'0X~}" (coerce bytes 'list)))
@@ -321,9 +317,7 @@ Returns T on success."
         (ignore-errors (close client-stream))))))
 
 (test tls13-session-ticket-exchange
-  (dolist (backend '(:lisp :ffi))
-    (with-ssl-backend (backend)
-      (is (cross-tls-session-ticket-exchange)))))
+  (is (cross-tls-session-ticket-exchange)))
 
 (defun cross-tls-multi-record-exchange (&key (protocols nil))
   "Send several records and verify the server echoes each one."
@@ -370,14 +364,10 @@ Returns T on success."
         (ignore-errors (close client-stream))))))
 
 (test tls13-multi-record-exchange
-  (dolist (backend '(:lisp :ffi))
-    (with-ssl-backend (backend)
-      (is (cross-tls-multi-record-exchange :protocols '(:tls-1.3))))))
+  (is (cross-tls-multi-record-exchange :protocols '(:tls-1.3))))
 
 (test tls12-multi-record-exchange
-  (dolist (backend '(:lisp :ffi))
-    (with-ssl-backend (backend)
-      (is (cross-tls-multi-record-exchange :protocols '(:tls-1.2))))))
+  (is (cross-tls-multi-record-exchange :protocols '(:tls-1.2))))
 
 
 (test unified-export-contract
@@ -413,3 +403,18 @@ Returns T on success."
     (multiple-value-bind (symbol status) (find-symbol name :cl-ssl)
       (declare (ignore symbol))
       (is (eq status :external) name))))
+
+(defun run-cross-tests ()
+  "Run the unified checks and the selected backend's own suite.
+Returns true only when both pass."
+  (let* ((backend (cl-ssl:ssl-backend))
+         (cross-ok
+           (progn
+             (format t "~%=== CL-SSL unified tests (backend=~A) ===~%" backend)
+             (fiveam:run! 'cl-ssl-cross-suite)))
+         (backend-ok
+           (progn
+             (format t "~%=== CL-SSL ~A backend tests ===~%" backend)
+             #+ssl-backend-ffi (fiveam:run! :cl-ssl-ffi)
+             #-ssl-backend-ffi (uiop:symbol-call :cl-ssl-lisp-tests :run-tests))))
+    (and cross-ok backend-ok)))

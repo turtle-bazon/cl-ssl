@@ -189,10 +189,12 @@ The test suite runs entirely in-process using paired in-memory streams. From
 the repository root:
 
 ```bash
-make test-lisp
+SSL_BACKEND=lisp make test
 ```
 
-Equivalently, load `cl-ssl-lisp-tests` and call `cl-ssl-lisp-tests::run-tests`.
+This selects the pure-Lisp backend and runs the unified `cl-ssl-tests` suite
+(the cross-backend checks plus `cl-ssl-lisp-tests`). The lisp suite can also be
+loaded directly and run with `cl-ssl-lisp-tests::run-tests`.
 
 Interop against real OpenSSL has been verified for both client and server
 roles across all supported versions.

@@ -33,6 +33,17 @@ LISP_FLAGS ?= $(LISP_HEAP_FLAGS)
 BUILD_DIR ?= $(CURDIR)/_build
 CL_SSL_ROOT ?= $(CURDIR)
 
+# Backend selection is compile-time: ffi pushes :ssl-backend-ffi before the
+# dispatcher or any test system is loaded. Linux/FreeBSD CI runs both values;
+# Windows CI runs only lisp. The Lisp-side selection is done by
+# cl-ssl/tests/backend.lisp, which reads the exported SSL_BACKEND.
+SSL_BACKEND ?= lisp
+ifeq ($(SSL_BACKEND),ffi)
+else ifneq ($(SSL_BACKEND),lisp)
+$(error SSL_BACKEND must be lisp or ffi, got '$(SSL_BACKEND)')
+endif
+export SSL_BACKEND
+
 # One output cache per backend: a FASL compiled with :ssl-backend-ffi is not
 # interchangeable with one compiled without it, and ASDF's default output path
 # does not include the feature set.
@@ -43,58 +54,22 @@ ASDF_TRANSLATIONS = (:output-translations (t ("$(1)/" :implementation :**/ :*.*.
 # CL_SSL_ROOT may be a Windows mixed path when native Windows Lisps run under
 # MSYS2, where CURDIR would be an unusable POSIX path.
 ASDF_TREE = --eval '(asdf:initialize-source-registry (list :source-registry (list :tree "$(patsubst %/,%,$(CL_SSL_ROOT))/") :inherit-configuration))'
-FEATURES_FFI = --eval '(pushnew :ssl-backend-ffi *features*)'
 
 # This Makefile only runs the test suites.
 .DEFAULT_GOAL := test
 
-.PHONY: test test-lisp test-ffi test-dispatcher test-dispatcher-lisp test-dispatcher-ffi clean
+.PHONY: test clean
 
-test: test-lisp test-ffi test-dispatcher
-
-# The TLS library's own suite: crypto, record, buffered stream, handshake,
-# X.509/ASN.1, TLS 1.0 through 1.3, resumption and data phase, all in process.
-test-lisp:
-	ASDF_OUTPUT_TRANSLATIONS='$(call ASDF_TRANSLATIONS,$(BUILD_DIR)/fasl/lisp)' \
+# Select the backend first, then run the unified cl-ssl test suite in an
+# image built for that backend. cl-ssl/tests/backend.lisp reads SSL_BACKEND
+# and sets :ssl-backend-ffi before ASDF loads cl-ssl or cl-ssl-tests.
+test:
+	ASDF_OUTPUT_TRANSLATIONS='$(call ASDF_TRANSLATIONS,$(BUILD_DIR)/fasl/$(SSL_BACKEND))' \
 	  "$(LISP)" $(LISP_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
+	  --load cl-ssl/tests/backend.lisp \
 	  $(ASDF_TREE) \
-	  --eval '(ql:quickload :cl-ssl-lisp-tests)' \
-	  --eval '(in-package :cl-ssl-lisp-tests)' \
-	  --eval '(uiop:quit (if (run-tests) 0 1))'
-
-# OpenSSL bindings: library init, contexts, connections and streams over
-# in-memory BIO pairs. This suite loads cl-ssl-ffi directly, without the
-# dispatcher feature, so it gets its own cache: the dispatcher FFI image
-# compiles cl-ssl-lisp-core with :ssl-backend-ffi, and the two layouts are
-# not interchangeable.
-test-ffi:
-	ASDF_OUTPUT_TRANSLATIONS='$(call ASDF_TRANSLATIONS,$(BUILD_DIR)/fasl/ffi-test)' \
-	  "$(LISP)" $(LISP_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
-	  $(ASDF_TREE) \
-	  --eval '(ql:quickload :cl-ssl-ffi/test)' \
-	  --eval '(uiop:quit (if (fiveam:run! :cl-ssl-ffi) 0 1))'
-
-# The dispatcher really is the selected backend, in an image built for each
-# side of the compile-time switch.
-test-dispatcher: test-dispatcher-lisp test-dispatcher-ffi
-
-test-dispatcher-ffi:
-	ASDF_OUTPUT_TRANSLATIONS='$(call ASDF_TRANSLATIONS,$(BUILD_DIR)/fasl/ffi)' \
-	  "$(LISP)" $(LISP_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
-	  $(FEATURES_FFI) $(ASDF_TREE) \
-	  --eval '(ql:quickload :cl-ssl)' \
-	  --eval '(assert (eq (cl-ssl:ssl-backend) :ffi))' \
-	  --eval '(format t "dispatcher backend: ~S~%" (cl-ssl:ssl-backend))'
-
-# Windows CI is pure Lisp only: keep a target that checks the dispatcher
-# without probing for a libssl DLL.
-test-dispatcher-lisp:
-	ASDF_OUTPUT_TRANSLATIONS='$(call ASDF_TRANSLATIONS,$(BUILD_DIR)/fasl/lisp)' \
-	  "$(LISP)" $(LISP_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
-	  $(ASDF_TREE) \
-	  --eval '(ql:quickload :cl-ssl)' \
-	  --eval '(assert (eq (cl-ssl:ssl-backend) :lisp))' \
-	  --eval '(format t "dispatcher backend: ~S~%" (cl-ssl:ssl-backend))'
+	  --eval '(ql:quickload :cl-ssl-tests)' \
+	  --eval '(uiop:quit (if (cl-ssl-cross-tests:run-cross-tests) 0 1))'
 
 clean:
 	rm -rf "$(BUILD_DIR)"

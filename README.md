@@ -206,23 +206,23 @@ See `cl-ssl/README.md` for the unified API and backend notes, and
 The suites need no external network or fixed ports; they use in-memory stream
 pairs and one loopback TCP check on an ephemeral port.
 
+The backend is selected before the test systems load, by `SSL_BACKEND`:
+
 ```sh
-make test              # pure-Lisp, FFI, and dispatcher smoke tests
-make test-lisp         # cl-ssl-lisp-tests
-make test-ffi          # cl-ssl-ffi/test
-make test-dispatcher   # one image per backend
+make test                  # SSL_BACKEND=lisp (default)
+SSL_BACKEND=ffi make test  # OpenSSL backend
 ```
 
-CI runs the same targets with SBCL, Clozure CL and ECL on Linux, macOS,
-Windows and FreeBSD.
+`make test` loads `cl-ssl/tests/backend.lisp`, which reads `SSL_BACKEND`,
+sets or removes `:ssl-backend-ffi`, and rejects unknown values instead of
+silently falling back. It then runs the unified `cl-ssl-tests` suite: the
+cross-backend checks plus the selected backend's own suite (`cl-ssl-lisp-tests`
+for `lisp`, `cl-ssl-ffi/test` for `ffi`).
 
-Each target uses its own FASL cache under `_build/fasl`; `make clean` removes
-the whole build directory.
-
-The `cl-ssl-tests` cross-backend suite is currently not part of `make test`.
-Its `with-ssl-backend` loop runs both keyword values inside one image, but the
-dispatcher fixes the implementation at load time. Treat it as a per-backend
-suite until it is rewritten; do not count it as two-backend coverage.
+CI runs `make test` with SBCL, Clozure CL and ECL across Linux and FreeBSD for
+both backends; Windows runs the pure-Lisp backend only. Each backend uses its
+own FASL cache under `_build/fasl/<backend>`; `make clean` removes the whole
+build directory.
 
 ## Dependencies
 
