@@ -1,14 +1,26 @@
 (in-package #:cl-ssl.crypto)
 
-;;; Portable synchronized hash table. SBCL/CCL support :SYNCHRONIZED T;
-;;; other implementations get a plain table (correct single-threaded).
-#+sbcl
+;;; Portable synchronized hash table. SBCL and ECL support :SYNCHRONIZED T;
+;;; CCL uses its lock-free hash tables instead (and cannot combine that with
+;;; a weak key). Other implementations get a plain table (correct
+;;; single-threaded). Sharing an unsynchronized cache between the client and
+;;; server threads corrupted GCM session lookups and produced intermittent
+;;; authentication failures.
+#+(or sbcl ecl)
 (defun %make-sync-cache (&rest args)
   (apply #'make-hash-table :synchronized t args))
-#-sbcl
+#+ccl
 (defun %make-sync-cache (&rest args)
-  (declare (ignore args))
-  (make-hash-table :test 'equal))
+  (let ((clean (copy-list args)))
+    (when (getf clean :weakness)
+      (remf clean :weakness))
+    (apply #'make-hash-table :lock-free t clean)))
+#-(or sbcl ecl ccl)
+(defun %make-sync-cache (&rest args)
+  (let ((clean (copy-list args)))
+    (when (getf clean :weakness)
+      (remf clean :weakness))
+    (apply #'make-hash-table clean)))
 
 
 ;;; Cryptographic operations using ironclad (pure CL)
