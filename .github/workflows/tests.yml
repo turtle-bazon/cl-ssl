@@ -223,7 +223,7 @@ jobs:
         run: |
           set -eux
           WIN_ROOT="$(cygpath -m "$PWD")"
-          make test LISP="$LISP_BIN" \
+          make test-lisp test-dispatcher-lisp LISP="$LISP_BIN" \
             CL_SSL_ROOT="$WIN_ROOT" \
             BUILD_DIR="$WIN_ROOT/build"
 
