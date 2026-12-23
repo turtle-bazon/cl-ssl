@@ -48,7 +48,7 @@ FEATURES_FFI = --eval '(pushnew :ssl-backend-ffi *features*)'
 # This Makefile only runs the test suites.
 .DEFAULT_GOAL := test
 
-.PHONY: test test-lisp test-ffi test-dispatcher test-dispatcher-lisp clean
+.PHONY: test test-lisp test-ffi test-dispatcher test-dispatcher-lisp test-dispatcher-ffi clean
 
 test: test-lisp test-ffi test-dispatcher
 
@@ -76,7 +76,9 @@ test-ffi:
 
 # The dispatcher really is the selected backend, in an image built for each
 # side of the compile-time switch.
-test-dispatcher: test-dispatcher-lisp
+test-dispatcher: test-dispatcher-lisp test-dispatcher-ffi
+
+test-dispatcher-ffi:
 	ASDF_OUTPUT_TRANSLATIONS='$(call ASDF_TRANSLATIONS,$(BUILD_DIR)/fasl/ffi)' \
 	  "$(LISP)" $(LISP_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
 	  $(FEATURES_FFI) $(ASDF_TREE) \

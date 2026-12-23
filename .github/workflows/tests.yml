@@ -14,13 +14,14 @@ concurrency:
 
 jobs:
   linux:
-    name: Linux (${{ matrix.lisp }})
+    name: Linux (${{ matrix.lisp }}, ${{ matrix.ssl }})
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         lisp: [sbcl, ccl, ecl]
+        ssl: [lisp, ffi]
     env:
       SBCL_DYNAMIC_SPACE: 4096
     steps:
@@ -78,17 +79,16 @@ jobs:
               ;;
           esac
 
-      - name: Pure-Lisp tests
-        run: make test-lisp LISP="$LISP_BIN"
-
-      - name: FFI tests
-        run: make test-ffi LISP="$LISP_BIN"
-
-      - name: Dispatcher tests
-        run: make test-dispatcher LISP="$LISP_BIN"
+      - name: Run tests
+        run: |
+          if [ "${{ matrix.ssl }}" = lisp ]; then
+            make test-lisp test-dispatcher-lisp LISP="$LISP_BIN"
+          else
+            make test-ffi test-dispatcher-ffi LISP="$LISP_BIN"
+          fi
 
   windows:
-    name: Windows (${{ matrix.lisp }})
+    name: Windows (${{ matrix.lisp }}, lisp)
     runs-on: windows-2022
     timeout-minutes: 150
     strategy:
@@ -228,22 +228,23 @@ jobs:
             BUILD_DIR="$WIN_ROOT/build"
 
   freebsd:
-    name: FreeBSD (${{ matrix.lisp }})
+    name: FreeBSD (${{ matrix.lisp.name }}, ${{ matrix.ssl }})
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - lisp: sbcl
+        lisp:
+          - name: sbcl
             package: lang/sbcl
             lisp_bin: /usr/local/bin/sbcl
-          - lisp: ccl
+          - name: ccl
             package: lang/ccl
             lisp_bin: /usr/local/bin/ccl
-          - lisp: ecl
+          - name: ecl
             package: lang/ecl
             lisp_bin: /usr/local/bin/ecl
+        ssl: [lisp, ffi]
     env:
       SBCL_DYNAMIC_SPACE: 4096
     steps:
@@ -254,14 +255,14 @@ jobs:
         with:
           copyback: false
           prepare: |
-            pkg install -y ca_root_nss curl gmake openssl ${{ matrix.package }}
+            pkg install -y ca_root_nss curl gmake openssl ${{ matrix.lisp.package }}
           run: |
             set -eux
             export PATH="/usr/local/bin:$PATH"
-            LISP_BIN="${{ matrix.lisp_bin }}"
+            LISP_BIN="${{ matrix.lisp.lisp_bin }}"
             curl -fsSL https://beta.quicklisp.org/quicklisp.lisp -o "$HOME/quicklisp.lisp"
             QL_SETUP='(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)'
-            case "${{ matrix.lisp }}" in
+            case "${{ matrix.lisp.name }}" in
               sbcl)
                 "$LISP_BIN" --non-interactive --load "$HOME/quicklisp.lisp" \
                   --eval '(quicklisp-quickstart:install)'
@@ -283,4 +284,8 @@ jobs:
                   --eval '(ext:quit 0)'
                 ;;
             esac
-            gmake test LISP="$LISP_BIN"
+            if [ "${{ matrix.ssl }}" = lisp ]; then
+              gmake test-lisp test-dispatcher-lisp LISP="$LISP_BIN"
+            else
+              gmake test-ffi test-dispatcher-ffi LISP="$LISP_BIN"
+            fi
