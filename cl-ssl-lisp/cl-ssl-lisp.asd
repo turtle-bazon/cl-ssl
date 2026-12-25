@@ -17,4 +17,7 @@
   :components ((:module "src"
                 :serial t
                 :components ((:file "context")
-                             (:file "stream")))))
+                             (:file "stream")
+                             (:file "dtls-record")
+                             (:file "dtls-message")
+                             (:file "dtls")))))

@@ -2073,8 +2073,9 @@ RFC 5288: nonce = implicit_nonce (4 bytes from IV) || explicit_nonce (8 bytes fr
             (aes-128-gcm-encrypt enc-key nonce data aad))
       (let ((result (make-array (+ 8 (length ciphertext) 16)
                                 :element-type '(unsigned-byte 8))))
-        (dotimes (i 8)
-          (setf (aref result i) (logand (ash seq-num (* (- 7 i) 8)) #xFF)))
+        ;; Explicit nonce is the big-endian 64-bit sequence number, identical
+        ;; to the last 8 bytes of the GCM nonce built above.
+        (replace result nonce :start1 0 :start2 4 :end2 12)
         (replace result ciphertext :start1 8)
         (replace result tag :start1 (+ 8 (length ciphertext)))
         result))))

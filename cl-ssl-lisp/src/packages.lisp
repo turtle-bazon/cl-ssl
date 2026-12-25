@@ -48,6 +48,7 @@
             #:encode-sequence-number
            #:+handshake-client-hello+
            #:+handshake-server-hello+
+           #:+handshake-new-session-ticket+
            #:+handshake-certificate+
            #:+handshake-server-key-exchange+
            #:+handshake-server-hello-done+
@@ -92,6 +93,14 @@
                 #:+tls-version-1-1+
                 #:+tls-version-1-2+
                 #:+tls-version-1-3+
+                #:+handshake-client-hello+
+                #:+handshake-server-hello+
+                #:+handshake-certificate+
+                #:+handshake-server-key-exchange+
+                #:+handshake-server-hello-done+
+                #:+handshake-client-key-exchange+
+                #:+handshake-finished+
+                #:+handshake-new-session-ticket+
                 #:+tls-rsa-with-aes-128-cbc-sha+
                 #:+tls-rsa-with-aes-256-cbc-sha+
                 #:+tls-rsa-with-aes-128-cbc-sha256+
@@ -208,7 +217,33 @@
            #:tls13-write-early-data
            #:tls-ech-rejected
            #:tls-ech-rejected-public-name
-           #:tls-ech-rejected-retry-configs))
+           #:tls-ech-rejected-retry-configs
+           ;; DTLS 1.2 (RFC 6347)
+           #:make-dtls-connection
+           #:dtls-start
+           #:dtls-receive
+           #:dtls-send
+           #:dtls-timeout
+           #:dtls-handle-timeout
+           #:dtls-close
+           #:dtls-export-keys
+           #:dtls-connection-p
+           #:dtls-connected-p
+           #:dtls-closed-p
+           #:dtls-failed-p
+           #:dtls-connection-error
+           #:dtls-peer-certificate
+           #:dtls-peer-certificate-chain
+           #:dtls-negotiated-cipher-suite
+           #:dtls-negotiated-srtp-profile
+           #:dtls-negotiated-srtp-mki
+           #:dtls-extended-master-secret-p
+           #:dtls-connection-role
+           #:dtls-connection-context
+           #:+srtp-aes128-cm-hmac-sha1-80+
+           #:+srtp-aes128-cm-hmac-sha1-32+
+           #:+srtp-aead-aes128-gcm+
+           #:+srtp-aead-aes256-gcm+))
 
 (defpackage #:cl-ssl.asn1
   (:use #:cl)
